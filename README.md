@@ -1,0 +1,284 @@
+# Kryllix Trade
+
+A local options-planning workspace based on `req\option sell.xlsx`. It uses
+Python's standard library for the web server and SQLite storage; PyInstaller is
+used only when creating the Windows executable. It runs on Windows (installer
+or portable) and on macOS/Linux (portable zip, Python 3.10+).
+
+## Dashboard, alerts and trade rules
+
+- **Desktop alerts.** Once today's session exists (saved or preview), the app
+  monitors both setups through market hours by itself, even if the browser tab
+  is closed, and shows a native Windows notification titled with the strategy
+  name when an entry, target or stop loss is hit. Turn it off or send a test
+  under **Settings & data → Alerts**. Alerts appear in the bell menu and on the
+  Live test tab. The day is replayed from the 9:15 open when monitoring starts,
+  so earlier events are recorded without a popup.
+- **Entry start time.** Entries are only taken from a configurable time
+  (default 09:30 IST), set under **Strategy rules → Entry start time**
+  (09:15–15:29). It applies to the backtest, the live test and desktop alerts;
+  run the backtest again to apply a new value to saved sessions.
+- **Clearing alerts.** Each alert has a ✕ (bell menu and Live test tab) and both
+  places have **Clear all**. Clearing also removes the matching notifications
+  from the Windows notification center, and a cleared event is never announced
+  again.
+- **No sessions on holidays.** Sessions cannot be created, saved or live-tested
+  for NSE holidays or weekends; the Overview page shows a warning and the API
+  returns a clear error. Generation for a closed day rolls to the next trading
+  day.
+- **Entries, re-entries and P&L.** The sell order rests at the entry level.
+  Each time price reaches it, a new entry is recorded and closes on its own
+  target or stop loss. Fills are at the planned levels (entry, target, stop
+  loss) with no slippage, so a gap through a level still books that level.
+  After an exit, price must trade back below the entry level before another
+  entry triggers. Open entries are closed at the session close (backtest) or
+  marked to the live quote (live test). P&L is per lot, gross of fees; the
+  Backtest and Live Test pages list every entry with its own P&L and a total.
+- The Dashboard lists every strategy with its latest Put-sell and Call-sell
+  setups, plus Dhan, session, live-monitor and license status.
+
+## Dhan connection and automatic sessions
+
+1. If your Dhan API credentials were previously stored in plaintext in
+   `req\req.md`, revoke them and create replacements.
+2. **Recommended: automatic authorization (no daily approval).** In Dhan Web
+   open *DhanHQ Trading APIs* and set up **TOTP**; keep the secret key shown
+   during setup. Start the app, open **Settings & data**, and enter the Dhan
+   client ID, PIN, and TOTP secret, then choose **Save & connect**. These
+   values are protected by the operating system (Windows DPAPI, or the macOS
+   login Keychain) and only a reference is kept in the local SQLite
+   database. The app generates the 24-hour access token itself, checks every
+   minute, and renews it automatically (also on app start and before any
+   Dhan request), so you never authorize again. If renewal fails the error is
+   shown in Settings and the Overview banner, and it is retried every two
+   minutes. Leaving the PIN/TOTP fields blank on a later save keeps the saved
+   values.
+3. **Alternative: browser consent.** Under *Alternative: browser consent with
+   API key*, enter an API key/secret registered with the Redirect URL
+   `http://127.0.0.1:8765/api/dhan/oauth/callback` and approve in the browser.
+   This token expires after 24 hours and must be approved again, unless PIN and
+   TOTP are also saved. **Revalidate connection** tests the saved token, while
+   **Revoke credentials** removes everything saved.
+4. Configure the strategy's session cutoff under **Strategy rules** (default:
+   3:45 PM IST). The allowed
+   range is 3:00 AM through 2:00 AM the following day. Before the cutoff, a
+   generated session is for today and uses the latest completed
+   market candles. At or after the cutoff, it is for the next trading day and
+   includes today's candle when Dhan has published it. Keep the app running for
+   automatic data refresh after the cutoff. The session page uses the actual
+   option expiries reported by Dhan. Option-chain requests are spaced to respect
+   Dhan's three-second rate limit.
+
+## Appearance
+
+The interface follows the Azure portal layout with a light and a dark theme.
+Switch with the Light / Dark / Auto control in the top bar (or **Settings &
+data → Appearance**). Auto follows the Windows theme; the choice is remembered
+in the browser.
+
+The app opens on the **Dashboard**, which lists every strategy with its latest
+potential Put-sell and Call-sell setups. While the license is being checked a
+loading screen is shown, then the Dashboard (or Settings if the license is not
+active). Add future strategies to the `STRATEGIES` list at the top of
+`static\app.js` to show them in the sidebar and on the Dashboard.
+
+Backtest and live-test charts use TradingView Lightweight Charts™ (Apache-2.0,
+bundled in `static\vendor\`, so no internet access is needed): candles and
+volume, crosshair with OHLC legend, 1/3/5/15-minute timeframes, entry / target /
+stop / MSL / TSL levels, entry and exit markers, zoom and pan, full screen, and
+PNG export. Backtest trades can be exported to CSV.
+
+Generated data is shown as a reviewable preview and is not written to SQLite
+until you choose **Confirm & save**. Unsaved previews exist only in memory and
+are lost when the app exits. Session history lists saved sessions and previews
+created during the current app run. Open a row to review it in Overview.
+**Export PDF** opens the browser's print dialog and is available for both
+previews and saved sessions.
+
+Selecting **NIFTY 2-Day Premium** opens its session history. Open a row to load
+that session in Overview. Deleting a saved session requires confirmation and
+removes its saved option quotes; shared market candles and completed backtest
+results are retained. The Overview date label shows both the selected session
+and the latest market-data date used.
+
+If the app is not running at the configured cutoff, starting it later that day
+or before 9:15 AM on the next trading day will retry the missed session. Dhan
+Data API access must be active; without it the app reports the broker error and
+does not create a partial preview. If Dhan has not returned the completed NIFTY
+candle yet, the app reports the latest candle date it did return and retries
+every five minutes while running with valid Dhan authorization. No
+order-placement endpoints are called.
+
+The app does not read Dhan credentials from a Markdown file. API credentials
+and the resulting access token are entered/generated through **Settings &
+data** and stored encrypted in SQLite.
+Packaged installations do not require the request markdown file.
+
+The holiday calendar is shared by every strategy and uses the NSE
+trading-holiday API by default. It refreshes automatically once per day while
+the app is running; a different HTTPS API or calendar URL can be saved under
+**Settings & data** and refreshed on demand. Only dates returned by the
+configured source are used; static holiday dates are not bundled in the source
+code. Market bars and option quotes come from Dhan.
+
+## Required app license
+
+Kryllix Trade requires an active license. In your private Google Sheet, use the
+headers `Name`, `Email`, `License`, `StartDate`, `EndDate`, and `Status`
+(`ACTIVE` or `INACTIVE`). Add the `Status` column if it is not present.
+
+1. Paste `static\license-service.gs` into the Sheet's Apps Script editor.
+2. Deploy it as a Web App that executes as you, with access set to anyone.
+   Keep the Sheet itself private; the Web App returns only validation results.
+3. In **Settings & data → App license**, enter the matching email and license
+   key. The deployed Apps Script URL is configured with the app.
+
+StartDate and EndDate can be actual Google Sheets dates or text in `YYYY-MM-DD`
+format. The script also accepts slash-separated dates using the Sheet locale.
+
+The app rechecks the license with Google while running and provides no offline
+access when validation cannot be reached. **Remove license** clears the saved
+key from this device; set the Sheet's `Status` to `INACTIVE` to deactivate it
+centrally. License data, like Dhan credentials, is machine-bound and excluded
+from backups. Activate again after restoring to another device.
+The Settings screen shows the license expiry date and the number of calendar
+days remaining, based on the app's India time zone.
+
+Use **Download backup** in **Settings & data** to export saved sessions,
+strategy settings, and the shared holiday calendar. Restore replaces the
+current database. Backups exclude machine-protected Dhan credentials, access
+tokens, and license keys.
+
+## Backtest and live paper test
+
+Open **Backtest / Live Test** under **Strategies → NIFTY 2-Day Premium**. The
+backtest uses saved sessions before today, plus today's saved session after
+3:30 PM IST, and their exact saved option
+contracts, then requests Dhan 1-minute OHLC candles (in request windows of up
+to 90 days). The chart shows volume, strategy levels, entry/exit times, fills,
+and per-trade P&L. Use the chart buttons or mouse wheel to zoom, drag to pan,
+and Reset to show the full session. Entry/exit times are minute-candle timestamps, not exchange
+tick timestamps. Ambiguous candles use conservative stop-first handling, and
+the entry candle cannot claim a target reached before the entry. If Dhan has no
+intraday history for an exact saved contract, that trade is reported as a data
+gap rather than estimated from daily candles.
+
+The **Live test · Today** tab tracks the current saved or previewed PUT/CALL
+setups using Dhan option quotes and 1-minute candles while the page is open. It
+starts only during market hours (9:15 AM–3:30 PM IST), refreshes once per
+minute while the page is open, and reports one-lot mark-to-
+market P&L. Entry/exit times are the first poll that observes a threshold
+crossing, so they can be up to one polling interval later than the exchange
+event. A failed candle request shows its Dhan endpoint and HTTP status while
+live quote and P&L refreshes continue. Use Backtest for a saved session after market
+close. It is a paper test only and never places
+orders.
+
+## Development
+
+1. Install Python 3.10 or later and PowerShell.
+2. From this folder, run `.\setup-dev.ps1`. It checks the project files (including the vendored
+   chart library), creates/repairs `.venv`, installs PyInstaller, looks for Inno Setup 6
+   (`-InstallInnoSetup` installs it with winget) and runs the unit tests (`-SkipTests` skips them).
+3. Run `.\run.ps1`. The app opens in your browser and stores its database under
+   `%LOCALAPPDATA%\KryllixTrade\kryllix.sqlite3`.
+
+If PowerShell reports that script execution is disabled, invoke the script in a
+temporary PowerShell process with a process-scoped bypass. For example, to build
+the standalone executable:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+For the installer, substitute `bundle.ps1`; for development setup, substitute
+`setup-dev.ps1`. This does not change the execution policy for your account or
+machine.
+
+Use the **Stop app** button in the header to stop its local web server.
+Launching Kryllix Trade again from the Start Menu or desktop shortcut opens the
+already-running local URL instead of starting another server. Install and
+uninstall request a graceful app shutdown before replacing or removing files;
+the installer does not prompt Restart Manager to close or relaunch the app.
+
+The database location can be overridden with the `KRYLLIX_DATA_DIR` environment
+variable. Run the focused backend tests with
+`.\.venv\Scripts\python.exe -m unittest -v`.
+
+## Release artifacts (installer and portable zip)
+
+Install Inno Setup 6.6 or later, run `.\setup-dev.ps1`, then run `.\bundle.ps1`.
+If script execution is restricted, use the process-scoped PowerShell invocation
+shown above (with `-File .\bundle.ps1`).
+Pass the release version with `-Version`, for example
+`.\bundle.ps1 -Version 1.2.0` (also accepted by `.\build.ps1`). The version is
+stored in `version.txt`, so later runs without `-Version` reuse it. It is used
+in the file names, the Windows file properties, and the **version badge at the
+bottom of the app's left panel**. `version.txt` is bundled into every artifact.
+One run produces both files in `dist\`:
+
+- `KryllixTrade-Setup-<version>.exe` — the Windows installer (contains the
+  application executable).
+- `KryllixTrade-Portable-<version>.zip` — the portable edition for **macOS,
+  Linux and Windows**. It holds the Python sources plus `run.command` / `run.sh`
+  / `run.bat` launchers and `README-PORTABLE.txt`; it needs only Python 3.10+
+  and installs nothing. Its database lives in a `data` folder beside the
+  launcher.
+
+`build.ps1` alone creates the standalone executable at
+`build\app\KryllixTrade.exe`. Installers and app executables are separate
+artifacts, so install only the `*-Setup-*.exe` file.
+
+### macOS
+
+Unzip `KryllixTrade-Portable-<version>.zip`, then double-click `run.command`
+(or run `bash run.sh` in Terminal). If macOS blocks it, right-click → Open, or
+run `xattr -dr com.apple.quarantine <folder>`. Differences from Windows:
+Dhan credentials and the license key are kept in the login Keychain instead of
+DPAPI; desktop alerts use Notification Center (allow *Script Editor* in System
+Settings → Notifications; the Windows notification-center clean-up on *Clear
+all* does not apply); and the app uses a lock file for its single-instance
+check. The macOS code paths are unit-tested with mocks but have not been run
+on a real Mac yet, so please report anything unexpected.
+
+The Windows uninstaller offers separate choices to keep the local database or
+clear encrypted Dhan credentials while preserving saved sessions. Clearing all
+app data also removes the credentials. Silent uninstall keeps data by default.
+The installer and executable are currently unsigned. Windows Smart App Control
+may block locally built unsigned applications; do not disable Windows security
+to install this build. The supported release path is to sign both files with a
+trusted Authenticode code-signing certificate; Smart App Control may still
+apply its reputation checks. This project does not bypass those protections.
+
+## Playbook behavior
+
+- Uses the two most recent saved sessions on or before the selected date.
+- Applies the workbook's buffer to the two-day high/low, then rounds the put
+  reference up and call reference down to the strike interval.
+- Lists six upcoming Tuesday expiries; an expiry on a configured holiday or
+  weekend is moved back to the previous working day.
+- Builds ten put strikes below the put reference and ten call strikes above
+  the call reference.
+- A quote qualifies when its two-day low is above the workbook's percentage of
+  strike and its open interest meets the minimum. The earliest expiry with
+  qualifying quotes is shown; within that expiry, the quote with the smallest
+  premium excess over its target is selected.
+- Entry, target, main stop, trailing stop, and stop loss follow the spreadsheet's
+  percentages. When 2-day high is absent, only the main stop is used.
+
+The workbook strategy values are read-only in the app. For automated sessions,
+the underlying high/low comes from Dhan daily candles; if today's NIFTY daily
+candle is not yet available, the app requests Dhan 1-minute index candles and
+aggregates that exact date's high/low. It will not substitute another date.
+Option OI and current premium come from Dhan's option chain. Daily option
+candles provide the two-session premium range; if a day is missing, the app
+aggregates that exact contract's 1-minute candles for the missing date. The app
+does not submit orders or provide financial advice. Dates from the shared
+holiday source are used to choose trading sessions and expiries; refresh the
+calendar regularly.
+
+Official API references:
+
+- [Dhan authentication](https://dhanhq.co/docs/v2/authentication/)
+- [Dhan historical data](https://dhanhq.co/docs/v2/historical-data/)
+- [Dhan option chain](https://dhanhq.co/docs/v2/option-chain/)

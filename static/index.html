@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#1b1a19">
+    <meta name="color-scheme" content="light dark">
+    <title>Kryllix Trade — Options workspace</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/static/app.css">
+    <script src="/static/theme.js"></script>
+  </head>
+  <body class="app-loading">
+    <svg class="icon-sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+      <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5"/></symbol>
+      <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M2 20h20"/></symbol>
+      <symbol id="i-candles" viewBox="0 0 24 24"><path d="M7 3v3M7 14v4M7 6h0M5 6h4v8H5zM17 5v3M17 17v3M15 8h4v9h-4z"/></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5M12 7v5l3 2"/></symbol>
+      <symbol id="i-database" viewBox="0 0 24 24"><path d="M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24"><path d="M3 5h18v14H3zM3 10h18M3 15h18M9 5v14M15 5v14"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4v6M8 14v6"/></symbol>
+      <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3M7.5 15h9"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7M21 4v5h-5"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M4 20h16"/></symbol>
+      <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></symbol>
+      <symbol id="i-monitor" viewBox="0 0 24 24"><path d="M3 4h18v12H3zM8 20h8M12 16v4"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3l10 18H2zM12 10v5M12 18h.01"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+      <symbol id="i-trend-up" viewBox="0 0 24 24"><path d="M3 17l6-6 4 4 8-8M15 7h6v6"/></symbol>
+      <symbol id="i-trend-down" viewBox="0 0 24 24"><path d="M3 7l6 6 4-4 8 8M15 17h6v-6"/></symbol>
+      <symbol id="i-calendar" viewBox="0 0 24 24"><path d="M4 5h16v16H4zM4 10h16M9 3v4M15 3v4"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3M14 9l2 2"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0"/></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/></symbol>
+      <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></symbol>
+      <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+      <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v12H4zM12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"/></symbol>
+    </svg>
+
+    <header class="topbar">
+      <button class="menu-toggle" id="menu-toggle" type="button" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false"><svg class="icon"><use href="#i-menu"/></svg></button>
+      <a class="brand" href="#" aria-label="Kryllix Trade home" data-view="dashboard">
+        <span class="brand-mark"><img src="/static/favicon.svg" alt=""></span>
+        <span class="brand-copy"><strong>Kryllix Trade</strong><small>Trading desk</small></span>
+      </a>
+      <div class="top-actions">
+        <span class="top-chip" id="market-chip" title="NSE equity derivatives session"><i class="dot"></i><span>NSE</span><b id="market-clock">--:--</b></span>
+        <span class="top-chip" id="dhan-chip" title="Dhan data connection"><i class="dot"></i><span>Dhan</span><b id="dhan-chip-text">…</b></span>
+        <div class="popover-host">
+          <button class="icon-action" id="alert-bell" type="button" aria-label="Alerts" aria-expanded="false" aria-controls="alert-popover">
+            <svg class="icon"><use href="#i-bell"/></svg><span class="badge" id="alert-badge" hidden>0</span>
+          </button>
+          <div class="popover" id="alert-popover" hidden>
+            <div class="popover-head"><strong>Trade alerts</strong><span class="popover-actions"><button class="link-button" data-alerts-clear type="button">Clear all</button><button class="link-button" id="alert-open-settings" type="button">Settings</button></span></div>
+            <div class="alert-list" id="alert-list"><p class="empty-state compact">No alerts yet.</p></div>
+          </div>
+        </div>
+        <div class="theme-switch" role="radiogroup" aria-label="Theme">
+          <button type="button" role="radio" aria-checked="false" data-theme-mode="light" title="Light theme"><svg class="icon"><use href="#i-sun"/></svg><span>Light</span></button>
+          <button type="button" role="radio" aria-checked="false" data-theme-mode="dark" title="Dark theme"><svg class="icon"><use href="#i-moon"/></svg><span>Dark</span></button>
+          <button type="button" role="radio" aria-checked="true" data-theme-mode="system" title="Match system theme"><svg class="icon"><use href="#i-monitor"/></svg><span>Auto</span></button>
+        </div>
+        <button id="exit-app" class="exit-button" title="Stop the local server"><svg class="icon"><use href="#i-power"/></svg><span>Stop app</span></button>
+        <button class="avatar" aria-label="Kryllix workspace">KT</button>
+      </div>
+    </header>
+    <div id="boot-screen" class="boot-screen" role="status" aria-live="polite">
+      <span class="spinner large" aria-hidden="true"></span>
+      <strong>Checking your license…</strong>
+      <small>Loading your workspace</small>
+    </div>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar">
+        <nav class="main-nav" id="main-nav" aria-label="Main navigation">
+          <button class="nav-item nav-link licensed-only" data-view="dashboard" type="button"><svg class="icon"><use href="#i-home"/></svg>Dashboard</button>
+          <div class="nav-label licensed-only">Strategies</div>
+          <div id="strategy-nav" class="licensed-only"></div>
+          <p class="nav-hint licensed-only">More strategies will appear here as they are added.</p>
+          <div class="nav-label app-nav-label">App</div>
+          <button class="nav-item nav-link" data-view="settings" type="button"><svg class="icon"><use href="#i-settings"/></svg>Settings &amp; data</button>
+        </nav>
+        <div class="sidebar-foot">
+          <div class="sidebar-bottom licensed-only">
+            <div class="local-card"><svg class="icon"><use href="#i-shield"/></svg><div><strong>Private workspace</strong><small>Data stays on this device</small></div></div>
+            <p>Options are high risk. Review every level before acting.</p>
+          </div>
+          <div class="app-version" id="app-version-row" title="Installed version"><span>Kryllix Trade</span><b id="app-version">v…</b></div>
+        </div>
+      </aside>
+
+      <main class="main-area">
+        <div class="breadcrumb"><span>Home</span><b>›</b><strong id="current-section">Dashboard</strong></div>
+        <div id="notice" class="notice" role="status" hidden></div>
+
+        <section class="view" id="view-dashboard">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-home"/></svg></span><div><h1>Dashboard</h1><p>Your strategies and their latest potential setups. New strategies are listed here automatically.</p></div></div>
+            <div class="heading-actions"><button id="dashboard-refresh" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button></div>
+          </div>
+          <div class="status-strip" id="dashboard-status"></div>
+          <div class="strategy-list" id="dashboard-strategies"></div>
+          <p class="disclaimer">For research and planning only. This tool does not provide financial advice or place orders.</p>
+        </section>
+
+        <section class="view" id="view-sessions">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-history"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM</div><h1>Session history</h1><p>Open any saved session to load its market data and strategy results. Deleting a saved session requires confirmation.</p></div></div>
+          </div>
+          <article class="panel table-panel">
+            <div class="panel-heading"><div><div><h2>Saved sessions</h2><p>Saved snapshots and previews created during this app run.</p></div></div><span class="count-badge" id="session-history-count">0 sessions</span></div>
+            <div class="table-wrap"><table><thead><tr><th>Session date</th><th>Data through</th><th>Status</th><th>Action</th></tr></thead><tbody id="session-history"></tbody></table></div>
+          </article>
+        </section>
+
+        <section class="view" id="view-overview">
+          <div class="page-heading strategy-page-heading">
+            <div class="heading-main">
+              <span class="heading-icon"><svg class="icon"><use href="#i-layers"/></svg></span>
+              <div>
+                <div class="eyebrow"><span class="eyebrow-dot"></span>ACTIVE STRATEGY</div>
+                <h1>NIFTY 2-Day Premium</h1>
+                <p>Review market references and potential option setups for a selected session.</p>
+              </div>
+            </div>
+            <div class="date-picker">
+              <label for="session-date">Session date</label>
+              <div><input id="session-date" type="date"><button id="refresh-button" class="icon-button" aria-label="Refresh session" title="Refresh"><svg class="icon"><use href="#i-refresh"/></svg></button></div>
+            </div>
+          </div>
+
+          <div class="calendar-warning" id="calendar-warning" role="alert" hidden>
+            <svg class="icon"><use href="#i-calendar"/></svg>
+            <div><strong id="calendar-warning-title">Market closed</strong><small id="calendar-warning-detail"></small></div>
+          </div>
+
+          <div class="automation-banner" id="automation-banner">
+            <div class="automation-copy"><span class="automation-indicator" id="automation-indicator"></span><span class="spinner" id="automation-spinner" aria-hidden="true" hidden></span><div><strong id="automation-title">Connect Dhan for automatic sessions</strong><small id="automation-detail">Dhan connection is shared across all strategies.</small></div></div>
+            <div class="automation-actions">
+              <button id="create-session" class="primary-button" disabled>Generate preview</button>
+              <button id="save-session" class="secondary-button" type="button" hidden>Confirm &amp; save</button>
+              <button id="export-pdf" class="secondary-button" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>Export PDF</button>
+            </div>
+            <div class="progress-bar" id="build-progress" role="progressbar" aria-label="Fetching data from Dhan" hidden></div>
+          </div>
+
+          <div class="section-heading">
+            <div><div class="eyebrow">YOUR MARKET SNAPSHOT</div><h2>Session at a glance</h2><span class="report-status" id="report-status"></span></div>
+            <span class="subtle" id="snapshot-date"></span>
+          </div>
+          <div class="metric-grid">
+            <article class="metric-card"><div class="metric-label">2-day high <svg class="icon metric-symbol"><use href="#i-trend-up"/></svg></div><strong id="metric-high">—</strong><small>Highest high from the last 2 sessions</small></article>
+            <article class="metric-card"><div class="metric-label">2-day low <svg class="icon metric-symbol"><use href="#i-trend-down"/></svg></div><strong id="metric-low">—</strong><small>Lowest low from the last 2 sessions</small></article>
+            <article class="metric-card accent-card"><div class="metric-label">Put sell strike <span class="metric-symbol">P</span></div><strong id="metric-put">—</strong><small>Buffered and rounded up to strike step</small></article>
+            <article class="metric-card"><div class="metric-label">Call sell strike <span class="metric-symbol">C</span></div><strong id="metric-call">—</strong><small>Buffered and rounded down to strike step</small></article>
+          </div>
+
+          <div class="section-heading setup-heading">
+            <div><div class="eyebrow">RULE 04 · PREMIUM + OPEN INTEREST</div><h2>Potential setups</h2></div>
+            <button class="text-button" data-navigate="chain">View option chain →</button>
+          </div>
+          <div class="setup-grid">
+            <article class="setup-card" id="put-setup"></article>
+            <article class="setup-card" id="call-setup"></article>
+          </div>
+          <div class="expiry-panel">
+            <div class="expiry-title"><div><div class="eyebrow">UPCOMING CONTRACTS</div><h3>Tuesday expiries</h3></div><span class="subtle">Holiday-adjusted</span></div>
+            <div class="expiry-list" id="expiry-list"></div>
+          </div>
+          <p class="disclaimer">For research and planning only. This tool does not provide financial advice or place orders.</p>
+        </section>
+
+        <section class="view" id="view-market">
+          <div class="page-heading"><div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-database"/></svg></span><div><div class="eyebrow">DHAN MARKET DATA</div><h1>Daily price data</h1><p>Completed NIFTY sessions are imported from Dhan when a session is prepared after the configured cutoff.</p></div></div></div>
+          <div class="content-grid">
+            <article class="panel">
+              <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-info"/></svg></span><div><h2>Reference levels</h2><p>Calculated from your two latest sessions.</p></div></div></div>
+              <div class="reference-list" id="reference-levels"></div>
+            </article>
+          </div>
+          <article class="panel table-panel">
+            <div class="panel-heading"><div><div><h2>Session history</h2><p>Daily high and low values imported from Dhan.</p></div></div><span class="count-badge" id="bar-count">0 sessions</span></div>
+            <div class="table-wrap"><table><thead><tr><th>Session date</th><th class="num">High</th><th class="num">Low</th><th class="num">Range</th></tr></thead><tbody id="bars-table"></tbody></table></div>
+          </article>
+        </section>
+
+        <section class="view" id="view-chain">
+          <div class="page-heading"><div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-grid"/></svg></span><div><div class="eyebrow">DHAN OPTION DATA</div><h1>Option chain</h1><p>Session snapshots import option premiums, daily ranges, and open interest automatically from Dhan.</p></div></div></div>
+          <div class="section-heading compact-heading"><div><div class="eyebrow">RULE 04 · STRIKES × EXPIRIES</div><h2>Candidate matrix</h2></div><span class="subtle">A match needs a complete two-day low above target and minimum OI</span></div>
+          <div class="chain-grid">
+            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon mint">P</span><div><h2>Put sell candidates</h2><p>Strike ladder below the buffered high.</p></div></div></div><div id="put-table" class="table-wrap"></div></article>
+            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon blue">C</span><div><h2>Call sell candidates</h2><p>Strike ladder above the buffered low.</p></div></div></div><div id="call-table" class="table-wrap"></div></article>
+          </div>
+          <article class="panel table-panel">
+            <div class="panel-heading"><div><div><h2>Imported quotes</h2><p>Latest option observations fetched from Dhan.</p></div></div><span class="count-badge" id="quote-count">0 quotes</span></div>
+            <div class="table-wrap"><table><thead><tr><th>Expiry</th><th>Side</th><th class="num">Strike</th><th class="num">2-day high</th><th class="num">2-day low</th><th class="num">Open interest</th><th>Updated</th></tr></thead><tbody id="quotes-table"></tbody></table></div>
+          </article>
+        </section>
+
+        <section class="view" id="view-rules">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-sliders"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM</div><h1>Strategy rules</h1><p>Timing and calculation rules used only by this strategy.</p></div></div>
+          </div>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-calendar"/></svg></span><div><h2>Session cutoff</h2><p>Choose when a generated session changes from today to the next trading day.</p></div></div></div>
+            <form id="session-cutoff-form" class="cutoff-form">
+              <label for="session-cutoff-time">Daily cutoff time <span>IST</span></label>
+              <div class="cutoff-controls">
+                <input id="session-cutoff-time" name="session_cutoff_time" type="time" required>
+                <button class="primary-button" type="submit">Save cutoff</button>
+              </div>
+              <p class="form-help">Choose 03:00 AM through 02:00 AM the following day (IST); 02:01–02:59 AM is outside the allowed range. Before the cutoff, the session date is today; at or after it, the next trading day uses the latest completed market data. Sessions are never created for NSE holidays or weekends.</p>
+            </form>
+          </article>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>Entry start time</h2><p>Backtests and live tests take entries only from this time onwards.</p></div></div></div>
+            <form id="entry-start-form" class="cutoff-form">
+              <label for="entry-start-time">Take entries from <span>IST</span></label>
+              <div class="cutoff-controls">
+                <input id="entry-start-time" name="entry_start_time" type="time" min="09:15" max="15:29" required>
+                <button class="primary-button" type="submit">Save entry time</button>
+              </div>
+              <p class="form-help">Default 09:30. Choose a time from 09:15 to 15:29. Price moves before this time are ignored for entries: a setup whose entry level was touched earlier is entered at the first candle at or after this time that reaches the level. The setting applies to the Backtest, the Live test, and desktop alerts.</p>
+            </form>
+          </article>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-check"/></svg></span><div><h2>Calculation rules</h2><p>These values come from the strategy workbook.</p></div></div></div>
+            <div id="playbook-summary" class="settings-summary"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-target"/></svg></span><div><h2>Trade management</h2><p>How backtests and live tests treat each entry.</p></div></div></div>
+            <ul class="rule-list">
+              <li>The sell order rests at the entry level and becomes active at the configured entry start time (default 09:30 IST); each time price reaches it after that, a new entry is recorded.</li>
+              <li>Every entry closes on its own target or stop loss (stop loss first if one candle touches both).</li>
+              <li>After an exit, price must trade back below the entry level before the next entry can trigger.</li>
+              <li>Open entries are closed at the last price when the session ends. P&amp;L is one lot, gross of fees and taxes.</li>
+            </ul>
+          </article>
+          <p class="disclaimer">Strategy calculations are for research and planning only. They do not place orders or provide financial advice.</p>
+        </section>
+
+        <section class="view" id="view-backtest">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-flask"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · PAPER PERFORMANCE</div><h1>Backtest / Live Test</h1><p>Replay saved sessions or follow today's setups on a trading-style chart. Every entry, re-entry, target and stop loss is recorded with its own P&amp;L. No orders are placed.</p></div></div>
+          </div>
+          <div class="test-tabs" role="tablist" aria-label="Test type">
+            <button class="test-tab active" id="backtest-tab" type="button" role="tab" aria-selected="true">Backtest</button>
+            <button class="test-tab" id="live-test-tab" type="button" role="tab" aria-selected="false">Live test · Today <span class="live-dot" id="live-tab-dot" hidden></span></button>
+          </div>
+
+          <div id="backtest-panel" class="test-panel">
+            <article class="panel run-bar">
+              <form id="backtest-form" class="run-form">
+                <div class="run-field"><label for="backtest-from">From</label><input id="backtest-from" name="from_date" type="date" required></div>
+                <div class="run-field"><label for="backtest-to">To</label><input id="backtest-to" name="to_date" type="date" required></div>
+                <div class="chip-group" id="backtest-ranges" role="group" aria-label="Quick date ranges">
+                  <button type="button" data-range="7">Last 7 days</button>
+                  <button type="button" data-range="30">Last 30 days</button>
+                  <button type="button" data-range="all">All saved</button>
+                </div>
+                <button class="primary-button" type="submit" id="run-backtest"><svg class="icon"><use href="#i-play"/></svg>Run backtest</button>
+                <span class="count-badge" id="backtest-availability">Checking saved history</span>
+              </form>
+              <div class="run-progress" id="backtest-progress-bar" hidden><span id="backtest-progress-fill"></span></div>
+              <p class="run-note" id="backtest-progress" role="status">No backtest run yet. It replays your saved option contracts on Dhan 1-minute candles; missing history is shown as a data gap, never estimated. Today's saved session is available after 3:30 PM IST.</p>
+            </article>
+            <div class="kpi-strip" id="backtest-metrics"></div>
+            <div class="terminal">
+              <article class="panel terminal-chart">
+                <div class="terminal-head">
+                  <div><h2 id="backtest-candle-title">Trade chart</h2><p id="backtest-candle-subtitle">Run a backtest, then pick a trade from the list.</p></div>
+                  <span class="outcome-badge" id="backtest-candle-status">No trade selected</span>
+                </div>
+                <div class="chip-row" id="backtest-trade-details"></div>
+                <div class="chart-host" id="backtest-candle-chart"></div>
+                <div class="entries-block" id="backtest-entries-block" hidden>
+                  <div class="entries-head"><h3>Entries &amp; exits</h3><span class="subtle" id="backtest-entries-summary"></span></div>
+                  <div class="table-wrap"><table class="entries-table"><thead><tr><th>#</th><th>Entry</th><th class="num">Entry price</th><th>Exit</th><th class="num">Exit price</th><th>Outcome</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="backtest-entries"></tbody></table></div>
+                </div>
+              </article>
+              <aside class="panel terminal-list">
+                <div class="list-head"><h2>Trades</h2><span class="count-badge" id="backtest-trade-count">0 trades</span><button class="secondary-button small" id="export-trades" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>CSV</button></div>
+                <div class="chip-group" id="trade-filters" role="group" aria-label="Filter trades">
+                  <button type="button" class="active" data-filter="all">All</button>
+                  <button type="button" data-filter="PUT">Put</button>
+                  <button type="button" data-filter="CALL">Call</button>
+                  <button type="button" data-filter="win">Wins</button>
+                  <button type="button" data-filter="loss">Losses</button>
+                </div>
+                <div class="trade-list" id="backtest-trades"><p class="empty-state">No results yet.</p></div>
+              </aside>
+            </div>
+            <article class="panel">
+              <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-chart"/></svg></span><div><h2>Equity curve</h2><p>Cumulative one-lot gross P&amp;L by saved session.</p></div></div></div>
+              <div class="pnl-host" id="backtest-chart"></div>
+            </article>
+          </div>
+
+          <div id="live-test-panel" class="test-panel" hidden>
+            <article class="panel run-bar">
+              <div class="live-bar">
+                <span class="live-state" id="live-test-state"><i></i><span id="live-test-status">Not started</span></span>
+                <button class="primary-button" id="start-live-test" type="button"><svg class="icon"><use href="#i-play"/></svg>Start today's live test</button>
+                <button class="secondary-button" id="stop-live-test" type="button" disabled><svg class="icon"><use href="#i-stop"/></svg>Stop</button>
+                <span class="run-note" id="live-test-note">Monitoring starts by itself during market hours once today's session exists, and replays the day from the 9:15 open. Desktop alerts fire on entry, target and stop loss.</span>
+              </div>
+              <p class="chart-warning" id="live-test-chart-warning" role="status" hidden></p>
+            </article>
+            <div class="kpi-strip" id="live-test-metrics"></div>
+            <div class="terminal">
+              <article class="panel terminal-chart">
+                <div class="terminal-head">
+                  <div><h2 id="live-chart-title">Today's option chart</h2><p id="live-chart-subtitle">Start the paper test to load 1-minute candles.</p></div>
+                  <span class="outcome-badge" id="live-chart-status">Not started</span>
+                </div>
+                <div class="chip-row" id="live-test-details"></div>
+                <div class="chart-host" id="live-test-candle-chart"></div>
+                <div class="entries-block" id="live-entries-block" hidden>
+                  <div class="entries-head"><h3>Entries &amp; exits</h3><span class="subtle" id="live-entries-summary"></span></div>
+                  <div class="table-wrap"><table class="entries-table"><thead><tr><th>#</th><th>Entry</th><th class="num">Entry price</th><th>Exit</th><th class="num">Exit / mark</th><th>Status</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="live-entries"></tbody></table></div>
+                </div>
+              </article>
+              <aside class="panel terminal-list">
+                <div class="list-head"><h2>Legs</h2></div>
+                <div class="trade-list" id="live-test-legs"><p class="empty-state">No paper test is active.</p></div>
+                <div class="list-head alerts-head"><h2>Alerts</h2><span class="count-badge" id="live-alert-count">0</span><button class="secondary-button small" data-alerts-clear type="button">Clear all</button></div>
+                <div class="alert-list" id="live-alerts"><p class="empty-state compact">No alerts yet today.</p></div>
+              </aside>
+            </div>
+            <article class="panel">
+              <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-chart"/></svg></span><div><h2>Today's P&amp;L</h2><p>Minute-by-minute, one lot per leg, gross before charges — rebuilt from the 9:15 open.</p></div></div></div>
+              <div class="pnl-host" id="live-test-chart"></div>
+            </article>
+          </div>
+        </section>
+
+        <section class="view" id="view-settings">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-settings"/></svg></span><div><div class="eyebrow">SHARED APP SETTINGS</div><h1>Settings &amp; data</h1><p>Activate your license to unlock the workspace. Dhan, alerts and the holiday calendar are shared by every strategy.</p></div></div>
+          </div>
+          <div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Settings sections">
+            <button type="button" class="active" role="tab" data-settings-tab="license"><svg class="icon"><use href="#i-key"/></svg>License</button>
+            <button type="button" role="tab" data-settings-tab="dhan"><svg class="icon"><use href="#i-link"/></svg>Dhan</button>
+            <button type="button" role="tab" data-settings-tab="alerts"><svg class="icon"><use href="#i-bell"/></svg>Alerts</button>
+            <button type="button" role="tab" data-settings-tab="calendar"><svg class="icon"><use href="#i-calendar"/></svg>Holiday calendar</button>
+            <button type="button" role="tab" data-settings-tab="backup"><svg class="icon"><use href="#i-database"/></svg>Backup</button>
+            <button type="button" role="tab" data-settings-tab="appearance"><svg class="icon"><use href="#i-sun"/></svg>Appearance</button>
+          </div>
+
+          <article class="panel license-panel" id="license-panel" data-settings-panel="license">
+            <div class="panel-heading">
+              <div><span class="panel-icon mint"><svg class="icon"><use href="#i-key"/></svg></span><div><h2>App license</h2><p>Contact your administrator for a license or help with activation.</p></div></div>
+              <span class="count-badge" id="license-status-badge">Checking license</span>
+            </div>
+            <p class="license-status-message" id="license-status-message" role="status">Connect to the Google license service to activate this app.</p>
+            <div class="license-expiry-summary" id="license-expiry-summary" hidden>
+              <div><span>Time remaining</span><strong id="license-days-remaining">—</strong></div>
+              <p id="license-expiry-date"></p>
+            </div>
+            <form id="license-form" class="license-form">
+              <div class="form-grid">
+                <label>License email<input name="email" type="email" autocomplete="email" required></label>
+                <label>License key<input name="license" type="password" autocomplete="off" required></label>
+              </div>
+              <div class="license-actions">
+                <button class="primary-button" type="submit">Activate / check license</button>
+                <button class="secondary-button" id="deactivate-license" type="button">Deactivate on this device</button>
+              </div>
+            </form>
+            <p class="form-help">Need a new license or renewal? Contact your administrator.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="dhan" hidden>
+            <div class="panel-heading">
+              <div><span class="panel-icon mint"><svg class="icon"><use href="#i-link"/></svg></span><div><h2>Dhan data connection</h2><p>One read-only connection for all strategies.</p></div></div>
+              <span class="count-badge" id="dhan-connection-status">Not connected</span>
+            </div>
+            <p class="integration-note">Enter your Dhan client ID, 4–8 digit PIN and the TOTP secret from Dhan's authenticator setup (Dhan Web → DhanHQ Trading APIs → Setup TOTP). They are protected by your operating system (Windows DPAPI or the macOS Keychain) and only a reference is kept in this app's SQLite database. The app then generates and renews the 24-hour access token by itself, so you never have to authorize again. Only read-only data requests are made.</p>
+            <form id="dhan-form" class="form-grid quote-form">
+              <label>Client ID<input name="client_id" inputmode="numeric" autocomplete="off" required></label>
+              <label>Dhan PIN<input name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="Leave blank to keep saved"></label>
+              <label>TOTP secret<input name="totp_secret" type="password" autocomplete="off" placeholder="Leave blank to keep saved"></label>
+              <details class="advanced-auth">
+                <summary>Alternative: browser consent with API key</summary>
+                <p class="integration-note">Optional. Register this exact Redirect URL in Dhan: <code>http://127.0.0.1:8765/api/dhan/oauth/callback</code>. Browser-consent tokens expire after 24 hours and must be approved again, so prefer the PIN and TOTP method above.</p>
+                <div class="form-grid">
+                  <label>Dhan API key<input name="api_key" type="password" autocomplete="off" placeholder="Leave blank to keep saved"></label>
+                  <label>Dhan API secret<input name="api_secret" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved"></label>
+                </div>
+              </details>
+              <div class="dhan-actions">
+                <button id="test-dhan" class="secondary-button" type="button">Revalidate connection</button>
+                <button id="revoke-dhan" class="secondary-button" type="button">Revoke credentials</button>
+                <button class="primary-button" type="submit">Save &amp; connect</button>
+              </div>
+            </form>
+            <p class="integration-note" id="dhan-help">With PIN and TOTP saved, the access token is renewed automatically whenever the app is running. No order-placement endpoints are used.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="alerts" hidden>
+            <div class="panel-heading">
+              <div><span class="panel-icon blue"><svg class="icon"><use href="#i-bell"/></svg></span><div><h2>Desktop alerts</h2><p>Native notifications for live trading days.</p></div></div>
+              <span class="count-badge" id="alerts-state-badge">On</span>
+            </div>
+            <p class="integration-note">When today's session exists, the app watches both setups all through market hours — even if this page is closed — and shows a desktop notification with the strategy name when an entry, target or stop loss is hit. It replays the day from the 9:15 open, so nothing that happened before the app started is missed (older events are listed without a popup). Alerts are never sent on NSE holidays or weekends.</p>
+            <label class="switch-row"><input type="checkbox" id="alerts-toggle"><span class="switch"></span><span><strong>Desktop alerts</strong><small>Entry hit · Target hit · Stop loss hit</small></span></label>
+            <div class="license-actions"><button class="secondary-button" id="test-alert" type="button"><svg class="icon"><use href="#i-bell"/></svg>Send a test notification</button></div>
+            <p class="form-help">If the test does not appear, check your system notification settings (Windows: Settings → System → Notifications and Focus assist; macOS: System Settings → Notifications → Script Editor) and that Do not disturb is off.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="calendar" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-calendar"/></svg></span><div><h2>Shared holiday calendar</h2><p>Used by all strategies when selecting trading and expiry dates. No session can be created on a holiday.</p></div></div></div>
+            <div class="content-grid holiday-layout">
+              <div class="source-panel">
+                <p>Holiday data refreshes automatically once per day. You can use the NSE calendar or set another HTTPS data source.</p>
+                <a class="source-link" href="https://www.nseindia.com/resources/exchange-communication-holidays" target="_blank" rel="noreferrer">Open NSE holiday calendar <svg class="icon inline"><use href="#i-external"/></svg></a>
+                <form id="holiday-source-form" class="source-form">
+                  <label>Holiday API or calendar URL<input name="holiday_source_url" type="url" autocomplete="url" required></label>
+                  <button class="secondary-button" type="submit">Save holiday source</button>
+                </form>
+                <p class="integration-note" id="holiday-sync-status">The calendar has not been refreshed yet.</p>
+                <button id="sync-holidays" class="secondary-button"><svg class="icon"><use href="#i-refresh"/></svg>Refresh holidays now</button>
+              </div>
+            </div>
+            <div class="table-panel">
+              <div class="panel-heading"><div><div><h2>Holiday dates</h2><p>Imported from the shared holiday data source.</p></div></div><span class="count-badge" id="holiday-count">0 dates</span></div>
+              <div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Source</th></tr></thead><tbody id="holidays-table"></tbody></table></div>
+            </div>
+          </article>
+
+          <article class="panel" data-settings-panel="backup" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-database"/></svg></span><div><h2>Backup &amp; restore</h2><p>Move saved sessions and settings to another computer.</p></div></div></div>
+            <div class="backup-grid">
+              <div class="backup-card">
+                <h3>Create a backup</h3>
+                <p>Download a SQLite file with your saved market sessions, strategy settings, and shared holiday data.</p>
+                <a id="download-backup" class="primary-button button-link" href="/api/backup"><svg class="icon"><use href="#i-download"/></svg>Download backup</a>
+              </div>
+              <div class="backup-card">
+                <h3>Restore a backup</h3>
+                <p>Restoring replaces this app's saved data. Dhan credentials are not included; authorize Dhan again after moving to another machine.</p>
+                <form id="restore-form" class="restore-form">
+                  <label for="restore-file">Kryllix Trade backup file</label>
+                  <input id="restore-file" name="backup" type="file" accept=".sqlite3,.db,application/vnd.sqlite3" required>
+                  <button class="secondary-button" type="submit"><svg class="icon"><use href="#i-upload"/></svg>Restore selected backup</button>
+                </form>
+              </div>
+            </div>
+            <p class="disclaimer">Backups exclude machine-protected Dhan credentials and access tokens.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="appearance" hidden>
+            <div class="panel-heading">
+              <div><span class="panel-icon blue"><svg class="icon"><use href="#i-sun"/></svg></span><div><h2>Appearance</h2><p>Choose the theme. Auto follows your system setting.</p></div></div>
+              <div class="theme-switch" role="radiogroup" aria-label="Theme">
+                <button type="button" role="radio" aria-checked="false" data-theme-mode="light"><svg class="icon"><use href="#i-sun"/></svg><span>Light</span></button>
+                <button type="button" role="radio" aria-checked="false" data-theme-mode="dark"><svg class="icon"><use href="#i-moon"/></svg><span>Dark</span></button>
+                <button type="button" role="radio" aria-checked="true" data-theme-mode="system"><svg class="icon"><use href="#i-monitor"/></svg><span>Auto</span></button>
+              </div>
+            </div>
+            <p class="form-help">Charts follow the theme too. Chart library: TradingView Lightweight Charts™ (Apache-2.0).</p>
+          </article>
+        </section>
+      </main>
+    </div>
+    <script src="/static/vendor/lightweight-charts.js"></script>
+    <script src="/static/trading-chart.js"></script>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

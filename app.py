@@ -1,0 +1,5104 @@
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import struct
+import subprocess
+import csv
+import copy
+import io
+import ipaddress
+import errno
+import html
+import math
+import os
+import re
+import secrets
+import socket
+import time
+import sqlite3
+import sys
+import tempfile
+import threading
+import uuid
+import urllib.error
+import urllib.request
+import webbrowser
+from http.cookiejar import CookieJar
+import ctypes
+try:  # only needed for the Windows-specific code paths below
+    import ctypes.wintypes
+except (ImportError, ValueError):
+    pass
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from html.parser import HTMLParser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+
+
+APP_NAME = "Kryllix Trade"
+HOLIDAY_CALENDAR_PAGE = "https://www.nseindia.com/resources/exchange-communication-holidays"
+HOLIDAY_SOURCE = "https://www.nseindia.com/api/holiday-master?type=trading"
+DHAN_API = "https://api.dhan.co/v2"
+DHAN_AUTH = "https://auth.dhan.co"
+DHAN_CALLBACK_HOST = "127.0.0.1"
+DHAN_CALLBACK_PORT = 8765
+DHAN_CALLBACK_PATH = "/api/dhan/oauth/callback"
+DHAN_CALLBACK_URI = (
+    f"http://{DHAN_CALLBACK_HOST}:{DHAN_CALLBACK_PORT}{DHAN_CALLBACK_PATH}"
+)
+IST = timezone(timedelta(hours=5, minutes=30), "IST")
+SESSION_MORNING_CUTOFF = datetime_time(9, 15)
+SESSION_RETRY_MINUTES = 5
+STRATEGY_ID = "nifty-two-day-premium"
+STRATEGY_NAME = "NIFTY 2-Day Premium"
+DEFAULT_SESSION_CUTOFF = "15:45"
+DEFAULT_SESSION_CUTOFF_TIME = datetime_time.fromisoformat(DEFAULT_SESSION_CUTOFF)
+DEFAULT_ENTRY_START = "09:30"
+APP_MUTEX_NAME = r"Local\KryllixTradeRunning"
+MAX_BACKUP_BYTES = 100_000_000
+HOLIDAY_SYNC_INTERVAL = timedelta(hours=24)
+MAX_HOLIDAY_RESPONSE_BYTES = 2_000_000
+LICENSE_RECHECK_SECONDS = 60
+MAX_LICENSE_RESPONSE_BYTES = 64_000
+DHAN_TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
+DHAN_TOKEN_RETRY_SECONDS = 120
+DHAN_TOKEN_CHECK_SECONDS = 60
+DHAN_INSTRUMENT_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
+MAX_INSTRUMENT_MASTER_BYTES = 100_000_000
+LICENSE_SERVICE_URL = (
+    "https://script.google.com/macros/s/AKfycbyB_X9dZcZFIqMj0iwQVxIEj6SP72SH2LR8pBPqh78-rDyV_6CsBIurixVGaJg9vdcq/exec"
+)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TH32CS_SNAPPROCESS = 0x00000002
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "symbol": "NIFTY",
+    "buffer_pct": 0.15,
+    "strike_step": 50,
+    "premium_pct": 0.85,
+    "min_open_interest": 32000,
+    "entry_discount_pct": 10,
+    "target_pct": 75,
+    "main_stop_pct": 75,
+    "trailing_stop_pct": 10,
+    "underlying_security_id": 13,
+}
+
+if getattr(sys, "frozen", False):
+    ASSET_DIR = Path(sys._MEIPASS)  # type: ignore[attr-defined]
+else:
+    ASSET_DIR = Path(__file__).resolve().parent
+
+if os.environ.get("KRYLLIX_DATA_DIR"):
+    DATA_DIR = Path(os.environ["KRYLLIX_DATA_DIR"]).expanduser().resolve()
+elif os.environ.get("LOCALAPPDATA"):
+    DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / "KryllixTrade"
+elif sys.platform == "darwin":
+    DATA_DIR = Path.home() / "Library" / "Application Support" / "KryllixTrade"
+else:
+    DATA_DIR = Path.home() / ".kryllix-trade"
+
+DB_PATH = DATA_DIR / "kryllix.sqlite3"
+RUNTIME_PATH = DATA_DIR / "runtime.json"
+
+
+def _read_app_version() -> str:
+    """The release version comes from version.txt, which the build scripts bundle."""
+    try:
+        return (ASSET_DIR / "version.txt").read_text(encoding="utf-8").strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+APP_VERSION = _read_app_version()
+
+
+class RequestError(ValueError):
+    pass
+
+
+class DhanApiError(RequestError):
+    pass
+
+
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool:
+        try:
+            return bool(super().__exit__(exc_type, exc_value, traceback))
+        finally:
+            self.close()
+
+
+def connect_db(path: Path = DB_PATH) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, factory=ClosingConnection)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def _dpapi_transform(data: bytes, *, protect: bool) -> bytes:
+    if os.name != "nt":
+        raise RequestError("Windows DPAPI is only available on Windows.")
+
+    class DataBlob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", ctypes.wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+        ]
+
+    source_buffer = ctypes.create_string_buffer(data)
+    source = DataBlob(
+        len(data),
+        ctypes.cast(source_buffer, ctypes.POINTER(ctypes.c_ubyte)),
+    )
+    destination = DataBlob()
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    if protect:
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(source), None, None, None, None, 0x1, ctypes.byref(destination)
+        )
+    else:
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(source), None, None, None, None, 0x1, ctypes.byref(destination)
+        )
+    if not ok:
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(destination.pbData, destination.cbData)
+    finally:
+        kernel32.LocalFree(destination.pbData)
+
+
+KEYCHAIN_PREFIX = b"keychain:"
+KEYCHAIN_SERVICE = "Kryllix Trade"
+SECRET_FILE_PREFIX = b"secretfile:"
+
+
+def _platform() -> str:
+    if os.name == "nt":
+        return "windows"
+    return "macos" if sys.platform == "darwin" else "linux"
+
+
+def _security_command(command: str) -> str:
+    """Runs one macOS `security` command, passing it on stdin so secrets never appear in argv."""
+    try:
+        completed = subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=command + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError(f"macOS Keychain is not available: {exc}") from exc
+    if completed.returncode != 0 or "SecKeychain" in completed.stderr:
+        raise OSError(completed.stderr.strip() or "macOS Keychain refused the request.")
+    return completed.stdout.strip()
+
+
+def _secret_account(purpose: str) -> str:
+    # One Keychain item per purpose and data folder, so a copied portable folder never clashes.
+    folder = hashlib.sha256(str(DATA_DIR.expanduser().resolve()).encode("utf-8")).hexdigest()[:10]
+    return f"{purpose}-{folder}"
+
+
+def _protect_secret(data: bytes, purpose: str) -> bytes:
+    """Protects a secret with the operating system and returns the blob to keep in SQLite.
+
+    Windows uses DPAPI, macOS stores the value in the login Keychain. Other systems keep it in
+    an owner-only file under the data folder (permission-protected, not encrypted).
+    """
+    platform = _platform()
+    if platform == "windows":
+        return _dpapi_transform(data, protect=True)
+    encoded = base64.b64encode(data).decode("ascii")
+    if platform == "macos":
+        account = _secret_account(purpose)
+        _security_command(
+            f'add-generic-password -a "{account}" -s "{KEYCHAIN_SERVICE}" -w "{encoded}" -U'
+        )
+        return KEYCHAIN_PREFIX + account.encode("ascii")
+    folder = DATA_DIR / "secrets"
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(folder, 0o700)
+    target = folder / _secret_account(purpose)
+    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+        handle.write(encoded)
+    return SECRET_FILE_PREFIX + target.name.encode("ascii")
+
+
+def _unprotect_secret(blob: bytes) -> bytes:
+    if blob.startswith(KEYCHAIN_PREFIX):
+        account = blob[len(KEYCHAIN_PREFIX):].decode("ascii")
+        encoded = _security_command(
+            f'find-generic-password -a "{account}" -s "{KEYCHAIN_SERVICE}" -w'
+        )
+        return base64.b64decode(encoded)
+    if blob.startswith(SECRET_FILE_PREFIX):
+        name = blob[len(SECRET_FILE_PREFIX):].decode("ascii")
+        if "/" in name or "\\" in name or name.startswith("."):
+            raise ValueError("Invalid secret reference.")
+        return base64.b64decode((DATA_DIR / "secrets" / name).read_text(encoding="ascii"))
+    return _dpapi_transform(blob, protect=False)
+
+
+def _load_dhan_credentials(db: sqlite3.Connection) -> dict[str, str] | None:
+    row = db.execute(
+        "SELECT encrypted_payload FROM dhan_credentials WHERE credential_id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(_unprotect_secret(bytes(row["encrypted_payload"])))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise RequestError(
+            "Could not decrypt saved Dhan credentials. Re-enter them on this computer and user account."
+        ) from exc
+
+
+def _save_dhan_credentials(
+    db: sqlite3.Connection, credentials: dict[str, str]
+) -> None:
+    try:
+        encrypted = _protect_secret(
+            json.dumps(credentials, separators=(",", ":")).encode("utf-8"), "dhan"
+        )
+    except OSError as exc:
+        raise RequestError(f"Could not store the Dhan credentials securely: {exc}") from exc
+    db.execute(
+        """
+        INSERT INTO dhan_credentials (credential_id, encrypted_payload, updated_at)
+        VALUES (1, ?, ?)
+        ON CONFLICT(credential_id) DO UPDATE SET
+            encrypted_payload = excluded.encrypted_payload,
+            updated_at = excluded.updated_at
+        """,
+        (encrypted, datetime.now(IST).isoformat(timespec="seconds")),
+    )
+
+
+def _discard_secret(blob: bytes | None) -> None:
+    """Best-effort removal of the Keychain item or secret file behind a stored blob."""
+    if not blob:
+        return
+    try:
+        if blob.startswith(KEYCHAIN_PREFIX):
+            account = blob[len(KEYCHAIN_PREFIX):].decode("ascii")
+            _security_command(f'delete-generic-password -a "{account}" -s "{KEYCHAIN_SERVICE}"')
+        elif blob.startswith(SECRET_FILE_PREFIX):
+            name = blob[len(SECRET_FILE_PREFIX):].decode("ascii")
+            if "/" not in name and "\\" not in name and not name.startswith("."):
+                (DATA_DIR / "secrets" / name).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _revoke_dhan_credentials(db: sqlite3.Connection) -> None:
+    row = db.execute(
+        "SELECT encrypted_payload FROM dhan_credentials WHERE credential_id = 1"
+    ).fetchone()
+    db.execute("DELETE FROM dhan_credentials WHERE credential_id = 1")
+    if row is not None:
+        _discard_secret(bytes(row["encrypted_payload"]))
+
+
+def _validate_license_service_url(value: Any) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 2048
+        or re.search(r"[\x00-\x20\x7f]", value)
+    ):
+        raise RequestError("Enter your Google Apps Script Web App URL.")
+    service_url = value.strip()
+    parsed = urlparse(service_url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise RequestError("The license service URL has an invalid port.") from exc
+    if (
+        parsed.scheme.lower() != "https"
+        or (parsed.hostname or "").lower() != "script.google.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and port != 443)
+        or not re.fullmatch(r"/macros/s/[A-Za-z0-9_-]+/exec", parsed.path)
+    ):
+        raise RequestError(
+            "Use the HTTPS Web App URL ending in /macros/s/.../exec from Google Apps Script."
+        )
+    return service_url
+
+
+def _load_license_credentials(db: sqlite3.Connection) -> dict[str, str] | None:
+    row = db.execute(
+        "SELECT encrypted_payload FROM app_license WHERE license_id = 1"
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        credentials = json.loads(_unprotect_secret(bytes(row["encrypted_payload"])))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise RequestError(
+            "Could not decrypt the saved license. Activate it again on this computer and user account."
+        ) from exc
+    if not isinstance(credentials, dict):
+        raise RequestError("The saved license data is invalid. Activate it again.")
+    email = credentials.get("email")
+    license_key = credentials.get("license_key")
+    if not isinstance(email, str) or not isinstance(license_key, str):
+        raise RequestError("The saved license data is invalid. Activate it again.")
+    return {"email": email, "license_key": license_key}
+
+
+def _save_license_credentials(
+    db: sqlite3.Connection, credentials: dict[str, str]
+) -> None:
+    try:
+        encrypted = _protect_secret(
+            json.dumps(credentials, separators=(",", ":")).encode("utf-8"), "license"
+        )
+    except OSError as exc:
+        raise RequestError(f"Could not store the license securely: {exc}") from exc
+    db.execute(
+        """
+        INSERT INTO app_license (license_id, encrypted_payload, updated_at)
+        VALUES (1, ?, ?)
+        ON CONFLICT(license_id) DO UPDATE SET
+            encrypted_payload = excluded.encrypted_payload,
+            updated_at = excluded.updated_at
+        """,
+        (encrypted, datetime.now(IST).isoformat(timespec="seconds")),
+    )
+
+
+def _request_license_validation(
+    service_url: str, email: str, license_key: str
+) -> dict[str, Any]:
+    request = urllib.request.Request(
+        service_url,
+        data=json.dumps(
+            {"email": email, "license": license_key},
+            separators=(",", ":"),
+        ).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            content = response.read(MAX_LICENSE_RESPONSE_BYTES + 1)
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+        raise RequestError(
+            "Could not reach the Google license service. Check your internet connection and try again."
+        ) from exc
+    if len(content) > MAX_LICENSE_RESPONSE_BYTES:
+        raise RequestError("The license service response was too large.")
+    try:
+        result = json.loads(content)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RequestError(
+            "The license service returned an invalid response. Check the Apps Script deployment."
+        ) from exc
+    if not isinstance(result, dict) or not isinstance(result.get("active"), bool):
+        raise RequestError(
+            "The license service response is incompatible. Update the Apps Script code and redeploy it."
+        )
+    message = result.get("message", "")
+    expiry = result.get("endDate", "")
+    name = result.get("name", "")
+    return {
+        "active": result["active"],
+        "message": message[:240] if isinstance(message, str) else "",
+        "end_date": expiry[:32] if isinstance(expiry, str) else "",
+        "name": name[:120] if isinstance(name, str) else "",
+    }
+
+
+LICENSE_STATE_LOCK = threading.RLock()
+LICENSE_STATE: dict[str, Any] = {
+    "active": False,
+    "checked_at": 0.0,
+    "email": "",
+    "end_date": "",
+    "days_remaining": None,
+    "message": "License activation is required.",
+    "name": "",
+    "service_url": "",
+}
+
+
+def _license_days_remaining(
+    end_date: str, today: date | None = None
+) -> int | None:
+    try:
+        expiry = date.fromisoformat(end_date[:10])
+    except (TypeError, ValueError):
+        return None
+    return (expiry - (today or datetime.now(IST).date())).days
+
+
+def _license_snapshot() -> dict[str, Any]:
+    with LICENSE_STATE_LOCK:
+        snapshot = {
+            key: value
+            for key, value in LICENSE_STATE.items()
+            if key != "checked_at"
+        }
+    snapshot["days_remaining"] = _license_days_remaining(snapshot["end_date"])
+    return snapshot
+
+
+def _set_license_state(
+    *,
+    active: bool,
+    message: str,
+    email: str = "",
+    end_date: str = "",
+    name: str = "",
+    service_url: str = "",
+) -> dict[str, Any]:
+    with LICENSE_STATE_LOCK:
+        LICENSE_STATE.update(
+            active=active,
+            checked_at=time.monotonic(),
+            email=email,
+            end_date=end_date,
+            days_remaining=_license_days_remaining(end_date),
+            message=message[:240],
+            name=name,
+            service_url=service_url,
+        )
+        return _license_snapshot()
+
+
+def _refresh_license_status(
+    path: Path = DB_PATH, *, force: bool = False
+) -> dict[str, Any]:
+    with LICENSE_STATE_LOCK:
+        if (
+            not force
+            and time.monotonic() - LICENSE_STATE["checked_at"]
+            < LICENSE_RECHECK_SECONDS
+        ):
+            return _license_snapshot()
+    service_url = ""
+    credentials: dict[str, str] | None = None
+    try:
+        with connect_db(path) as db:
+            credentials = _load_license_credentials(db)
+        service_url = LICENSE_SERVICE_URL
+        if credentials is None:
+            return _set_license_state(
+                active=False,
+                message="Contact your administrator for a license, then enter your email and license key.",
+                email="",
+                service_url=service_url,
+            )
+        result = _request_license_validation(
+            _validate_license_service_url(service_url),
+            credentials["email"],
+            credentials["license_key"],
+        )
+        if not result["active"]:
+            return _set_license_state(
+                active=False,
+                message=result["message"] or "This license is inactive or outside its valid dates.",
+                email=credentials["email"],
+                end_date=result["end_date"],
+                name=result["name"],
+                service_url=service_url,
+            )
+        return _set_license_state(
+            active=True,
+            message=result["message"] or "License active.",
+            email=credentials["email"],
+            end_date=result["end_date"],
+            name=result["name"],
+            service_url=service_url,
+        )
+    except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        return _set_license_state(
+            active=False,
+            message=str(exc),
+            email=credentials["email"] if credentials else "",
+            service_url=service_url,
+        )
+
+
+def activate_license(
+    payload: dict[str, Any], path: Path = DB_PATH
+) -> dict[str, Any]:
+    service_url = _validate_license_service_url(LICENSE_SERVICE_URL)
+    email = str(payload.get("email") or "").strip().lower()
+    license_key = str(payload.get("license") or "").strip()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise RequestError("Enter the email address used for this license.")
+    if (
+        not license_key
+        or len(license_key) > 256
+        or re.search(r"[\x00-\x20\x7f]", license_key)
+    ):
+        raise RequestError("Enter a valid license key.")
+    _set_license_state(
+        active=False,
+        message="Checking license with Google…",
+        email=email,
+        service_url=service_url,
+    )
+    try:
+        result = _request_license_validation(service_url, email, license_key)
+    except RequestError as exc:
+        _set_license_state(
+            active=False,
+            message=str(exc),
+            email=email,
+            service_url=service_url,
+        )
+        raise
+    if not result["active"]:
+        _set_license_state(
+            active=False,
+            message=result["message"] or "This license is inactive or outside its valid dates.",
+            email=email,
+            end_date=result["end_date"],
+            name=result["name"],
+            service_url=service_url,
+        )
+        raise RequestError(result["message"] or "This license is inactive or outside its valid dates.")
+    with connect_db(path) as db:
+        _save_license_credentials(
+            db, {"email": email, "license_key": license_key}
+        )
+    return _set_license_state(
+        active=True,
+        message=result["message"] or "License activated.",
+        email=email,
+        end_date=result["end_date"],
+        name=result["name"],
+        service_url=service_url,
+    )
+
+
+def deactivate_license(path: Path = DB_PATH) -> dict[str, Any]:
+    with connect_db(path) as db:
+        row = db.execute(
+            "SELECT encrypted_payload FROM app_license WHERE license_id = 1"
+        ).fetchone()
+        db.execute("DELETE FROM app_license WHERE license_id = 1")
+    if row is not None:
+        _discard_secret(bytes(row["encrypted_payload"]))
+    return _set_license_state(
+        active=False,
+        message="License removed from this device.",
+        service_url=_license_snapshot()["service_url"],
+    )
+
+
+def initialize_db(path: Path = DB_PATH) -> None:
+    with connect_db(path) as db:
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS strategy_settings (
+                strategy_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (strategy_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS daily_bars (
+                session_date TEXT PRIMARY KEY,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                CHECK (high >= low)
+            );
+            CREATE TABLE IF NOT EXISTS holidays (
+                holiday_date TEXT PRIMARY KEY,
+                description TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual'
+            );
+            CREATE TABLE IF NOT EXISTS option_quotes (
+                id INTEGER PRIMARY KEY,
+                expiry TEXT NOT NULL,
+                option_type TEXT NOT NULL CHECK (option_type IN ('PUT', 'CALL')),
+                strike REAL NOT NULL CHECK (strike > 0),
+                high_2d REAL,
+                low_2d REAL,
+                open_interest INTEGER,
+                updated_at TEXT NOT NULL,
+                UNIQUE (expiry, option_type, strike)
+            );
+            CREATE TABLE IF NOT EXISTS dhan_credentials (
+                credential_id INTEGER PRIMARY KEY CHECK (credential_id = 1),
+                encrypted_payload BLOB NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_license (
+                license_id INTEGER PRIMARY KEY CHECK (license_id = 1),
+                encrypted_payload BLOB NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS trade_sessions (
+                session_date TEXT PRIMARY KEY,
+                data_as_of TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'failed')),
+                error_message TEXT NOT NULL DEFAULT '',
+                expiries_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS session_option_quotes (
+                session_date TEXT NOT NULL REFERENCES trade_sessions(session_date) ON DELETE CASCADE,
+                expiry TEXT NOT NULL,
+                option_type TEXT NOT NULL CHECK (option_type IN ('PUT', 'CALL')),
+                strike REAL NOT NULL,
+                security_id TEXT NOT NULL,
+                last_price REAL,
+                high_2d REAL,
+                low_2d REAL,
+                open_interest INTEGER,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, expiry, option_type, strike)
+            );
+            CREATE TABLE IF NOT EXISTS backtest_runs (
+                run_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'failed')),
+                from_date TEXT NOT NULL,
+                to_date TEXT NOT NULL,
+                progress INTEGER NOT NULL DEFAULT 0,
+                total INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                error_message TEXT NOT NULL DEFAULT '',
+                result_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS backtest_candles (
+                run_id TEXT NOT NULL REFERENCES backtest_runs(run_id) ON DELETE CASCADE,
+                session_date TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                volume INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (run_id, session_date, security_id, timestamp)
+            );
+            CREATE TABLE IF NOT EXISTS live_tests (
+                test_id INTEGER PRIMARY KEY CHECK (test_id = 1),
+                session_date TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'stopped')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                legs_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS live_test_snapshots (
+                id INTEGER PRIMARY KEY,
+                test_id INTEGER NOT NULL REFERENCES live_tests(test_id) ON DELETE CASCADE,
+                recorded_at TEXT NOT NULL,
+                pnl REAL NOT NULL,
+                prices_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS alerts (
+                alert_id INTEGER PRIMARY KEY,
+                event_key TEXT NOT NULL UNIQUE,
+                session_date TEXT NOT NULL,
+                option_type TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                event_time TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0,
+                dismissed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS live_test_candles (
+                test_id INTEGER NOT NULL REFERENCES live_tests(test_id) ON DELETE CASCADE,
+                security_id TEXT NOT NULL,
+                option_type TEXT NOT NULL CHECK (option_type IN ('PUT', 'CALL')),
+                timestamp INTEGER NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                volume INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (test_id, security_id, timestamp)
+            );
+            """
+        )
+        for key, value in DEFAULT_SETTINGS.items():
+            db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, json.dumps(value)),
+            )
+        if "dismissed" not in {row["name"] for row in db.execute("PRAGMA table_info(alerts)")}:
+            db.execute("ALTER TABLE alerts ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0")
+        for key, value in {
+            "holiday_source_url": HOLIDAY_SOURCE,
+            "holiday_last_sync_at": "",
+            "desktop_alerts": True,
+        }.items():
+            db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                (key, json.dumps(value)),
+            )
+        db.execute(
+            """
+            INSERT OR IGNORE INTO strategy_settings (strategy_id, key, value)
+            VALUES (?, 'session_cutoff_time', ?)
+            """,
+            (STRATEGY_ID, json.dumps(DEFAULT_SESSION_CUTOFF)),
+        )
+        db.execute(
+            """
+            INSERT OR IGNORE INTO strategy_settings (strategy_id, key, value)
+            VALUES (?, 'entry_start_time', ?)
+            """,
+            (STRATEGY_ID, json.dumps(DEFAULT_ENTRY_START)),
+        )
+        db.execute("DELETE FROM holidays WHERE source = 'Workbook 2026'")
+        db.execute("DELETE FROM settings WHERE key = 'seeded_workbook_holidays'")
+
+
+def _read_settings(db: sqlite3.Connection) -> dict[str, Any]:
+    settings = DEFAULT_SETTINGS.copy()
+    for row in db.execute("SELECT key, value FROM settings"):
+        if row["key"] in DEFAULT_SETTINGS:
+            settings[row["key"]] = json.loads(row["value"])
+    return settings
+
+
+def _parse_session_cutoff(value: Any) -> datetime_time:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise RequestError(
+            "Choose a session cutoff from 03:00 through 02:00 the following day."
+        )
+    cutoff = datetime_time.fromisoformat(value)
+    if datetime_time(2, 0) < cutoff < datetime_time(3, 0):
+        raise RequestError(
+            "Choose a session cutoff from 03:00 through 02:00 the following day."
+        )
+    return cutoff
+
+
+def _parse_entry_start(value: Any) -> datetime_time:
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise RequestError("Choose an entry start time between 09:15 and 15:29.")
+    start = datetime_time.fromisoformat(value)
+    if not datetime_time(9, 15) <= start <= datetime_time(15, 29):
+        raise RequestError("Choose an entry start time between 09:15 and 15:29.")
+    return start
+
+
+def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, str]:
+    stored = {
+        row["key"]: json.loads(row["value"])
+        for row in db.execute(
+            "SELECT key, value FROM strategy_settings WHERE strategy_id = ?",
+            (STRATEGY_ID,),
+        )
+    }
+    cutoff = _parse_session_cutoff(stored.get("session_cutoff_time", DEFAULT_SESSION_CUTOFF))
+    try:
+        entry_start = _parse_entry_start(stored.get("entry_start_time", DEFAULT_ENTRY_START))
+    except RequestError:
+        entry_start = datetime_time.fromisoformat(DEFAULT_ENTRY_START)
+    return {
+        "session_cutoff_time": cutoff.strftime("%H:%M"),
+        "entry_start_time": entry_start.strftime("%H:%M"),
+    }
+
+
+def update_strategy_settings(
+    db: sqlite3.Connection, payload: dict[str, Any]
+) -> dict[str, str]:
+    updates: dict[str, str] = {}
+    if "session_cutoff_time" in payload:
+        updates["session_cutoff_time"] = _parse_session_cutoff(
+            payload["session_cutoff_time"]
+        ).strftime("%H:%M")
+    if "entry_start_time" in payload:
+        updates["entry_start_time"] = _parse_entry_start(
+            payload["entry_start_time"]
+        ).strftime("%H:%M")
+    if not updates:
+        raise RequestError("Choose a strategy setting to save.")
+    for key, value in updates.items():
+        db.execute(
+            """
+            INSERT INTO strategy_settings (strategy_id, key, value)
+            VALUES (?, ?, ?)
+            ON CONFLICT(strategy_id, key) DO UPDATE SET value = excluded.value
+            """,
+            (STRATEGY_ID, key, json.dumps(value)),
+        )
+    return _read_strategy_settings(db)
+
+
+def _read_integration_settings(db: sqlite3.Connection) -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "holiday_source_url": HOLIDAY_SOURCE,
+        "holiday_last_sync_at": "",
+        "desktop_alerts": True,
+    }
+    for key, value in db.execute(
+        """
+        SELECT key, value FROM settings
+        WHERE key IN ('holiday_source_url', 'holiday_last_sync_at', 'desktop_alerts')
+        """
+    ):
+        defaults[key] = json.loads(value)
+    defaults["desktop_alerts"] = bool(defaults["desktop_alerts"])
+    return defaults
+
+
+def _validate_holiday_source_url(value: Any, *, resolve_host: bool = False) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > 2048
+        or re.search(r"[\x00-\x20\x7f]", value)
+    ):
+        raise RequestError("Enter a valid HTTPS URL for the holiday data source.")
+    source_url = value.strip()
+    parsed = urlparse(source_url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise RequestError("The holiday source URL has an invalid port.") from exc
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    if (
+        parsed.scheme.lower() != "https"
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or (port is not None and port != 443)
+        or hostname == "localhost"
+        or hostname.endswith(".localhost")
+    ):
+        raise RequestError("Holiday data sources must use a public HTTPS URL.")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise RequestError("Holiday data sources must use a public HTTPS URL.")
+    if resolve_host and address is None:
+        try:
+            addresses = {
+                ipaddress.ip_address(result[4][0])
+                for result in socket.getaddrinfo(hostname, port or 443, type=socket.SOCK_STREAM)
+            }
+        except (OSError, ValueError) as exc:
+            raise RequestError("The holiday source host could not be resolved.") from exc
+        if not addresses or any(not item.is_global for item in addresses):
+            raise RequestError("Holiday data sources must resolve to public addresses.")
+    return source_url
+
+
+def update_integration_settings(
+    db: sqlite3.Connection, payload: dict[str, Any]
+) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    if "holiday_source_url" in payload:
+        updates["holiday_source_url"] = _validate_holiday_source_url(
+            payload["holiday_source_url"]
+        )
+    if "desktop_alerts" in payload:
+        if not isinstance(payload["desktop_alerts"], bool):
+            raise RequestError("Desktop alerts must be switched on or off.")
+        updates["desktop_alerts"] = payload["desktop_alerts"]
+    if not updates:
+        raise RequestError("Choose at least one integration setting to save.")
+    for key, value in updates.items():
+        db.execute(
+            """
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, json.dumps(value)),
+        )
+    if "holiday_source_url" in updates:
+        db.execute(
+            """
+            INSERT INTO settings (key, value) VALUES ('holiday_last_sync_at', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (json.dumps(""),),
+        )
+    return _read_integration_settings(db)
+
+
+def _parse_iso_date(value: Any, label: str) -> date:
+    if not isinstance(value, str):
+        raise RequestError(f"{label} must be a date in YYYY-MM-DD format.")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise RequestError(f"{label} must be a date in YYYY-MM-DD format.") from exc
+
+
+def _number(value: Any, label: str, *, minimum: float = 0) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise RequestError(f"{label} must be a number.") from exc
+    if not result >= minimum or result == float("inf") or result != result:
+        raise RequestError(f"{label} must be at least {minimum:g}.")
+    return result
+
+
+def _positive_optional(value: Any, label: str) -> float | None:
+    if value is None or value == "":
+        return None
+    return _number(value, label)
+
+
+def add_or_update_bar(db: sqlite3.Connection, payload: dict[str, Any]) -> None:
+    session_date = _parse_iso_date(payload.get("date"), "Session date").isoformat()
+    high = _number(payload.get("high"), "High", minimum=0.01)
+    low = _number(payload.get("low"), "Low", minimum=0.01)
+    if high < low:
+        raise RequestError("High must be greater than or equal to low.")
+    db.execute(
+        """
+        INSERT INTO daily_bars (session_date, high, low) VALUES (?, ?, ?)
+        ON CONFLICT(session_date) DO UPDATE SET high = excluded.high, low = excluded.low
+        """,
+        (session_date, high, low),
+    )
+
+
+def add_or_update_quote(db: sqlite3.Connection, payload: dict[str, Any]) -> None:
+    expiry = _parse_iso_date(payload.get("expiry"), "Expiry date").isoformat()
+    option_type = payload.get("option_type")
+    if option_type not in ("PUT", "CALL"):
+        raise RequestError("Option type must be PUT or CALL.")
+    strike = _number(payload.get("strike"), "Strike", minimum=0.01)
+    strike_step = _read_settings(db)["strike_step"]
+    if not math.isclose(strike / strike_step, round(strike / strike_step), abs_tol=1e-9):
+        raise RequestError(f"Strike must be a multiple of the {strike_step:g} point strike interval.")
+    high_2d = _positive_optional(payload.get("high_2d"), "2-day high")
+    low_2d = _positive_optional(payload.get("low_2d"), "2-day low")
+    raw_oi = payload.get("open_interest")
+    oi_value = None if raw_oi in (None, "") else _number(raw_oi, "Open interest")
+    if oi_value is not None and not oi_value.is_integer():
+        raise RequestError("Open interest must be a whole number.")
+    open_interest = None if oi_value is None else int(oi_value)
+    if high_2d is None and low_2d is None and open_interest is None:
+        raise RequestError("Enter at least one premium or open-interest value.")
+    db.execute(
+        """
+        INSERT INTO option_quotes
+            (expiry, option_type, strike, high_2d, low_2d, open_interest, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(expiry, option_type, strike) DO UPDATE SET
+            high_2d = COALESCE(excluded.high_2d, option_quotes.high_2d),
+            low_2d = COALESCE(excluded.low_2d, option_quotes.low_2d),
+            open_interest = COALESCE(excluded.open_interest, option_quotes.open_interest),
+            updated_at = excluded.updated_at
+        """,
+        (
+            expiry,
+            option_type,
+            strike,
+            high_2d,
+            low_2d,
+            open_interest,
+            datetime.now().astimezone().isoformat(timespec="seconds"),
+        ),
+    )
+
+
+def upsert_holiday(db: sqlite3.Connection, payload: dict[str, Any], source: str = "manual") -> None:
+    holiday_date = _parse_iso_date(payload.get("date"), "Holiday date").isoformat()
+    description = payload.get("description", "")
+    if not isinstance(description, str) or len(description) > 160:
+        raise RequestError("Holiday description must be 160 characters or fewer.")
+    db.execute(
+        """
+        INSERT INTO holidays (holiday_date, description, source) VALUES (?, ?, ?)
+        ON CONFLICT(holiday_date) DO UPDATE SET
+            description = excluded.description, source = excluded.source
+        """,
+        (holiday_date, description.strip(), source),
+    )
+
+
+def next_expiries(
+    start: date, holidays: set[date], count: int = 6
+) -> list[date]:
+    """Return the next Tuesday expiries, backing up to the prior working day."""
+    days_until_tuesday = (1 - start.weekday()) % 7
+    first_tuesday = start + timedelta(days=days_until_tuesday)
+    expiries = []
+    for week in range(count):
+        expiry = first_tuesday + timedelta(days=week * 7)
+        while expiry.weekday() >= 5 or expiry in holidays:
+            expiry -= timedelta(days=1)
+        expiries.append(expiry)
+    return expiries
+
+
+def _next_trading_day(start: date, holidays: set[date]) -> date:
+    candidate = start + timedelta(days=1)
+    while candidate.weekday() >= 5 or candidate in holidays:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def _previous_trading_day(start: date, holidays: set[date]) -> date:
+    candidate = start - timedelta(days=1)
+    while candidate.weekday() >= 5 or candidate in holidays:
+        candidate -= timedelta(days=1)
+    return candidate
+
+
+def _calendar_status(db: sqlite3.Connection, day: date) -> dict[str, Any]:
+    """Whether NSE trades on `day`, with a human-readable reason when it does not."""
+    holiday = db.execute(
+        "SELECT description FROM holidays WHERE holiday_date = ?", (day.isoformat(),)
+    ).fetchone()
+    if holiday is not None:
+        description = (holiday["description"] or "").strip()
+        reason = f"NSE holiday{f' ({description})' if description else ''}"
+        return {"is_trading_day": False, "reason": reason}
+    if day.weekday() >= 5:
+        return {"is_trading_day": False, "reason": "Weekend — NSE is closed"}
+    return {"is_trading_day": True, "reason": ""}
+
+
+def _require_trading_day(db: sqlite3.Connection, day: date, what: str = "session") -> None:
+    status = _calendar_status(db, day)
+    if not status["is_trading_day"]:
+        raise RequestError(
+            f"No {what} can be created for {day.strftime('%d %b %Y')}: {status['reason']}."
+        )
+
+
+def _scheduled_session_dates(
+    current: datetime,
+    holidays: set[date],
+    cutoff: datetime_time = DEFAULT_SESSION_CUTOFF_TIME,
+) -> tuple[date, date]:
+    today = current.date()
+    is_trading_day = today.weekday() < 5 and today not in holidays
+    if is_trading_day and current.time() >= cutoff:
+        return _next_trading_day(today, holidays), today
+    if is_trading_day:
+        return today, _previous_trading_day(today, holidays)
+    trade_date = _next_trading_day(today - timedelta(days=1), holidays)
+    return trade_date, _previous_trading_day(trade_date, holidays)
+
+
+def _error_message(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return "Dhan returned an invalid response."
+    code = str(payload.get("errorCode") or payload.get("errorType") or "")
+    message = str(payload.get("errorMessage") or payload.get("message") or "Request failed.")
+    message = re.sub(r"[\r\n\x00-\x1f]+", " ", message).strip()[:240]
+    return f"{code}: {message}" if code else message
+
+
+def _response_json(response: Any) -> dict[str, Any]:
+    try:
+        payload = json.loads(response.read())
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise DhanApiError("Dhan returned a response that was not valid JSON.") from exc
+    if not isinstance(payload, dict):
+        raise DhanApiError("Dhan returned an unexpected response shape.")
+    status = payload.get("status")
+    failed_status = status is False or (
+        isinstance(status, str) and status.lower() in {"error", "failed", "failure"}
+    )
+    if (
+        payload.get("errorCode")
+        or payload.get("errorType")
+        or payload.get("errorMessage")
+        or failed_status
+    ):
+        raise DhanApiError(_error_message(payload))
+    return payload
+
+
+def _request_dhan_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request_headers = {"Accept": "application/json"}
+    if body is not None:
+        request_headers["Content-Type"] = "application/json"
+    if headers:
+        request_headers.update(headers)
+    request = urllib.request.Request(
+        url, data=body, headers=request_headers, method=method
+    )
+    endpoint = urlparse(url).path.removeprefix("/v2")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            try:
+                return _response_json(response)
+            except DhanApiError as exc:
+                raise DhanApiError(
+                    f"Dhan {method} {endpoint} returned an error: {exc}"
+                ) from exc
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = json.loads(exc.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            payload = {}
+        finally:
+            exc.close()
+        detail = _error_message(payload) if payload else f"HTTP {exc.code}"
+        raise DhanApiError(
+            f"Dhan {method} {endpoint} failed with HTTP {exc.code}: {detail}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise DhanApiError(
+            f"Could not connect to Dhan {method} {endpoint}: {exc.reason}."
+        ) from exc
+
+
+def _dhan_key_headers(credentials: dict[str, str]) -> dict[str, str]:
+    return {
+        "app_id": credentials["api_key"],
+        "app_secret": credentials["api_secret"],
+    }
+
+
+def _generate_dhan_consent(credentials: dict[str, str]) -> str:
+    query = urlencode({"client_id": credentials["client_id"]})
+    response = _request_dhan_json(
+        f"{DHAN_AUTH}/app/generate-consent?{query}",
+        method="POST",
+        headers=_dhan_key_headers(credentials),
+    )
+    consent_id = response.get("consentAppId")
+    if not isinstance(consent_id, str) or not consent_id:
+        raise DhanApiError("Dhan did not return a consent ID.")
+    return consent_id
+
+
+def _parse_dhan_expiry(value: Any) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise DhanApiError("Dhan did not return the access-token expiry time.")
+    try:
+        expires_at = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise DhanApiError("Dhan returned an invalid access-token expiry time.") from exc
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=IST)
+    return expires_at.astimezone(IST)
+
+
+def _consume_dhan_consent(
+    credentials: dict[str, str], token_id: str
+) -> dict[str, str]:
+    response = _request_dhan_json(
+        f"{DHAN_AUTH}/app/consumeApp-consent?{urlencode({'tokenId': token_id})}",
+        method="POST",
+        headers=_dhan_key_headers(credentials),
+    )
+    access_token = response.get("accessToken")
+    if not isinstance(access_token, str) or not access_token:
+        detail = _error_message(response)
+        if detail != "Request failed.":
+            raise DhanApiError(
+                f"Dhan consent did not return an access token: {detail}"
+            )
+        fields = ", ".join(
+            re.sub(r"[^A-Za-z0-9_-]", "", key)[:40]
+            for key in sorted(response)
+            if isinstance(key, str)
+        )
+        suffix = f" Response fields: {fields}." if fields else ""
+        raise DhanApiError(
+            f"Dhan consent did not return an access token.{suffix}"
+        )
+    response_client_id = response.get("dhanClientId")
+    if response_client_id and str(response_client_id) != credentials["client_id"]:
+        raise DhanApiError("Dhan authorized a different client ID than the saved one.")
+    expiry = response.get("expiryTime")
+    if not isinstance(expiry, str) or not expiry:
+        raise DhanApiError("Dhan did not return the access-token expiry time.")
+    expires_at = _parse_dhan_expiry(expiry)
+    if expires_at <= datetime.now(IST):
+        raise DhanApiError("Dhan returned an already-expired access token.")
+    return {
+        **credentials,
+        "access_token": access_token,
+        "access_token_expiry": expiry,
+    }
+
+
+def _dhan_token_is_valid(
+    credentials: dict[str, str] | None, now: datetime | None = None
+) -> bool:
+    if credentials is None or not credentials.get("access_token"):
+        return False
+    expiry = credentials.get("access_token_expiry")
+    if not expiry:
+        return False
+    return _parse_dhan_expiry(expiry) > (now or datetime.now(IST)).astimezone(IST)
+
+
+DHAN_TOKEN_LOCK = threading.Lock()
+DHAN_TOKEN_STATE: dict[str, Any] = {"last_attempt": None, "last_error": ""}
+
+
+def _dhan_auto_authorization_configured(
+    credentials: dict[str, str] | None,
+) -> bool:
+    return bool(
+        credentials
+        and credentials.get("client_id")
+        and credentials.get("pin")
+        and credentials.get("totp_secret")
+    )
+
+
+def _normalize_totp_secret(value: str) -> str:
+    secret = re.sub(r"[\s-]", "", value).upper().rstrip("=")
+    if not re.fullmatch(r"[A-Z2-7]{16,128}", secret):
+        raise RequestError(
+            "Enter the TOTP secret (base32 text) shown when you set up Dhan's authenticator."
+        )
+    return secret
+
+
+def _generate_totp(secret: str, now: float | None = None) -> str:
+    padded = secret + "=" * (-len(secret) % 8)
+    try:
+        key = base64.b32decode(padded, casefold=True)
+    except (binascii.Error, ValueError) as exc:
+        raise DhanApiError("The saved Dhan TOTP secret is not valid base32.") from exc
+    counter = int((time.time() if now is None else now) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code:06d}"
+
+
+def _generate_dhan_token_with_totp(credentials: dict[str, str]) -> dict[str, str]:
+    query = urlencode(
+        {
+            "dhanClientId": credentials["client_id"],
+            "pin": credentials["pin"],
+            "totp": _generate_totp(credentials["totp_secret"]),
+        }
+    )
+    response = _request_dhan_json(
+        f"{DHAN_AUTH}/app/generateAccessToken?{query}", method="POST"
+    )
+    access_token = response.get("accessToken")
+    if not isinstance(access_token, str) or not access_token:
+        raise DhanApiError(
+            f"Dhan did not return an access token: {_error_message(response)}"
+        )
+    response_client_id = response.get("dhanClientId")
+    if response_client_id and str(response_client_id) != credentials["client_id"]:
+        raise DhanApiError("Dhan authorized a different client ID than the saved one.")
+    expiry = response.get("expiryTime")
+    if _parse_dhan_expiry(expiry) <= datetime.now(IST):
+        raise DhanApiError("Dhan returned an already-expired access token.")
+    return {**credentials, "access_token": access_token, "access_token_expiry": expiry}
+
+
+def _ensure_dhan_credentials(
+    db: sqlite3.Connection,
+    now: datetime | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, str] | None:
+    """Load saved credentials, regenerating the access token from the saved
+    PIN and TOTP secret when it is missing, expired, or about to expire."""
+    credentials = _load_dhan_credentials(db)
+    if not _dhan_auto_authorization_configured(credentials):
+        return credentials
+    current = (now or datetime.now(IST)).astimezone(IST)
+    if not force and _dhan_token_is_valid(
+        credentials, current + DHAN_TOKEN_REFRESH_MARGIN
+    ):
+        return credentials
+    with DHAN_TOKEN_LOCK:
+        credentials = _load_dhan_credentials(db)
+        if not _dhan_auto_authorization_configured(credentials):
+            return credentials
+        if not force and _dhan_token_is_valid(
+            credentials, current + DHAN_TOKEN_REFRESH_MARGIN
+        ):
+            return credentials
+        last_attempt = DHAN_TOKEN_STATE["last_attempt"]
+        if (
+            not force
+            and last_attempt is not None
+            and DHAN_TOKEN_STATE["last_error"]
+            and time.monotonic() - last_attempt < DHAN_TOKEN_RETRY_SECONDS
+        ):
+            raise DhanApiError(DHAN_TOKEN_STATE["last_error"])
+        DHAN_TOKEN_STATE["last_attempt"] = time.monotonic()
+        try:
+            authorized = _generate_dhan_token_with_totp(credentials)
+        except RequestError as exc:
+            message = f"Automatic Dhan authorization failed: {exc}"
+            DHAN_TOKEN_STATE["last_error"] = message[:500]
+            raise DhanApiError(message) from exc
+        DHAN_TOKEN_STATE["last_error"] = ""
+        _save_dhan_credentials(db, authorized)
+        db.commit()
+        return authorized
+
+
+class DhanApi:
+    def __init__(self, credentials: dict[str, str]):
+        access_token = credentials.get("access_token", "")
+        if not access_token:
+            raise DhanApiError(
+                "Authorize Dhan with the saved API key before using market data."
+            )
+        client_id = credentials.get("client_id", "")
+        if not client_id:
+            raise DhanApiError("The saved Dhan client ID is missing. Save credentials again.")
+        if not _dhan_token_is_valid(credentials):
+            raise DhanApiError(
+                "The Dhan access token has expired. Authorize again with the API key."
+            )
+        self.client_id = client_id
+        self.access_token = access_token
+
+    def get(self, path: str) -> dict[str, Any]:
+        return _request_dhan_json(
+            f"{DHAN_API}{path}",
+            headers={
+                "access-token": self.access_token,
+                "client-id": self.client_id,
+            },
+        )
+
+    def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return _request_dhan_json(
+            f"{DHAN_API}{path}",
+            method="POST",
+            payload=payload,
+            headers={
+                "access-token": self.access_token,
+                "client-id": self.client_id,
+            },
+        )
+
+    def verify_profile(self) -> dict[str, Any]:
+        profile = self.get("/profile")
+        if str(profile.get("dhanClientId")) != self.client_id:
+            raise DhanApiError("The Dhan profile client ID does not match the saved credentials.")
+        if str(profile.get("dataPlan", "")).lower() != "active":
+            raise DhanApiError(
+                "Dhan Data API access is not active for this account. Enable a Dhan Data API plan."
+            )
+        return profile
+
+
+def _candle_map(payload: dict[str, Any]) -> dict[date, dict[str, float]]:
+    arrays = [payload.get(name) for name in ("timestamp", "high", "low")]
+    if any(not isinstance(values, list) for values in arrays):
+        raise DhanApiError("Dhan historical data is missing timestamps or high/low values.")
+    timestamps, highs, lows = arrays
+    if not (len(timestamps) == len(highs) == len(lows)):
+        raise DhanApiError("Dhan historical data returned uneven candle arrays.")
+    candles: dict[date, dict[str, float]] = {}
+    for timestamp, high, low in zip(timestamps, highs, lows):
+        try:
+            candle_date = datetime.fromtimestamp(float(timestamp), timezone.utc).astimezone(IST).date()
+            candle_high = float(high)
+            candle_low = float(low)
+        except (TypeError, ValueError, OverflowError, OSError) as exc:
+            raise DhanApiError("Dhan historical data contains an invalid candle.") from exc
+        if not math.isfinite(candle_high) or not math.isfinite(candle_low) or candle_high < candle_low:
+            raise DhanApiError("Dhan historical data contains an invalid candle range.")
+        existing = candles.get(candle_date)
+        if existing:
+            existing["high"] = max(existing["high"], candle_high)
+            existing["low"] = min(existing["low"], candle_low)
+        else:
+            candles[candle_date] = {"high": candle_high, "low": candle_low}
+    return candles
+
+
+def _dhan_intraday_daily_candles(
+    api: DhanApi,
+    *,
+    security_id: str | int,
+    segment: str,
+    instrument: str,
+    session_date: date,
+) -> dict[date, dict[str, float]]:
+    payload = api.post(
+        "/charts/intraday",
+        {
+            "securityId": str(security_id),
+            "exchangeSegment": segment,
+            "instrument": instrument,
+            "interval": 1,
+            "oi": False,
+            "fromDate": f"{session_date.isoformat()} 09:15:00",
+            "toDate": f"{(session_date + timedelta(days=1)).isoformat()} 00:00:00",
+        },
+    )
+    return _candle_map(payload)
+
+
+def _dhan_daily_candles(
+    api: DhanApi,
+    *,
+    security_id: str | int,
+    segment: str,
+    instrument: str,
+    start: date,
+    end: date,
+) -> dict[date, dict[str, float]]:
+    payload = api.post(
+        "/charts/historical",
+        {
+            "securityId": str(security_id),
+            "exchangeSegment": segment,
+            "instrument": instrument,
+            "expiryCode": 0,
+            "oi": False,
+            "fromDate": start.isoformat(),
+            "toDate": (end + timedelta(days=1)).isoformat(),
+        },
+    )
+    return _candle_map(payload)
+
+
+def _load_profile(api: DhanApi) -> dict[str, Any]:
+    profile = api.verify_profile()
+    return {
+        "client_id": str(profile["dhanClientId"]),
+        "name": str(profile.get("dhanClientName", "")),
+        "data_validity": str(profile.get("dataValidity", "")),
+        "token_validity": str(profile.get("tokenValidity", "")),
+    }
+
+
+def _expiry_dates(api: DhanApi, underlying_id: int, from_date: date) -> list[date]:
+    payload = api.post(
+        "/optionchain/expirylist",
+        {"UnderlyingScrip": underlying_id, "UnderlyingSeg": "IDX_I"},
+    )
+    values = payload.get("data")
+    if not isinstance(values, list):
+        raise DhanApiError("Dhan did not return the NIFTY option expiry list.")
+    expiries = sorted(
+        {
+            date.fromisoformat(value)
+            for value in values
+            if isinstance(value, str) and value >= from_date.isoformat()
+        }
+    )
+    if not expiries:
+        raise DhanApiError("Dhan returned no upcoming NIFTY option expiries.")
+    return expiries[:6]
+
+
+def _option_chain(api: DhanApi, underlying_id: int, expiry: date) -> dict[str, Any]:
+    payload = api.post(
+        "/optionchain",
+        {
+            "UnderlyingScrip": underlying_id,
+            "UnderlyingSeg": "IDX_I",
+            "Expiry": expiry.isoformat(),
+        },
+    )
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("oc"), dict):
+        raise DhanApiError(f"Dhan returned no option chain for expiry {expiry.isoformat()}.")
+    return data["oc"]
+
+
+SESSION_LOCK = threading.Lock()
+SESSION_PREVIEW_LOCK = threading.Lock()
+SESSION_PREVIEWS: dict[tuple[str, str], dict[str, Any]] = {}
+SESSION_LAST_ATTEMPT: dict[tuple[str, str], datetime] = {}
+SESSION_LAST_ERROR: dict[tuple[str, str], str] = {}
+
+
+def _session_state_key(path: Path, session_date: str) -> tuple[str, str]:
+    return str(path.expanduser().resolve()), session_date
+
+
+def _get_session_preview(
+    path: Path, session_date: str
+) -> dict[str, Any] | None:
+    key = _session_state_key(path, session_date)
+    with SESSION_PREVIEW_LOCK:
+        preview = SESSION_PREVIEWS.get(key)
+        return copy.deepcopy(preview) if preview else None
+
+
+def _list_session_previews(path: Path) -> list[dict[str, Any]]:
+    data_dir = str(path.expanduser().resolve())
+    with SESSION_PREVIEW_LOCK:
+        return [
+            copy.deepcopy(preview)
+            for (preview_dir, _), preview in SESSION_PREVIEWS.items()
+            if preview_dir == data_dir
+        ]
+
+
+def create_next_trade_session(
+    path: Path = DB_PATH, now: datetime | None = None
+) -> dict[str, Any]:
+    if not SESSION_LOCK.acquire(blocking=False):
+        raise RequestError("A Dhan session refresh is already running.")
+    try:
+        result = _create_next_trade_session(path, now)
+        if result.get("status") == "preview":
+            key = _session_state_key(path, result["session_date"])
+            with SESSION_PREVIEW_LOCK:
+                SESSION_PREVIEWS[key] = copy.deepcopy(result)
+                SESSION_LAST_ERROR.pop(key, None)
+        return result
+    finally:
+        SESSION_LOCK.release()
+
+
+def _create_next_trade_session(
+    path: Path, now: datetime | None = None
+) -> dict[str, Any]:
+    current = (now or datetime.now(IST)).astimezone(IST)
+    with connect_db(path) as db:
+        holidays = {
+            date.fromisoformat(row["holiday_date"])
+            for row in db.execute("SELECT holiday_date FROM holidays")
+        }
+        settings = _read_settings(db)
+        cutoff = _parse_session_cutoff(
+            _read_strategy_settings(db)["session_cutoff_time"]
+        )
+        scheduled_dates = _scheduled_session_dates(current, holidays, cutoff)
+        trade_date, as_of = scheduled_dates
+        _require_trading_day(db, trade_date)
+        existing = db.execute(
+            "SELECT status, error_message FROM trade_sessions WHERE session_date = ?",
+            (trade_date.isoformat(),),
+        ).fetchone()
+        if existing and existing["status"] == "complete":
+            return {"session_date": trade_date.isoformat(), "status": "complete", "already_exists": True}
+        credentials = _ensure_dhan_credentials(db, current)
+        if credentials is None:
+            raise RequestError("Save your Dhan client ID and credentials first.")
+        if not _dhan_auto_authorization_configured(credentials) and (
+            not credentials.get("api_key") or not credentials.get("api_secret")
+        ):
+            raise RequestError("Save your Dhan API key and API secret first.")
+        if not _dhan_token_is_valid(credentials, current):
+            raise RequestError(
+                "Authorize Dhan with the API key before creating a session. "
+                "Dhan consent tokens expire after 24 hours."
+            )
+        created_at = current.isoformat(timespec="seconds")
+    api = DhanApi(credentials)
+    _load_profile(api)
+    underlying_id = int(settings["underlying_security_id"])
+    underlying_candles = _dhan_daily_candles(
+        api,
+        security_id=underlying_id,
+        segment="IDX_I",
+        instrument="INDEX",
+        start=as_of - timedelta(days=10),
+        end=as_of,
+    )
+    if as_of not in underlying_candles:
+        try:
+            intraday_candles = _dhan_intraday_daily_candles(
+                api,
+                security_id=underlying_id,
+                segment="IDX_I",
+                instrument="INDEX",
+                session_date=as_of,
+            )
+        except DhanApiError as exc:
+            raise DhanApiError(
+                f"Dhan returned no NIFTY daily candle for {as_of.isoformat()}, "
+                f"and the 1-minute fallback failed: {exc}"
+            ) from exc
+        if as_of in intraday_candles:
+            underlying_candles[as_of] = intraday_candles[as_of]
+    if as_of not in underlying_candles:
+        latest_available = max(
+            (day for day in underlying_candles if day <= as_of),
+            default=None,
+        )
+        latest_detail = (
+            latest_available.isoformat() if latest_available else "none"
+        )
+        raise DhanApiError(
+            f"Dhan returned no NIFTY daily candle for {as_of.isoformat()}. "
+            f"Latest candle returned on or before that date: {latest_detail}. "
+            f"The 1-minute NIFTY fallback also returned no candles for {as_of.isoformat()}. "
+            "The session was not created; the app retries automatically while running "
+            "with valid Dhan authorization."
+        )
+    recent_dates = sorted(day for day in underlying_candles if day <= as_of)[-2:]
+    if len(recent_dates) != 2:
+        raise DhanApiError("Dhan did not return two completed NIFTY daily candles.")
+    recent_bars = [
+        {"date": day.isoformat(), **underlying_candles[day]} for day in recent_dates
+    ]
+    settings_buffer = settings["buffer_pct"] / 100
+    strike_step = settings["strike_step"]
+    put_base = _strike_step_round(
+        max(bar["high"] for bar in recent_bars) * (1 + settings_buffer),
+        strike_step,
+        "up",
+    )
+    call_base = _strike_step_round(
+        min(bar["low"] for bar in recent_bars) * (1 - settings_buffer),
+        strike_step,
+        "down",
+    )
+    expiries = _expiry_dates(api, underlying_id, trade_date)
+    ladders = {
+        "PUT": [
+            (put_base - strike_step * offset, "pe")
+            for offset in range(10)
+        ],
+        "CALL": [
+            (call_base + strike_step * offset, "ce")
+            for offset in range(10)
+        ],
+    }
+    candidates: list[dict[str, Any]] = []
+    latest_oc_request = 0.0
+    for expiry in expiries:
+        since_request = time.monotonic() - latest_oc_request
+        if latest_oc_request and since_request < 3.05:
+            time.sleep(3.05 - since_request)
+        chain = _option_chain(api, underlying_id, expiry)
+        latest_oc_request = time.monotonic()
+        for option_type, ladder in ladders.items():
+            side_key = "pe" if option_type == "PUT" else "ce"
+            for strike, _ in ladder:
+                try:
+                    strike_data = next(
+                        (
+                            value
+                            for key, value in chain.items()
+                            if math.isclose(float(key), strike, abs_tol=0.001)
+                        ),
+                        None,
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise DhanApiError("Dhan returned an invalid option-chain strike.") from exc
+                option = strike_data.get(side_key) if isinstance(strike_data, dict) else None
+                if not isinstance(option, dict) or not option.get("security_id"):
+                    continue
+                try:
+                    last_price = float(option.get("last_price") or 0)
+                    oi_value = float(option.get("oi") or 0)
+                except (TypeError, ValueError) as exc:
+                    raise DhanApiError("Dhan returned an invalid option premium or OI.") from exc
+                if (
+                    not math.isfinite(last_price)
+                    or last_price < 0
+                    or not math.isfinite(oi_value)
+                    or not oi_value.is_integer()
+                    or oi_value < 0
+                ):
+                    raise DhanApiError("Dhan returned an invalid option premium or OI.")
+                open_interest = int(oi_value)
+                target_premium = strike * settings["premium_pct"] / 100
+                quote = {
+                    "expiry": expiry,
+                    "option_type": option_type,
+                    "strike": strike,
+                    "security_id": str(option["security_id"]),
+                    "last_price": last_price,
+                    "open_interest": open_interest,
+                    "high_2d": None,
+                    "low_2d": None,
+                }
+                if last_price > target_premium and open_interest >= settings["min_open_interest"]:
+                    candles = _dhan_daily_candles(
+                        api,
+                        security_id=quote["security_id"],
+                        segment="NSE_FNO",
+                        instrument="OPTIDX",
+                        start=min(recent_dates) - timedelta(days=1),
+                        end=as_of,
+                    )
+                    for missing_date in recent_dates:
+                        if missing_date not in candles:
+                            time.sleep(0.21)
+                            intraday_candles = _dhan_intraday_daily_candles(
+                                api,
+                                security_id=quote["security_id"],
+                                segment="NSE_FNO",
+                                instrument="OPTIDX",
+                                session_date=missing_date,
+                            )
+                            if missing_date in intraday_candles:
+                                candles[missing_date] = intraday_candles[missing_date]
+                    if all(day in candles for day in recent_dates):
+                        quote["high_2d"] = max(candles[day]["high"] for day in recent_dates)
+                        quote["low_2d"] = min(candles[day]["low"] for day in recent_dates)
+                    time.sleep(0.21)
+                candidates.append(quote)
+    if not candidates:
+        raise DhanApiError(
+            "Dhan returned no option contracts for the calculated NIFTY strike ladders."
+        )
+    return {
+        "session_date": trade_date.isoformat(),
+        "data_as_of": as_of.isoformat(),
+        "created_at": created_at,
+        "status": "preview",
+        "quotes_saved": len(candidates),
+        "bars": recent_bars,
+        "expiries": [expiry.isoformat() for expiry in expiries],
+        "quotes": [
+            {
+                **quote,
+                "expiry": quote["expiry"].isoformat(),
+                "updated_at": created_at,
+            }
+            for quote in candidates
+        ],
+    }
+
+
+def save_next_trade_session(
+    path: Path = DB_PATH, session_date: str | None = None
+) -> dict[str, Any]:
+    if not session_date:
+        raise RequestError("Choose a generated session to save.")
+    session_day = _parse_iso_date(session_date, "Session date")
+    with connect_db(path) as db:
+        _require_trading_day(db, session_day, "session")
+    if not SESSION_LOCK.acquire(blocking=False):
+        raise RequestError("A Dhan session refresh is already running.")
+    try:
+        preview = _get_session_preview(path, session_date)
+        if preview is None:
+            with connect_db(path) as db:
+                saved = db.execute(
+                    "SELECT status, data_as_of FROM trade_sessions WHERE session_date = ?",
+                    (session_date,),
+                ).fetchone()
+            if saved and saved["status"] == "complete":
+                return {
+                    "session_date": session_date,
+                    "data_as_of": saved["data_as_of"],
+                    "status": "complete",
+                    "already_exists": True,
+                }
+            raise RequestError("There is no in-memory preview for this session. Generate it again.")
+
+        with connect_db(path) as db:
+            db.execute(
+                """
+                INSERT INTO trade_sessions
+                    (session_date, data_as_of, created_at, status, error_message, expiries_json)
+                VALUES (?, ?, ?, 'complete', '', ?)
+                ON CONFLICT(session_date) DO UPDATE SET
+                    data_as_of = excluded.data_as_of,
+                    created_at = excluded.created_at,
+                    status = 'complete',
+                    error_message = '',
+                    expiries_json = excluded.expiries_json
+                """,
+                (
+                    preview["session_date"],
+                    preview["data_as_of"],
+                    preview["created_at"],
+                    json.dumps(preview["expiries"]),
+                ),
+            )
+            db.executemany(
+                """
+                INSERT INTO daily_bars (session_date, high, low) VALUES (?, ?, ?)
+                ON CONFLICT(session_date) DO UPDATE SET high = excluded.high, low = excluded.low
+                """,
+                [
+                    (bar["date"], bar["high"], bar["low"])
+                    for bar in preview["bars"]
+                ],
+            )
+            db.execute(
+                "DELETE FROM session_option_quotes WHERE session_date = ?",
+                (preview["session_date"],),
+            )
+            db.executemany(
+                """
+                INSERT INTO session_option_quotes
+                    (session_date, expiry, option_type, strike, security_id, last_price,
+                     high_2d, low_2d, open_interest, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        preview["session_date"],
+                        quote["expiry"],
+                        quote["option_type"],
+                        quote["strike"],
+                        quote["security_id"],
+                        quote["last_price"],
+                        quote["high_2d"],
+                        quote["low_2d"],
+                        quote["open_interest"],
+                        quote["updated_at"],
+                    )
+                    for quote in preview["quotes"]
+                ],
+            )
+        key = _session_state_key(path, session_date)
+        with SESSION_PREVIEW_LOCK:
+            SESSION_PREVIEWS.pop(key, None)
+            SESSION_LAST_ERROR.pop(key, None)
+        return {
+            "session_date": preview["session_date"],
+            "data_as_of": preview["data_as_of"],
+            "status": "complete",
+            "quotes_saved": preview["quotes_saved"],
+        }
+    finally:
+        SESSION_LOCK.release()
+
+
+def delete_saved_session(
+    path: Path = DB_PATH, session_date: str | None = None
+) -> dict[str, Any]:
+    if not session_date:
+        raise RequestError("Choose a saved session to delete.")
+    normalized_date = _parse_iso_date(session_date, "Session date").isoformat()
+    if not SESSION_LOCK.acquire(blocking=False):
+        raise RequestError("A Dhan session operation is in progress. Try again shortly.")
+    try:
+        with connect_db(path) as db:
+            row = db.execute(
+                "SELECT status FROM trade_sessions WHERE session_date = ?",
+                (normalized_date,),
+            ).fetchone()
+            if row is None:
+                raise RequestError("The saved session was not found.")
+            if row["status"] != "complete":
+                raise RequestError("Only completed saved sessions can be deleted.")
+            db.execute(
+                "DELETE FROM trade_sessions WHERE session_date = ?",
+                (normalized_date,),
+            )
+        key = _session_state_key(path, normalized_date)
+        with SESSION_PREVIEW_LOCK:
+            SESSION_PREVIEWS.pop(key, None)
+            SESSION_LAST_ATTEMPT.pop(key, None)
+            SESSION_LAST_ERROR.pop(key, None)
+        return {"deleted": True, "session_date": normalized_date}
+    finally:
+        SESSION_LOCK.release()
+
+
+def _strike_step_round(value: float, step: float, direction: str) -> float:
+    if direction == "up":
+        return float(math.ceil(value / step) * step)
+    return float(math.floor(value / step) * step)
+
+
+def _build_dashboard(
+    db: sqlite3.Connection,
+    selected_date: date | None = None,
+    preview: dict[str, Any] | None = None,
+    preview_history: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    settings = _read_settings(db)
+    integration_settings = _read_integration_settings(db)
+    if selected_date is None:
+        selected_date = datetime.now(IST).date()
+    session = db.execute(
+        """
+        SELECT session_date, data_as_of, created_at, status, error_message, expiries_json
+        FROM trade_sessions WHERE session_date = ?
+        """,
+        (selected_date.isoformat(),),
+    ).fetchone()
+    if (
+        preview
+        and preview["session_date"] == selected_date.isoformat()
+        and not (session and session["status"] == "complete")
+    ):
+        session = {
+            "session_date": preview["session_date"],
+            "data_as_of": preview["data_as_of"],
+            "created_at": preview["created_at"],
+            "status": "preview",
+            "error_message": "",
+            "expiries_json": json.dumps(preview["expiries"]),
+        }
+    bars = [
+        dict(row)
+        for row in db.execute(
+            "SELECT session_date AS date, high, low FROM daily_bars ORDER BY session_date DESC"
+        )
+    ]
+    if preview and session and session["status"] == "preview":
+        bars_by_date = {bar["date"]: bar for bar in bars}
+        bars_by_date.update({bar["date"]: bar for bar in preview["bars"]})
+        bars = sorted(
+            bars_by_date.values(), key=lambda bar: bar["date"], reverse=True
+        )
+    recent_bars = [
+        row for row in bars if date.fromisoformat(row["date"]) <= selected_date
+    ][:2]
+    market = None
+    put_base = call_base = None
+    if len(recent_bars) == 2:
+        highest_high = max(row["high"] for row in recent_bars)
+        lowest_low = min(row["low"] for row in recent_bars)
+        put_base = _strike_step_round(
+            highest_high * (1 + settings["buffer_pct"] / 100),
+            settings["strike_step"],
+            "up",
+        )
+        call_base = _strike_step_round(
+            lowest_low * (1 - settings["buffer_pct"] / 100),
+            settings["strike_step"],
+            "down",
+        )
+        market = {
+            "date": selected_date.isoformat(),
+            "bars": recent_bars,
+            "highest_high": highest_high,
+            "lowest_low": lowest_low,
+            "put_base": put_base,
+            "call_base": call_base,
+        }
+
+    holidays = {
+        date.fromisoformat(row["holiday_date"])
+        for row in db.execute("SELECT holiday_date FROM holidays")
+    }
+    if session:
+        if session["status"] == "complete":
+            expiries = [
+                date.fromisoformat(value)
+                for value in json.loads(session["expiries_json"])
+            ]
+            quotes = [
+                dict(row)
+                for row in db.execute(
+                    """
+                    SELECT expiry, option_type, strike, high_2d, low_2d, open_interest,
+                           last_price, security_id, updated_at
+                    FROM session_option_quotes WHERE session_date = ?
+                    """,
+                    (selected_date.isoformat(),),
+                )
+            ]
+        elif session["status"] == "preview" and preview:
+            expiries = [
+                date.fromisoformat(value) for value in preview["expiries"]
+            ]
+            quotes = [dict(quote) for quote in preview["quotes"]]
+        else:
+            expiries = next_expiries(selected_date, holidays)
+            quotes = []
+    else:
+        expiries = next_expiries(selected_date, holidays)
+        quotes = [
+            dict(row)
+            for row in db.execute(
+                """
+                SELECT expiry, option_type, strike, high_2d, low_2d, open_interest,
+                       NULL AS last_price, NULL AS security_id, updated_at
+                FROM option_quotes ORDER BY expiry, option_type, strike
+                """
+            )
+        ]
+    recommendations: dict[str, Any] = {"PUT": None, "CALL": None}
+    strikes: dict[str, list[dict[str, Any]]] = {"PUT": [], "CALL": []}
+    if market:
+        for option_type, base, direction in (
+            ("PUT", put_base, -1),
+            ("CALL", call_base, 1),
+        ):
+            for offset in range(10):
+                strike = base + direction * settings["strike_step"] * offset
+                target_premium = strike * settings["premium_pct"] / 100
+                strikes[option_type].append(
+                    {
+                        "strike": strike,
+                        "target_premium": target_premium,
+                    }
+                )
+            for expiry in expiries:
+                eligible_quotes: list[dict[str, Any]] = []
+                for strike_row in strikes[option_type]:
+                    strike = strike_row["strike"]
+                    target_premium = strike_row["target_premium"]
+                    quote = next(
+                        (
+                            item
+                            for item in quotes
+                            if item["expiry"] == expiry.isoformat()
+                            and item["option_type"] == option_type
+                            and item["strike"] == strike
+                        ),
+                        None,
+                    )
+                    premium = quote["low_2d"] if quote else None
+                    if (
+                        premium is not None
+                        and premium > target_premium
+                        and quote["open_interest"] is not None
+                        and quote["open_interest"] >= settings["min_open_interest"]
+                    ):
+                        eligible_quotes.append(
+                            {
+                                "expiry": expiry.isoformat(),
+                                "strike": strike,
+                                "premium": premium,
+                                "last_price": quote.get("last_price"),
+                                "target_premium": target_premium,
+                                "open_interest": quote["open_interest"],
+                                "two_day_high": quote["high_2d"],
+                                "option_type": option_type,
+                                "security_id": quote.get("security_id"),
+                            }
+                        )
+                if eligible_quotes:
+                    recommendations[option_type] = min(
+                        eligible_quotes,
+                        key=lambda item: item["premium"] - item["target_premium"],
+                    )
+                    break
+
+    for option_type, recommendation in recommendations.items():
+        if recommendation is None:
+            continue
+        entry = recommendation["premium"] * (1 - settings["entry_discount_pct"] / 100)
+        main_stop = entry * (1 + settings["main_stop_pct"] / 100)
+        trailing_reference = recommendation["two_day_high"]
+        trailing_stop = (
+            trailing_reference * (1 + settings["trailing_stop_pct"] / 100)
+            if trailing_reference is not None
+            else None
+        )
+        stops = [stop for stop in (main_stop, trailing_stop) if stop is not None]
+        recommendation["levels"] = {
+            "entry": entry,
+            "target": entry * (1 - settings["target_pct"] / 100),
+            "main_stop": main_stop,
+            "trailing_stop": trailing_stop,
+            "stop_loss": min(stops),
+        }
+
+    session_history = [
+        {
+            "session_date": row["session_date"],
+            "data_as_of": row["data_as_of"],
+            "created_at": row["created_at"],
+            "status": "saved",
+        }
+        for row in db.execute(
+            """
+            SELECT session_date, data_as_of, created_at
+            FROM trade_sessions WHERE status = 'complete'
+            ORDER BY session_date DESC
+            """
+        )
+    ]
+    saved_dates = {item["session_date"] for item in session_history}
+    session_history.extend(
+        {
+            "session_date": item["session_date"],
+            "data_as_of": item["data_as_of"],
+            "created_at": item["created_at"],
+            "status": "preview",
+        }
+        for item in (preview_history or [])
+        if item["session_date"] not in saved_dates
+    )
+    session_history.sort(
+        key=lambda item: (item["session_date"], item["status"] == "saved"),
+        reverse=True,
+    )
+
+    return {
+        "settings": settings,
+        "strategy_settings": _read_strategy_settings(db),
+        "as_of": selected_date.isoformat(),
+        "market": market,
+        "expiries": [expiry.isoformat() for expiry in expiries],
+        "strikes": strikes,
+        "recommendations": recommendations,
+        "trade_session": dict(session) if session else None,
+        "calendar": _calendar_status(db, selected_date),
+        "session_history": session_history,
+        "bars": recent_bars,
+        "quotes": quotes,
+        "holidays": [
+            dict(row)
+            for row in db.execute(
+                "SELECT holiday_date AS date, description, source FROM holidays ORDER BY holiday_date"
+            )
+        ],
+        "holiday_source": integration_settings["holiday_source_url"],
+        "holiday_last_sync_at": integration_settings["holiday_last_sync_at"],
+    }
+
+
+def _dhan_intraday_option_bars(
+    api: DhanApi,
+    security_id: str,
+    start: date,
+    end: date,
+    *,
+    end_time: datetime | None = None,
+) -> dict[date, list[dict[str, Any]]]:
+    candles: dict[date, list[dict[str, Any]]] = {}
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=88), end)
+        to_datetime = (
+            end_time.strftime("%Y-%m-%d %H:%M:%S")
+            if end_time is not None and chunk_end == end
+            else f"{(chunk_end + timedelta(days=1)).isoformat()} 00:00:00"
+        )
+        payload = api.post(
+            "/charts/intraday",
+            {
+                "securityId": security_id,
+                "exchangeSegment": "NSE_FNO",
+                "instrument": "OPTIDX",
+                "interval": 1,
+                "oi": False,
+                "fromDate": f"{chunk_start.isoformat()} 09:15:00",
+                "toDate": to_datetime,
+            },
+        )
+        fields = ("timestamp", "open", "high", "low", "close")
+        arrays = [payload.get(name) for name in fields]
+        if any(not isinstance(values, list) for values in arrays):
+            raise DhanApiError("Dhan intraday option data is missing OHLC candles.")
+        if len({len(values) for values in arrays}) != 1:
+            raise DhanApiError("Dhan returned uneven intraday option candle arrays.")
+        volumes = payload.get("volume")
+        if not isinstance(volumes, list):
+            volumes = [0] * len(arrays[0])
+        elif len(volumes) != len(arrays[0]):
+            raise DhanApiError("Dhan returned uneven intraday volume data.")
+        timestamps, opens, highs, lows, closes = arrays
+        for timestamp, open_price, high, low, close, volume in zip(
+            timestamps, opens, highs, lows, closes, volumes
+        ):
+            try:
+                epoch = float(timestamp)
+                if epoch > 10_000_000_000:
+                    epoch /= 1000
+                local_time = datetime.fromtimestamp(
+                    epoch, timezone.utc
+                ).astimezone(IST)
+                values = {
+                    "open": float(open_price),
+                    "high": float(high),
+                    "low": float(low),
+                    "close": float(close),
+                }
+                volume_value = int(volume or 0)
+            except (TypeError, ValueError, OverflowError, OSError) as exc:
+                raise DhanApiError("Dhan intraday option data has an invalid candle.") from exc
+            if (
+                not all(math.isfinite(value) and value >= 0 for value in values.values())
+                or values["high"] < max(values["open"], values["close"], values["low"])
+                or values["low"] > min(values["open"], values["close"])
+                or volume_value < 0
+            ):
+                raise DhanApiError("Dhan intraday option data has an invalid OHLC range.")
+            if not start <= local_time.date() <= end:
+                continue
+            candle = {
+                "timestamp": int(local_time.timestamp()),
+                "time": local_time.isoformat(timespec="seconds"),
+                **values,
+                "volume": volume_value,
+            }
+            candles.setdefault(local_time.date(), []).append(candle)
+        if chunk_end < end:
+            time.sleep(0.21)
+        chunk_start = chunk_end + timedelta(days=1)
+    for day_candles in candles.values():
+        day_candles.sort(key=lambda candle: candle["timestamp"])
+    return candles
+
+
+def _dhan_instrument_lot_sizes(security_ids: set[str]) -> dict[str, int]:
+    request = urllib.request.Request(
+        DHAN_INSTRUMENT_MASTER_URL,
+        headers={"Accept": "text/csv", "User-Agent": "KryllixTrade/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            content = response.read(MAX_INSTRUMENT_MASTER_BYTES + 1)
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+        raise DhanApiError("Could not retrieve Dhan's instrument master for lot sizes.") from exc
+    if len(content) > MAX_INSTRUMENT_MASTER_BYTES:
+        raise DhanApiError("Dhan's instrument master exceeded the supported file size.")
+    try:
+        rows = csv.DictReader(io.StringIO(content.decode("utf-8-sig")))
+        lot_sizes: dict[str, int] = {}
+        for row in rows:
+            security_id = row.get("SEM_SMST_SECURITY_ID", "")
+            if security_id not in security_ids:
+                continue
+            try:
+                lot = float(row.get("SEM_LOT_UNITS", ""))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(lot) and lot > 0 and lot.is_integer():
+                lot_sizes[security_id] = int(lot)
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise DhanApiError("Dhan's instrument master could not be parsed.") from exc
+    missing = security_ids - lot_sizes.keys()
+    if missing:
+        raise DhanApiError(
+            "Dhan's instrument master is missing lot sizes for saved option contracts. "
+            "No one-lot P&L was estimated."
+        )
+    return lot_sizes
+
+
+def _entry_record(
+    sequence: int, entry_time: str, entry_price: float, lot_size: int
+) -> dict[str, Any]:
+    return {
+        "sequence": sequence,
+        "status": "open",
+        "entry_time": entry_time,
+        "entry_price": entry_price,
+        "exit_time": None,
+        "exit_price": None,
+        "exit_reason": "",
+        "pnl_points": 0.0,
+        "pnl": 0.0,
+        "lot_size": lot_size,
+    }
+
+
+def _close_entry(
+    record: dict[str, Any], exit_time: str, exit_price: float, reason: str
+) -> None:
+    points = record["entry_price"] - exit_price
+    record.update(
+        status="closed",
+        exit_time=exit_time,
+        exit_price=exit_price,
+        exit_reason=reason,
+        pnl_points=points,
+        pnl=points * record["lot_size"],
+    )
+
+
+def _simulate_short_option_intraday(
+    candles: list[dict[str, Any]],
+    *,
+    entry: float,
+    target: float,
+    stop: float,
+    lot_size: int,
+    mark_price: float | None = None,
+    session_over: bool = True,
+    close_reason: str = "Session close",
+    entry_start: datetime_time | None = None,
+) -> dict[str, Any]:
+    """Replay one sold-option contract over a day of 1-minute candles.
+
+    Fills happen at the planned levels from the strategy workbook (entry, target,
+    stop loss) with no slippage, so a gap through a level still books that level.
+    The sell order rests at `entry` but is only active from `entry_start` (IST); candles
+    before that time can never trigger an entry. Every time price reaches the entry
+    level a new position is recorded; each position closes on its own target or stop
+    loss (stop first when a candle could have hit both). After an exit, price must
+    trade back below `entry` before the next entry can trigger, so each re-entry is a
+    genuine new cross.
+    """
+    entries: list[dict[str, Any]] = []
+    position: dict[str, Any] | None = None
+    armed = True
+    for candle in candles:
+        can_target = True
+        if position is None:
+            if (
+                entry_start is not None
+                and datetime.fromisoformat(candle["time"]).time() < entry_start
+            ):
+                continue
+            if not armed:
+                if candle["low"] < entry:
+                    armed = True
+                continue
+            if candle["high"] < entry:
+                continue
+            position = _entry_record(len(entries) + 1, candle["time"], entry, lot_size)
+            entries.append(position)
+            # A candle opening below the entry level crossed it mid-candle, so a
+            # target in that same candle cannot be ordered after the entry.
+            can_target = candle["open"] >= entry
+        if candle["high"] >= stop:
+            _close_entry(position, candle["time"], stop, "Stop loss")
+        elif candle["low"] <= target and can_target:
+            _close_entry(position, candle["time"], target, "Target")
+        else:
+            continue
+        position = None
+        armed = False
+
+    last_candle = candles[-1] if candles else None
+    last_price = mark_price if mark_price is not None else (
+        last_candle["close"] if last_candle else None
+    )
+    if position is not None:
+        if session_over and last_candle is not None:
+            _close_entry(position, last_candle["time"], last_candle["close"], close_reason)
+        elif last_price is not None:
+            position["pnl_points"] = position["entry_price"] - last_price
+            position["pnl"] = position["pnl_points"] * lot_size
+
+    pnl_points = sum(item["pnl_points"] for item in entries)
+    pnl = sum(item["pnl"] for item in entries)
+    first = entries[0] if entries else None
+    last_closed = next((item for item in reversed(entries) if item["status"] == "closed"), None)
+    if position is not None and position["status"] == "open":
+        status = "open"
+    elif not entries:
+        status = "not_entered" if session_over else "waiting"
+    else:
+        status = "closed" if session_over else "waiting"
+    return {
+        "status": status,
+        "entries": entries,
+        "entry_count": len(entries),
+        "entry_price": first["entry_price"] if first else None,
+        "entry_time": first["entry_time"] if first else None,
+        "exit_price": last_closed["exit_price"] if last_closed and status != "open" else None,
+        "exit_time": last_closed["exit_time"] if last_closed and status != "open" else None,
+        "exit_reason": (
+            last_closed["exit_reason"] if last_closed and status != "open"
+            else "Entry not reached" if status == "not_entered" else ""
+        ),
+        "last_price": last_price,
+        "pnl_points": pnl_points,
+        "pnl": pnl,
+    }
+
+
+def _prepare_backtest_records(
+    db: sqlite3.Connection, start: date, end: date
+) -> list[dict[str, Any]]:
+    dates = [
+        row["session_date"]
+        for row in db.execute(
+            """
+            SELECT session_date FROM trade_sessions
+            WHERE status = 'complete' AND session_date BETWEEN ? AND ?
+              AND session_date <= ?
+            ORDER BY session_date
+            """,
+            (
+                start.isoformat(),
+                end.isoformat(),
+                _backtest_through_date().isoformat(),
+            ),
+        )
+    ]
+    records: list[dict[str, Any]] = []
+    for session_date in dates:
+        dashboard = _build_dashboard(db, date.fromisoformat(session_date))
+        for option_type in ("PUT", "CALL"):
+            recommendation = dashboard["recommendations"][option_type]
+            if recommendation is not None:
+                security_id = recommendation.get("security_id")
+                if not isinstance(security_id, str) or not security_id:
+                    raise RequestError(
+                        f"Saved {option_type} contract for {session_date} has no Dhan security ID."
+                    )
+                levels = recommendation["levels"]
+                records.append(
+                    {
+                        "session_date": session_date,
+                        "option_type": option_type,
+                        "expiry": recommendation["expiry"],
+                        "strike": recommendation["strike"],
+                        "security_id": security_id,
+                        "entry": levels["entry"],
+                        "target": levels["target"],
+                        "stop": levels["stop_loss"],
+                        "main_stop": levels["main_stop"],
+                        "trailing_stop": levels["trailing_stop"],
+                    }
+                )
+    return records
+
+
+def _summarize_backtest(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Totals are built from every individual entry, not from one result per contract."""
+    entries = [
+        {**entry, "session_date": trade["session_date"], "option_type": trade["option_type"]}
+        for trade in trades
+        for entry in trade.get("entries", [])
+    ]
+    by_date: dict[str, float] = {}
+    for entry in entries:
+        by_date[entry["session_date"]] = by_date.get(entry["session_date"], 0.0) + entry["pnl"]
+    equity = 0.0
+    peak = 0.0
+    max_drawdown = 0.0
+    curve = []
+    for session_date, day_pnl in sorted(by_date.items()):
+        equity += day_pnl
+        peak = max(peak, equity)
+        max_drawdown = max(max_drawdown, peak - equity)
+        curve.append({"date": session_date, "equity": round(equity, 2), "pnl": round(day_pnl, 2)})
+    winners = [entry["pnl"] for entry in entries if entry["pnl"] > 0]
+    losers = [entry["pnl"] for entry in entries if entry["pnl"] < 0]
+    gross_loss = abs(sum(losers))
+    return {
+        "summary": {
+            "trades": len(trades),
+            "entries": len(entries),
+            "closed": len(entries),
+            "wins": len(winners),
+            "losses": len(losers),
+            "gross_pnl": round(sum(entry["pnl"] for entry in entries), 2),
+            "pnl_points": round(sum(entry["pnl_points"] for entry in entries), 2),
+            "avg_win": round(sum(winners) / len(winners), 2) if winners else 0.0,
+            "avg_loss": round(sum(losers) / len(losers), 2) if losers else 0.0,
+            "profit_factor": round(sum(winners) / gross_loss, 2) if gross_loss else None,
+            "max_drawdown": round(max_drawdown, 2),
+            "missing_data": sum(trade["status"] == "missing_data" for trade in trades),
+            "not_entered": sum(trade["status"] == "not_entered" for trade in trades),
+            "reentries": sum(max(0, trade.get("entry_count", 0) - 1) for trade in trades),
+            "lot_basis": "Dhan contract lot size; before fees and taxes",
+        },
+        "equity_curve": curve,
+        "trades": trades,
+    }
+
+
+def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> None:
+    now = datetime.now(IST).isoformat(timespec="seconds")
+    try:
+        with connect_db(path) as db:
+            records = _prepare_backtest_records(db, start, end)
+            if not records:
+                raise RequestError(
+                    "No saved sessions with qualifying option setups exist in this date range."
+                )
+            credentials = _ensure_dhan_credentials(db)
+        if credentials is None:
+            raise RequestError("Authorize Dhan before backtesting saved contracts.")
+        api = DhanApi(credentials)
+        _load_profile(api)
+        with connect_db(path) as db:
+            entry_start = _parse_entry_start(_read_strategy_settings(db)["entry_start_time"])
+        security_ids = {record["security_id"] for record in records}
+        lot_sizes = _dhan_instrument_lot_sizes(security_ids)
+        records_by_security: dict[str, list[dict[str, Any]]] = {}
+        for record in records:
+            records_by_security.setdefault(record["security_id"], []).append(record)
+        candles_by_security: dict[str, dict[date, list[dict[str, Any]]]] = {}
+        for index, security_id in enumerate(sorted(security_ids), start=1):
+            if index > 1:
+                time.sleep(0.21)
+            contract_records = records_by_security[security_id]
+            contract_dates = {
+                date.fromisoformat(record["session_date"])
+                for record in contract_records
+            }
+            contract_candles = _dhan_intraday_option_bars(
+                api,
+                security_id,
+                min(contract_dates),
+                max(contract_dates),
+            )
+            candles_by_security[security_id] = contract_candles
+            with connect_db(path) as db:
+                for session_day in contract_dates:
+                    db.executemany(
+                        """
+                        INSERT OR REPLACE INTO backtest_candles
+                            (run_id, session_date, security_id, timestamp, open, high,
+                             low, close, volume)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                run_id,
+                                session_day.isoformat(),
+                                security_id,
+                                candle["timestamp"],
+                                candle["open"],
+                                candle["high"],
+                                candle["low"],
+                                candle["close"],
+                                candle["volume"],
+                            )
+                            for candle in contract_candles.get(session_day, [])
+                        ],
+                    )
+                db.execute(
+                    """
+                    UPDATE backtest_runs SET progress = ?, total = ?, updated_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (index, len(security_ids), datetime.now(IST).isoformat(timespec="seconds"), run_id),
+                )
+
+        trades: list[dict[str, Any]] = []
+        for record in records:
+            session_day = date.fromisoformat(record["session_date"])
+            candles = candles_by_security[record["security_id"]].get(session_day, [])
+            trade = {
+                **record,
+                "lot_size": lot_sizes[record["security_id"]],
+                "status": "missing_data",
+                "entry_price": None,
+                "entry_time": None,
+                "exit_price": None,
+                "exit_time": None,
+                "last_price": None,
+                "candles_count": len(candles),
+                "exit_reason": "Dhan returned no intraday candles for this saved contract and session.",
+                "pnl_points": None,
+                "pnl": None,
+            }
+            if candles:
+                trade.update(
+                    _simulate_short_option_intraday(
+                        candles,
+                        entry=record["entry"],
+                        target=record["target"],
+                        stop=record["stop"],
+                        lot_size=trade["lot_size"],
+                        entry_start=entry_start,
+                    )
+                )
+            trades.append(trade)
+
+        result = _summarize_backtest(trades)
+        result["summary"]["entry_start_time"] = entry_start.strftime("%H:%M")
+        with connect_db(path) as db:
+            db.execute(
+                """
+                UPDATE backtest_runs SET status = 'complete', progress = total,
+                    updated_at = ?, result_json = ?, error_message = ''
+                WHERE run_id = ?
+                """,
+                (datetime.now(IST).isoformat(timespec="seconds"), json.dumps(result), run_id),
+            )
+    except (DhanApiError, RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        with connect_db(path) as db:
+            db.execute(
+                """
+                UPDATE backtest_runs SET status = 'failed', updated_at = ?,
+                    error_message = ? WHERE run_id = ?
+                """,
+                (datetime.now(IST).isoformat(timespec="seconds"), str(exc)[:240], run_id),
+            )
+
+
+def _backtest_run_payload(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
+    row = db.execute(
+        """
+        SELECT run_id, status, from_date, to_date, progress, total, created_at,
+               updated_at, error_message, result_json
+        FROM backtest_runs WHERE run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    result = dict(row)
+    result["result"] = json.loads(result.pop("result_json"))
+    return result
+
+
+def _backtest_candles_payload(
+    db: sqlite3.Connection,
+    run_id: str,
+    session_date: str,
+    option_type: str,
+) -> dict[str, Any]:
+    run = db.execute(
+        "SELECT status, result_json FROM backtest_runs WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    if run is None or run["status"] != "complete":
+        raise RequestError("Completed backtest data was not found.")
+    trade = next(
+        (
+            item
+            for item in json.loads(run["result_json"]).get("trades", [])
+            if item["session_date"] == session_date
+            and item["option_type"] == option_type
+        ),
+        None,
+    )
+    if trade is None:
+        raise RequestError("The selected backtest trade was not found.")
+    if "candles_count" not in trade:
+        return {"trade": trade, "candles": [], "legacy": True}
+    candles = [
+        {
+            "timestamp": row["timestamp"],
+            "time": datetime.fromtimestamp(
+                row["timestamp"], timezone.utc
+            ).astimezone(IST).isoformat(timespec="seconds"),
+            "open": row["open"],
+            "high": row["high"],
+            "low": row["low"],
+            "close": row["close"],
+            "volume": row["volume"],
+        }
+        for row in db.execute(
+            """
+            SELECT timestamp, open, high, low, close, volume
+            FROM backtest_candles
+            WHERE run_id = ? AND session_date = ? AND security_id = ?
+            ORDER BY timestamp
+            """,
+            (run_id, session_date, trade["security_id"]),
+        )
+    ]
+    return {"trade": trade, "candles": candles, "legacy": False}
+
+
+def _backtest_through_date(now: datetime | None = None) -> date:
+    current = (now or datetime.now(IST)).astimezone(IST)
+    if current.time() >= datetime_time(15, 30):
+        return current.date()
+    return current.date() - timedelta(days=1)
+
+
+def _backtest_availability(db: sqlite3.Connection) -> dict[str, Any]:
+    bounds = db.execute(
+        """
+        SELECT MIN(session_date) AS first_date, MAX(session_date) AS last_date,
+               COUNT(*) AS sessions
+        FROM trade_sessions WHERE status = 'complete' AND session_date <= ?
+        """,
+        (_backtest_through_date().isoformat(),),
+    ).fetchone()
+    latest = db.execute(
+        "SELECT run_id FROM backtest_runs ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+    return {
+        "first_date": bounds["first_date"],
+        "last_date": bounds["last_date"],
+        "sessions": bounds["sessions"],
+        "latest_run_id": latest["run_id"] if latest else None,
+    }
+
+
+TOAST_APP_ID = "KryllixTrade.App"
+ALERT_FRESH_SECONDS = 600
+ALERT_KIND_LABELS = {
+    "entry": "Entry hit",
+    "target": "Target hit",
+    "stop_loss": "Stop loss hit",
+    "close": "Closed at market close",
+}
+LIVE_MONITOR_STATE: dict[str, Any] = {"last_error": "", "last_run": ""}
+
+
+def _inr(value: float) -> str:
+    return f"{'-' if value < 0 else ''}₹{abs(value):,.0f}"
+
+
+def _register_toast_app() -> None:
+    """Registers this app's name for Windows toasts (per user, no admin rights)."""
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+
+        with winreg.CreateKey(
+            winreg.HKEY_CURRENT_USER, rf"Software\Classes\AppUserModelId\{TOAST_APP_ID}"
+        ) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, APP_NAME)
+            icon = ASSET_DIR / "assets" / "KryllixTrade.ico"
+            if icon.is_file():
+                winreg.SetValueEx(key, "IconUri", 0, winreg.REG_SZ, str(icon))
+    except OSError:
+        pass
+
+
+def _toast_tag(event_key: str) -> str:
+    return hashlib.sha1(event_key.encode("utf-8")).hexdigest()[:32]
+
+
+def _run_toast_script(script: str, env: dict[str, str]) -> bool:
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        completed = subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded,
+            ],
+            env={**os.environ, "KRYLLIX_TOAST_APP": TOAST_APP_ID, **env},
+            capture_output=True,
+            timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
+
+
+TOAST_PRELUDE = (
+    "$ErrorActionPreference = 'Stop'\n"
+    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null\n"
+    "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null\n"
+)
+
+
+def _send_windows_toast(title: str, message: str, tag: str = "") -> bool:
+    """Shows a native Windows notification. Text is passed via the environment, never spliced into the script."""
+    if os.name != "nt":
+        return False
+    _register_toast_app()
+    script = (
+        TOAST_PRELUDE
+        + "$title = [System.Security.SecurityElement]::Escape($env:KRYLLIX_TOAST_TITLE)\n"
+        "$body = [System.Security.SecurityElement]::Escape($env:KRYLLIX_TOAST_BODY)\n"
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+        "$xml.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$title</text><text>$body</text></binding></visual></toast>\")\n"
+        "$toast = New-Object Windows.UI.Notifications.ToastNotification $xml\n"
+        "if ($env:KRYLLIX_TOAST_TAG) { $toast.Tag = $env:KRYLLIX_TOAST_TAG; $toast.Group = 'kryllix' }\n"
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:KRYLLIX_TOAST_APP).Show($toast)\n"
+    )
+    return _run_toast_script(
+        script,
+        {"KRYLLIX_TOAST_TITLE": title, "KRYLLIX_TOAST_BODY": message, "KRYLLIX_TOAST_TAG": tag},
+    )
+
+
+def _remove_windows_toasts(tags: list[str] | None) -> bool:
+    """Removes this app's notifications from the Windows notification center (all, or by tag)."""
+    if os.name != "nt":
+        return False
+    script = (
+        TOAST_PRELUDE
+        + "$history = [Windows.UI.Notifications.ToastNotificationManager]::History\n"
+        "if ($env:KRYLLIX_TOAST_TAGS) { foreach ($tag in $env:KRYLLIX_TOAST_TAGS.Split(',')) "
+        "{ $history.Remove($tag, 'kryllix', $env:KRYLLIX_TOAST_APP) } } "
+        "else { $history.Clear($env:KRYLLIX_TOAST_APP) }\n"
+    )
+    return _run_toast_script(script, {"KRYLLIX_TOAST_TAGS": ",".join(tags or [])})
+
+
+def _send_desktop_notification(title: str, message: str, tag: str = "") -> bool:
+    """Shows a native notification: Windows toast, macOS Notification Center, or notify-send."""
+    platform = _platform()
+    if platform == "windows":
+        return _send_windows_toast(title, message, tag)
+    if platform == "macos":
+        command = ["/usr/bin/osascript"]
+        for line in (
+            "on run argv",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "end run",
+        ):
+            command += ["-e", line]
+        command += [title, message]  # passed as arguments, never spliced into the script
+    else:
+        command = ["notify-send", title, message]
+    try:
+        return subprocess.run(command, capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _dispatch_toasts(path: Path, alerts: list[dict[str, Any]]) -> None:
+    def deliver() -> None:
+        for alert in alerts:
+            if _send_desktop_notification(alert["title"], alert["message"], _toast_tag(alert["event_key"])):
+                try:
+                    with connect_db(path) as db:
+                        db.execute(
+                            "UPDATE alerts SET delivered = 1 WHERE event_key = ?",
+                            (alert["event_key"],),
+                        )
+                except sqlite3.Error:
+                    pass
+
+    if alerts:
+        threading.Thread(target=deliver, name="windows-toast", daemon=True).start()
+
+
+def dismiss_alerts(path: Path, alert_id: int | None = None) -> dict[str, Any]:
+    """Hides one alert (or all). Rows are kept so a dismissed event is never announced again."""
+    with connect_db(path) as db:
+        if alert_id is None:
+            tags = None
+            cursor = db.execute("UPDATE alerts SET dismissed = 1 WHERE dismissed = 0")
+        else:
+            row = db.execute(
+                "SELECT event_key FROM alerts WHERE alert_id = ? AND dismissed = 0", (alert_id,)
+            ).fetchone()
+            if row is None:
+                raise RequestError("That alert was already cleared.")
+            tags = [_toast_tag(row["event_key"])]
+            cursor = db.execute("UPDATE alerts SET dismissed = 1 WHERE alert_id = ?", (alert_id,))
+    threading.Thread(
+        target=_remove_windows_toasts, args=(tags,), name="windows-toast-clear", daemon=True
+    ).start()
+    return {"cleared": cursor.rowcount}
+
+
+def _contract_label(leg: dict[str, Any], symbol: str = "NIFTY") -> str:
+    expiry = date.fromisoformat(leg["expiry"]).strftime("%d %b").upper()
+    suffix = "PE" if leg["option_type"] == "PUT" else "CE"
+    return f"{symbol} {expiry} {leg['strike']:g} {suffix}"
+
+
+def _live_events(session_date: str, legs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every entry and exit recorded so far, each with a stable key so it is announced once."""
+    events: list[dict[str, Any]] = []
+    for leg in legs:
+        contract = _contract_label(leg)
+        side = leg["option_type"]
+        for entry in leg.get("entries", []):
+            sequence = entry["sequence"]
+            prefix = f"{session_date}|{side}|{sequence}"
+            label = f"{side} re-entry #{sequence}" if sequence > 1 else f"{side} entry"
+            events.append(
+                {
+                    "event_key": f"{prefix}|entry",
+                    "kind": "entry",
+                    "option_type": side,
+                    "event_time": entry["entry_time"],
+                    "title": f"{STRATEGY_NAME} · {label}",
+                    "message": (
+                        f"{contract} sold at {entry['entry_price']:.2f}\n"
+                        f"Target {leg['target']:.2f} · Stop loss {leg['stop']:.2f}"
+                    ),
+                }
+            )
+            if entry["status"] != "closed":
+                continue
+            reason = entry["exit_reason"]
+            kind = "target" if reason == "Target" else "stop_loss" if reason == "Stop loss" else "close"
+            outcome = "profit" if entry["pnl"] > 0 else "loss" if entry["pnl"] < 0 else "P&L"
+            events.append(
+                {
+                    "event_key": f"{prefix}|exit",
+                    "kind": kind,
+                    "option_type": side,
+                    "event_time": entry["exit_time"],
+                    "title": f"{STRATEGY_NAME} · {side} {ALERT_KIND_LABELS[kind].lower()}",
+                    "message": (
+                        f"{contract} closed at {entry['exit_price']:.2f}\n"
+                        f"{outcome.capitalize()} {_inr(entry['pnl'])} "
+                        f"({entry['pnl_points']:+.2f} pts · 1 lot)"
+                    ),
+                }
+            )
+    events.sort(key=lambda item: item["event_time"])
+    return events
+
+
+def _record_live_alerts(
+    path: Path, session_date: str, legs: list[dict[str, Any]], current: datetime
+) -> None:
+    """Stores new events and pops a desktop notification for the fresh ones.
+
+    Events older than ALERT_FRESH_SECONDS (for example replayed when the app starts
+    late) are kept in the history without a popup.
+    """
+    to_notify: list[dict[str, Any]] = []
+    with connect_db(path) as db:
+        enabled = _read_integration_settings(db)["desktop_alerts"]
+        for event in _live_events(session_date, legs):
+            cursor = db.execute(
+                """
+                INSERT OR IGNORE INTO alerts
+                    (event_key, session_date, option_type, kind, title, message,
+                     event_time, created_at, delivered)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    event["event_key"], session_date, event["option_type"], event["kind"],
+                    event["title"], event["message"], event["event_time"],
+                    current.isoformat(timespec="seconds"),
+                ),
+            )
+            if not cursor.rowcount or not enabled or event["kind"] == "close":
+                continue
+            age = (current - datetime.fromisoformat(event["event_time"])).total_seconds()
+            if age <= ALERT_FRESH_SECONDS:
+                to_notify.append(event)
+    _dispatch_toasts(path, to_notify)
+
+
+def _recent_alerts(db: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    return [
+        dict(row)
+        for row in db.execute(
+            """
+            SELECT alert_id, event_key, session_date, option_type, kind, title, message,
+                   event_time, delivered
+            FROM alerts WHERE dismissed = 0
+            ORDER BY event_time DESC, alert_id DESC LIMIT ?
+            """,
+            (limit,),
+        )
+    ]
+
+
+def _live_monitor_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
+    """Keeps today's live test fresh and starts it by itself once today's session exists."""
+    current = (now or datetime.now(IST)).astimezone(IST)
+    with connect_db(path) as db:
+        row = db.execute(
+            "SELECT session_date, status FROM live_tests WHERE test_id = 1"
+        ).fetchone()
+        enabled = _read_integration_settings(db)["desktop_alerts"]
+        trading_day = _calendar_status(db, current.date())["is_trading_day"]
+    if row is not None and row["status"] == "running":
+        _refresh_live_test(path, current)
+        return
+    if not enabled or not trading_day or not _live_test_can_start(current):
+        return
+    if row is not None and row["session_date"] == current.date().isoformat():
+        return  # already ran or was stopped by the user today
+    _start_live_test(path, create_missing=False, now=current)
+
+
+def _live_monitor(stop_event: threading.Event) -> None:
+    last_logged = ""
+    while not stop_event.is_set():
+        if _refresh_license_status()["active"]:
+            try:
+                _live_monitor_tick()
+                LIVE_MONITOR_STATE.update(
+                    last_error="", last_run=datetime.now(IST).isoformat(timespec="seconds")
+                )
+                last_logged = ""
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                message = str(exc)
+                # "no session yet" is the normal state before the morning session exists.
+                if "has not been created yet" not in message:
+                    LIVE_MONITOR_STATE["last_error"] = message[:300]
+                    if message != last_logged:
+                        last_logged = message
+                        _console_log(f"Live monitor: {message}")
+        stop_event.wait(60)
+
+
+def _live_test_can_start(now: datetime | None = None) -> bool:
+    current = (now or datetime.now(IST)).astimezone(IST)
+    return datetime_time(9, 15) <= current.time() < datetime_time(15, 30)
+
+
+def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
+    row = db.execute(
+        "SELECT session_date, status, created_at, updated_at, legs_json FROM live_tests WHERE test_id = 1"
+    ).fetchone()
+    if row is None:
+        return {
+            "active": False,
+            "status": "not_started",
+            "can_start": _live_test_can_start(),
+            "legs": [],
+            "snapshots": [],
+            "pnl_series": [],
+            "alerts": [],
+            "monitor_error": LIVE_MONITOR_STATE["last_error"],
+            "candles": {},
+        }
+    legs = json.loads(row["legs_json"])
+    snapshots = [
+        {
+            "recorded_at": item["recorded_at"],
+            "pnl": item["pnl"],
+            "prices": json.loads(item["prices_json"]),
+        }
+        for item in db.execute(
+            """
+            SELECT recorded_at, pnl, prices_json FROM live_test_snapshots
+            WHERE test_id = 1 ORDER BY id DESC LIMIT 500
+            """
+        )
+    ]
+    snapshots.reverse()
+    candles: dict[str, list[dict[str, Any]]] = {}
+    for leg in legs:
+        candles[leg["option_type"]] = [
+            {
+                "timestamp": item["timestamp"],
+                "time": datetime.fromtimestamp(
+                    item["timestamp"], timezone.utc
+                ).astimezone(IST).isoformat(timespec="seconds"),
+                "open": item["open"],
+                "high": item["high"],
+                "low": item["low"],
+                "close": item["close"],
+                "volume": item["volume"],
+            }
+            for item in db.execute(
+                """
+                SELECT timestamp, open, high, low, close, volume
+                FROM live_test_candles
+                WHERE test_id = 1 AND security_id = ?
+                ORDER BY timestamp
+                """,
+                (leg["security_id"],),
+            )
+        ]
+    by_security = {leg["security_id"]: candles[leg["option_type"]] for leg in legs}
+    return {
+        "active": row["status"] == "running",
+        "session_date": row["session_date"],
+        "status": row["status"],
+        "can_start": row["status"] != "running" and _live_test_can_start(),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "legs": legs,
+        "snapshots": snapshots,
+        "pnl_series": _live_pnl_series(legs, by_security),
+        "alerts": [
+            alert for alert in _recent_alerts(db, 30)
+            if alert["session_date"] == row["session_date"]
+        ],
+        "monitor_error": LIVE_MONITOR_STATE["last_error"],
+        "entry_start_time": _read_strategy_settings(db)["entry_start_time"],
+        "candles": candles,
+    }
+
+
+def _start_live_test(
+    path: Path = DB_PATH,
+    *,
+    create_missing: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    now = (now or datetime.now(IST)).astimezone(IST)
+    if not _live_test_can_start(now):
+        raise RequestError("Start today's live test during market hours (9:15 AM–3:30 PM IST).")
+    session_date = now.date()
+    with connect_db(path) as db:
+        _require_trading_day(db, session_date, "live test")
+    preview = _get_session_preview(path, session_date.isoformat())
+    if preview is None:
+        with connect_db(path) as db:
+            saved = db.execute(
+                "SELECT 1 FROM trade_sessions WHERE session_date = ? AND status = 'complete'",
+                (session_date.isoformat(),),
+            ).fetchone()
+        if saved is None:
+            if not create_missing:
+                raise RequestError("Today's session has not been created yet.")
+            created = create_next_trade_session(path, now)
+            if created["session_date"] != session_date.isoformat():
+                raise RequestError("Dhan could not prepare today's session for a live test.")
+            preview = _get_session_preview(path, session_date.isoformat())
+    with connect_db(path) as db:
+        dashboard = _build_dashboard(
+            db, session_date, preview=preview, preview_history=_list_session_previews(path)
+        )
+        legs = []
+        for option_type in ("PUT", "CALL"):
+            recommendation = dashboard["recommendations"][option_type]
+            if recommendation is None or not recommendation.get("security_id"):
+                continue
+            level = recommendation["levels"]
+            legs.append(
+                {
+                    "option_type": option_type,
+                    "expiry": recommendation["expiry"],
+                    "strike": recommendation["strike"],
+                    "security_id": recommendation["security_id"],
+                    "entry": level["entry"],
+                    "target": level["target"],
+                    "stop": level["stop_loss"],
+                    "main_stop": level["main_stop"],
+                    "trailing_stop": level["trailing_stop"],
+                    "status": "waiting",
+                    "entry_price": None,
+                    "entry_time": None,
+                    "exit_price": None,
+                    "exit_time": None,
+                    "exit_reason": "",
+                    "last_price": recommendation.get("last_price"),
+                    "last_observed_at": None,
+                    "pnl": 0.0,
+                    "pnl_points": 0.0,
+                }
+            )
+    if not legs:
+        raise RequestError("Today's saved or previewed session has no qualifying options to test.")
+    lot_sizes = _dhan_instrument_lot_sizes(
+        {str(leg["security_id"]) for leg in legs}
+    )
+    for leg in legs:
+        leg["lot_size"] = lot_sizes[str(leg["security_id"])]
+    created_at = now.isoformat(timespec="seconds")
+    with connect_db(path) as db:
+        db.execute(
+            """
+            INSERT INTO live_tests (test_id, session_date, status, created_at, updated_at, legs_json)
+            VALUES (1, ?, 'running', ?, ?, ?)
+            ON CONFLICT(test_id) DO UPDATE SET
+                session_date = excluded.session_date, status = 'running',
+                created_at = excluded.created_at, updated_at = excluded.updated_at,
+                legs_json = excluded.legs_json
+            """,
+            (session_date.isoformat(), created_at, created_at, json.dumps(legs)),
+        )
+        db.execute("DELETE FROM live_test_snapshots WHERE test_id = 1")
+        db.execute("DELETE FROM live_test_candles WHERE test_id = 1")
+    try:
+        return _refresh_live_test(path, now)
+    except (DhanApiError, RequestError) as exc:
+        with connect_db(path) as db:
+            result = _live_test_payload(db)
+        result["refresh_error"] = str(exc)
+        return result
+
+
+def _live_quote(chain: dict[str, Any], leg: dict[str, Any]) -> float:
+    strike_data = next(
+        (
+            value
+            for key, value in chain.items()
+            if math.isclose(float(key), float(leg["strike"]), abs_tol=0.001)
+        ),
+        None,
+    )
+    quote = strike_data.get("pe" if leg["option_type"] == "PUT" else "ce") if isinstance(strike_data, dict) else None
+    if not isinstance(quote, dict) or quote.get("last_price") is None:
+        raise DhanApiError(
+            f"Dhan returned no live {leg['option_type']} quote for strike {leg['strike']:g}."
+        )
+    try:
+        price = float(quote["last_price"])
+    except (TypeError, ValueError) as exc:
+        raise DhanApiError("Dhan returned an invalid live option price.") from exc
+    if not math.isfinite(price) or price < 0:
+        raise DhanApiError("Dhan returned an invalid live option price.")
+    return price
+
+
+def _with_live_quote(
+    candles: list[dict[str, Any]], price: float, current: datetime
+) -> list[dict[str, Any]]:
+    """Fold the latest quote into the minute candle it belongs to."""
+    minute = current.replace(second=0, microsecond=0)
+    minute_ts = int(minute.timestamp())
+    if candles and candles[-1]["timestamp"] >= minute_ts:
+        last = dict(candles[-1])
+        last["high"] = max(last["high"], price)
+        last["low"] = min(last["low"], price)
+        last["close"] = price
+        return [*candles[:-1], last]
+    previous = candles[-1]["close"] if candles else price
+    return [
+        *candles,
+        {
+            "timestamp": minute_ts,
+            "time": minute.isoformat(timespec="seconds"),
+            "open": previous,
+            "high": max(previous, price),
+            "low": min(previous, price),
+            "close": price,
+            "volume": 0,
+        },
+    ]
+
+
+def _stored_live_candles(db: sqlite3.Connection, security_id: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "timestamp": row["timestamp"],
+            "time": datetime.fromtimestamp(row["timestamp"], timezone.utc)
+            .astimezone(IST)
+            .isoformat(timespec="seconds"),
+            "open": row["open"],
+            "high": row["high"],
+            "low": row["low"],
+            "close": row["close"],
+            "volume": row["volume"],
+        }
+        for row in db.execute(
+            """
+            SELECT timestamp, open, high, low, close, volume FROM live_test_candles
+            WHERE test_id = 1 AND security_id = ? ORDER BY timestamp
+            """,
+            (security_id,),
+        )
+    ]
+
+
+def _apply_simulation(leg: dict[str, Any], simulation: dict[str, Any], market_closed: bool) -> None:
+    leg.update(
+        status="closed" if market_closed and simulation["status"] != "open" else simulation["status"],
+        entries=simulation["entries"],
+        entry_count=simulation["entry_count"],
+        entry_price=simulation["entry_price"],
+        entry_time=simulation["entry_time"],
+        exit_price=simulation["exit_price"],
+        exit_time=simulation["exit_time"],
+        exit_reason=simulation["exit_reason"],
+        pnl_points=simulation["pnl_points"],
+        pnl=simulation["pnl"],
+    )
+    if market_closed and leg["status"] == "not_entered":
+        leg["status"] = "closed"
+
+
+def _live_pnl_series(
+    legs: list[dict[str, Any]], candles: dict[str, list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
+    """Minute-by-minute day P&L rebuilt from the recorded entries and candles."""
+    timeline = sorted({item["timestamp"] for series in candles.values() for item in series})
+    prices = {
+        security_id: {item["timestamp"]: item["close"] for item in series}
+        for security_id, series in candles.items()
+    }
+    parsed = []
+    for leg in legs:
+        for entry in leg.get("entries", []):
+            parsed.append(
+                (
+                    str(leg["security_id"]),
+                    datetime.fromisoformat(entry["entry_time"]).timestamp(),
+                    datetime.fromisoformat(entry["exit_time"]).timestamp() if entry.get("exit_time") else None,
+                    entry,
+                )
+            )
+    series = []
+    last_price: dict[str, float] = {}
+    for timestamp in timeline:
+        for security_id, by_time in prices.items():
+            if timestamp in by_time:
+                last_price[security_id] = by_time[timestamp]
+        total = 0.0
+        for security_id, started, ended, entry in parsed:
+            if timestamp < started:
+                continue
+            if ended is not None and timestamp >= ended:
+                total += entry["pnl"]
+            elif security_id in last_price:
+                total += (entry["entry_price"] - last_price[security_id]) * entry["lot_size"]
+        series.append(
+            {
+                "recorded_at": datetime.fromtimestamp(timestamp, timezone.utc)
+                .astimezone(IST)
+                .isoformat(timespec="seconds"),
+                "pnl": round(total, 2),
+            }
+        )
+    return series
+
+
+LIVE_TEST_LOCK = threading.Lock()
+
+
+def _refresh_live_test(
+    path: Path = DB_PATH, current: datetime | None = None
+) -> dict[str, Any]:
+    with LIVE_TEST_LOCK:
+        return _refresh_live_test_locked(path, current)
+
+
+def _refresh_live_test_locked(
+    path: Path, current: datetime | None
+) -> dict[str, Any]:
+    with connect_db(path) as db:
+        row = db.execute(
+            "SELECT session_date, status, legs_json FROM live_tests WHERE test_id = 1"
+        ).fetchone()
+        if row is None:
+            return _live_test_payload(db)
+        if row["status"] != "running":
+            return _live_test_payload(db)
+        legs = json.loads(row["legs_json"])
+        credentials = _ensure_dhan_credentials(db)
+    if credentials is None:
+        raise RequestError("Authorize Dhan before refreshing the live paper test.")
+    api = DhanApi(credentials)
+    chains: dict[str, dict[str, Any]] = {}
+    for expiry in sorted({leg["expiry"] for leg in legs}):
+        if chains:
+            time.sleep(3.05)
+        chains[expiry] = _option_chain(api, int(DEFAULT_SETTINGS["underlying_security_id"]), date.fromisoformat(expiry))
+
+    current = (current or datetime.now(IST)).astimezone(IST)
+    now = current.isoformat(timespec="seconds")
+    session_day = date.fromisoformat(row["session_date"])
+    candle_end = current if current.date() == session_day else datetime.combine(
+        session_day, datetime_time(15, 30), IST
+    )
+    live_candles: dict[str, list[dict[str, Any]]] = {}
+    chart_errors: list[str] = []
+    requested_security_ids: set[str] = set()
+    for leg in legs:
+        security_id = leg["security_id"]
+        if security_id in requested_security_ids:
+            continue
+        if requested_security_ids:
+            time.sleep(0.21)
+        requested_security_ids.add(security_id)
+        try:
+            # Always replay from the 9:15 open, so entries before the test started are not missed.
+            live_candles[security_id] = _dhan_intraday_option_bars(
+                api,
+                security_id,
+                session_day,
+                session_day,
+                end_time=candle_end,
+            ).get(session_day, [])
+        except DhanApiError as exc:
+            chart_errors.append(f"{leg['option_type']} chart: {exc}")
+
+    market_closed = current.date() != session_day or current.time() >= datetime_time(15, 30)
+    with connect_db(path) as db:
+        entry_start = _parse_entry_start(_read_strategy_settings(db)["entry_start_time"])
+        for leg in legs:
+            if leg["security_id"] not in live_candles:
+                live_candles[leg["security_id"]] = _stored_live_candles(db, leg["security_id"])
+    total_pnl = 0.0
+    prices = []
+    for leg in legs:
+        price = _live_quote(chains[leg["expiry"]], leg)
+        leg["last_price"] = price
+        leg["last_observed_at"] = now
+        candles = live_candles[leg["security_id"]]
+        simulated = candles if market_closed else _with_live_quote(candles, price, current)
+        _apply_simulation(
+            leg,
+            _simulate_short_option_intraday(
+                simulated,
+                entry=leg["entry"],
+                target=leg["target"],
+                stop=leg["stop"],
+                lot_size=leg["lot_size"],
+                mark_price=price,
+                session_over=market_closed,
+                close_reason="Market close",
+                entry_start=entry_start,
+            ),
+            market_closed,
+        )
+        total_pnl += leg["pnl"]
+        prices.append(
+            {"option_type": leg["option_type"], "price": price, "pnl": round(leg["pnl"], 2)}
+        )
+    status = "complete" if market_closed else "running"
+    with connect_db(path) as db:
+        for leg in legs:
+            for candle in live_candles.get(leg["security_id"], []):
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO live_test_candles
+                        (test_id, security_id, option_type, timestamp, open, high, low,
+                         close, volume)
+                    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        leg["security_id"],
+                        leg["option_type"],
+                        candle["timestamp"],
+                        candle["open"],
+                        candle["high"],
+                        candle["low"],
+                        candle["close"],
+                        candle["volume"],
+                    ),
+                )
+        db.execute(
+            "UPDATE live_tests SET status = ?, updated_at = ?, legs_json = ? WHERE test_id = 1",
+            (status, now, json.dumps(legs)),
+        )
+        db.execute(
+            """
+            INSERT INTO live_test_snapshots (test_id, recorded_at, pnl, prices_json)
+            VALUES (1, ?, ?, ?)
+            """,
+            (now, round(total_pnl, 2), json.dumps(prices)),
+        )
+    _record_live_alerts(path, row["session_date"], legs, current)
+    with connect_db(path) as db:
+        result = _live_test_payload(db)
+        if chart_errors:
+            result["chart_error"] = "; ".join(chart_errors)
+        return result
+
+
+def save_dhan_credentials(db: sqlite3.Connection, payload: dict[str, Any]) -> None:
+    client_id = str(payload.get("client_id") or "").strip()
+    if not client_id.isdigit():
+        raise RequestError("Dhan client ID must contain only digits.")
+    try:
+        existing = _load_dhan_credentials(db)
+    except RequestError:
+        existing = None
+    if existing and existing.get("client_id") != client_id:
+        existing = None
+    existing = existing or {}
+
+    def field(name: str) -> str:
+        return str(payload.get(name) or "").strip() or existing.get(name, "")
+
+    api_key = field("api_key")
+    api_secret = field("api_secret")
+    pin = field("pin")
+    totp_secret = field("totp_secret")
+    if pin and not re.fullmatch(r"\d{4,8}", pin):
+        raise RequestError("Dhan PIN must be 4 to 8 digits.")
+    if totp_secret:
+        totp_secret = _normalize_totp_secret(totp_secret)
+    if bool(pin) != bool(totp_secret):
+        raise RequestError(
+            "Enter both the Dhan PIN and the TOTP secret to enable automatic authorization."
+        )
+    auto_authorization = bool(pin and totp_secret)
+    if not auto_authorization or api_key or api_secret:
+        if (
+            not api_key
+            or len(api_key) > 512
+            or re.search(r"[\x00-\x20\x7f]", api_key)
+        ):
+            raise RequestError("Enter a valid Dhan API key.")
+        if (
+            not api_secret
+            or len(api_secret) > 2048
+            or re.search(r"[\x00-\x20\x7f]", api_secret)
+        ):
+            raise RequestError("Enter a valid Dhan API secret.")
+    credentials = {"client_id": client_id}
+    if api_key:
+        credentials.update(api_key=api_key, api_secret=api_secret)
+    if auto_authorization:
+        credentials.update(pin=pin, totp_secret=totp_secret)
+    _save_dhan_credentials(db, credentials)
+
+
+def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> dict[str, Any]:
+    current = (now or datetime.now(IST)).astimezone(IST)
+    cutoff = _parse_session_cutoff(
+        _read_strategy_settings(db)["session_cutoff_time"]
+    )
+    holidays = {
+        date.fromisoformat(row["holiday_date"])
+        for row in db.execute("SELECT holiday_date FROM holidays")
+    }
+    scheduled_dates = _scheduled_session_dates(current, holidays, cutoff)
+    preferred = scheduled_dates[0]
+    last_session = db.execute(
+        """
+        SELECT session_date, data_as_of, created_at, status, error_message
+        FROM trade_sessions ORDER BY session_date DESC LIMIT 1
+        """
+    ).fetchone()
+    if last_session and last_session["status"] == "complete":
+        saved_date = date.fromisoformat(last_session["session_date"])
+        if saved_date > current.date() or (
+            saved_date == current.date() and current.time() < cutoff
+        ):
+            preferred = saved_date
+    session_for_next = db.execute(
+        """
+        SELECT session_date, data_as_of, created_at, status, error_message
+        FROM trade_sessions WHERE session_date = ?
+        """,
+        (preferred.isoformat(),),
+    ).fetchone()
+    credentials = _load_dhan_credentials(db)
+    auto_authorization = _dhan_auto_authorization_configured(credentials)
+    configured = bool(
+        credentials
+        and credentials.get("client_id")
+        and (
+            auto_authorization
+            or (credentials.get("api_key") and credentials.get("api_secret"))
+        )
+    )
+    token_valid = _dhan_token_is_valid(credentials, current)
+    is_market_day = current.weekday() < 5 and current.date() not in holidays
+    session_calendar = _calendar_status(db, preferred)
+    return {
+        "credentials_configured": configured,
+        "session_calendar": session_calendar,
+        "desktop_alerts": _read_integration_settings(db)["desktop_alerts"],
+        "auto_authorization": auto_authorization,
+        "session_building": SESSION_LOCK.locked(),
+        "auto_authorization_error": DHAN_TOKEN_STATE["last_error"],
+        "access_token_valid": token_valid,
+        "access_token_expiry": (
+            credentials.get("access_token_expiry", "") if credentials else ""
+        ),
+        "preferred_session_date": preferred.isoformat(),
+        "cutoff_reached": current.time() >= cutoff,
+        "session_cutoff_time": cutoff.strftime("%H:%M"),
+        "is_market_day": is_market_day,
+        "can_create_session": (
+            configured
+            and session_calendar["is_trading_day"]
+            and not SESSION_LOCK.locked()
+            and (token_valid or auto_authorization)
+            and scheduled_dates is not None
+            and not (session_for_next and session_for_next["status"] == "complete")
+        ),
+        "morning_catch_up": (
+            current.time() < SESSION_MORNING_CUTOFF and current.time() < cutoff
+        ),
+        "current_ist": current.isoformat(timespec="minutes"),
+        "cutoff_ist": cutoff.strftime("%H:%M"),
+        "latest_session": dict(last_session) if last_session else None,
+        "session_for_next": dict(session_for_next) if session_for_next else None,
+    }
+
+
+def _console_log(message: str) -> None:
+    if sys.stdout is not None:
+        print(message)
+
+
+def _session_scheduler(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        if not _refresh_license_status()["active"]:
+            stop_event.wait(30)
+            continue
+        current = datetime.now(IST)
+        try:
+            with connect_db() as db:
+                cutoff = _parse_session_cutoff(
+                    _read_strategy_settings(db)["session_cutoff_time"]
+                )
+                should_sync = (
+                    current.time() >= cutoff
+                    or current.time() < SESSION_MORNING_CUTOFF
+                )
+                if should_sync:
+                    holidays = {
+                        date.fromisoformat(row["holiday_date"])
+                        for row in db.execute("SELECT holiday_date FROM holidays")
+                    }
+                    try:
+                        credentials = _ensure_dhan_credentials(db, current)
+                    except RequestError:
+                        credentials = None
+                    token_valid = _dhan_token_is_valid(credentials, current)
+                    scheduled_dates = (
+                        _scheduled_session_dates(current, holidays, cutoff)
+                        if token_valid
+                        else None
+                    )
+                    row = None
+                    if scheduled_dates is not None:
+                        trade_date = scheduled_dates[0]
+                        row = db.execute(
+                            """
+                            SELECT status, created_at FROM trade_sessions WHERE session_date = ?
+                            """,
+                            (trade_date.isoformat(),),
+                        ).fetchone()
+                else:
+                    token_valid = False
+                    scheduled_dates = None
+                    row = None
+            if not should_sync or not token_valid or scheduled_dates is None:
+                stop_event.wait(30)
+                continue
+            if (
+                (row is not None and row["status"] == "complete")
+                or _get_session_preview(DB_PATH, trade_date.isoformat())
+            ):
+                stop_event.wait(30)
+                continue
+            key = _session_state_key(DB_PATH, trade_date.isoformat())
+            with SESSION_PREVIEW_LOCK:
+                attempted = SESSION_LAST_ATTEMPT.get(key)
+                retry_pending = (
+                    attempted
+                    and (current - attempted).total_seconds()
+                    < SESSION_RETRY_MINUTES * 60
+                )
+                if not retry_pending:
+                    SESSION_LAST_ATTEMPT[key] = current
+            if retry_pending:
+                stop_event.wait(30)
+                continue
+            try:
+                result = create_next_trade_session()
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                with SESSION_PREVIEW_LOCK:
+                    SESSION_LAST_ERROR[key] = str(exc)[:500]
+                _console_log(f"Automatic Dhan session preview failed: {exc}")
+            else:
+                with SESSION_PREVIEW_LOCK:
+                    SESSION_LAST_ERROR.pop(key, None)
+                _console_log(
+                    f"Prepared unsaved Dhan session preview for {result['session_date']} "
+                    f"using market data through {result.get('data_as_of', current.date())}."
+                )
+        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            _console_log(f"Automatic Dhan session creation failed: {exc}")
+        stop_event.wait(30)
+
+
+def _dhan_token_scheduler(stop_event: threading.Event) -> None:
+    last_logged = ""
+    while not stop_event.is_set():
+        if _refresh_license_status()["active"]:
+            try:
+                with connect_db() as db:
+                    credentials = _load_dhan_credentials(db)
+                    renewed = (
+                        _dhan_auto_authorization_configured(credentials)
+                        and not _dhan_token_is_valid(
+                            credentials, datetime.now(IST) + DHAN_TOKEN_REFRESH_MARGIN
+                        )
+                    )
+                    if renewed:
+                        _ensure_dhan_credentials(db)
+                        _console_log("Dhan access token renewed automatically.")
+                last_logged = ""
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                if str(exc) != last_logged:
+                    last_logged = str(exc)
+                    _console_log(str(exc))
+        stop_event.wait(DHAN_TOKEN_CHECK_SECONDS)
+
+
+def _holiday_scheduler(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        if not _refresh_license_status()["active"]:
+            stop_event.wait(60)
+            continue
+        try:
+            with connect_db() as db:
+                last_sync = _read_integration_settings(db)["holiday_last_sync_at"]
+            due = not last_sync
+            if last_sync:
+                try:
+                    synced_at = datetime.fromisoformat(last_sync)
+                    due = datetime.now(IST) - synced_at >= HOLIDAY_SYNC_INTERVAL
+                except ValueError:
+                    due = True
+            if due:
+                result = sync_holidays()
+                _console_log(
+                    f"Refreshed {result['count']} holidays from {result['source']}."
+                )
+        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            _console_log(f"Automatic holiday refresh failed: {exc}")
+        stop_event.wait(3600)
+
+
+class HolidayTableParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "tr":
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data.strip())
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th") and self._cell is not None and self._row is not None:
+            self._row.append(" ".join(part for part in self._cell if part))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
+
+
+class HolidayRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        request: urllib.request.Request,
+        response: Any,
+        code: int,
+        message: str,
+        headers: Any,
+        new_url: str,
+    ) -> urllib.request.Request | None:
+        _validate_holiday_source_url(new_url, resolve_host=True)
+        return super().redirect_request(request, response, code, message, headers, new_url)
+
+
+def _holiday_date(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        pass
+    for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%d %b %Y", "%d %B %Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _json_holiday_rows(payload: Any) -> list[tuple[str, str]]:
+    if isinstance(payload, dict) and isinstance(payload.get("CM"), list):
+        pending: list[Any] = list(payload["CM"])
+    else:
+        pending = [payload]
+    date_keys = {"date", "holidaydate", "tradingdate", "tradingholidaydate"}
+    description_keys = {"description", "holiday", "name", "occasion"}
+    found: dict[str, str] = {}
+    visited = 0
+    while pending:
+        value = pending.pop()
+        visited += 1
+        if visited > 100_000:
+            raise RequestError("The holiday API response contains too many records.")
+        if isinstance(value, list):
+            pending.extend(value)
+            continue
+        if not isinstance(value, dict):
+            continue
+        normalized = {
+            re.sub(r"[_-]", "", str(key)).lower(): item
+            for key, item in value.items()
+        }
+        holiday_date = next(
+            (_holiday_date(normalized[key]) for key in date_keys if key in normalized),
+            None,
+        )
+        if holiday_date:
+            description = next(
+                (
+                    item.strip()
+                    for key, item in normalized.items()
+                    if key in description_keys and isinstance(item, str) and item.strip()
+                ),
+                "NSE trading holiday",
+            )
+            found[holiday_date] = description[:160]
+            if len(found) > 5000:
+                raise RequestError("The holiday API returned more than 5,000 holiday dates.")
+            continue
+        pending.extend(value.values())
+    if not found:
+        raise RequestError(
+            "The holiday API response did not contain supported trading-date fields."
+        )
+    return sorted(found.items())
+
+
+def _parse_holiday_content(content: bytes, content_type: str) -> list[tuple[str, str]]:
+    text = content.decode("utf-8-sig", errors="replace")
+    if "json" in content_type.lower() or text.lstrip().startswith(("{", "[")):
+        try:
+            payload = json.loads(text)
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise RequestError("The holiday API returned invalid JSON.") from exc
+        return _json_holiday_rows(payload)
+
+    parser = HolidayTableParser()
+    parser.feed(text)
+    matches: dict[str, str] = {}
+    for row in parser.rows:
+        for cell in row:
+            holiday_date = _holiday_date(cell)
+            if holiday_date:
+                description = next(
+                    (item for item in row if item != cell and item.strip()),
+                    "NSE trading holiday",
+                )
+                matches[holiday_date] = description[:160]
+                break
+    if not matches:
+        raise RequestError(
+            "The holiday page did not contain a readable date table. Use a JSON API URL or add dates manually."
+        )
+    return sorted(matches.items())
+
+
+def fetch_holidays(source_url: str) -> list[tuple[str, str]]:
+    source_url = _validate_holiday_source_url(source_url, resolve_host=True)
+    parsed = urlparse(source_url)
+    user_agent = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(CookieJar()),
+        HolidayRedirectHandler(),
+    )
+    nse_api = (
+        (parsed.hostname or "").lower() in {"nseindia.com", "www.nseindia.com"}
+        and parsed.path.startswith("/api/")
+    )
+    if nse_api:
+        page_request = urllib.request.Request(
+            HOLIDAY_CALENDAR_PAGE,
+            headers={
+                "User-Agent": user_agent,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        )
+        try:
+            with opener.open(page_request, timeout=20) as response:
+                response.read(MAX_HOLIDAY_RESPONSE_BYTES + 1)
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+            raise RequestError(f"Could not initialize the NSE holiday API session: {exc}") from exc
+
+    headers = {
+        "User-Agent": user_agent,
+        "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+    }
+    if nse_api:
+        headers["Referer"] = HOLIDAY_CALENDAR_PAGE
+        headers["Origin"] = "https://www.nseindia.com"
+    request = urllib.request.Request(source_url, headers=headers)
+    try:
+        with opener.open(request, timeout=20) as response:
+            content = response.read(MAX_HOLIDAY_RESPONSE_BYTES + 1)
+            content_type = response.headers.get("Content-Type", "")
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+        raise RequestError(f"Could not fetch holiday data: {exc}") from exc
+    if len(content) > MAX_HOLIDAY_RESPONSE_BYTES:
+        raise RequestError("The holiday source response exceeded the 2 MB limit.")
+    return _parse_holiday_content(content, content_type)
+
+
+def sync_holidays(path: Path = DB_PATH) -> dict[str, Any]:
+    with connect_db(path) as db:
+        source_url = _read_integration_settings(db)["holiday_source_url"]
+    holidays = fetch_holidays(source_url)
+    hostname = (urlparse(source_url).hostname or "custom source").lower()
+    source = f"API: {hostname}"
+    synced_at = datetime.now(IST).isoformat(timespec="seconds")
+    with connect_db(path) as db:
+        if _read_integration_settings(db)["holiday_source_url"] != source_url:
+            raise RequestError("The holiday source changed during refresh. Please retry.")
+        db.execute(
+            """
+            DELETE FROM holidays
+            WHERE source = 'NSE' OR source = 'Workbook 2026' OR source LIKE 'API: %'
+            """
+        )
+        db.executemany(
+            """
+            INSERT INTO holidays (holiday_date, description, source)
+            VALUES (?, ?, ?)
+            ON CONFLICT(holiday_date) DO UPDATE SET
+                description = excluded.description,
+                source = excluded.source
+            """,
+            [(holiday_date, description, source) for holiday_date, description in holidays],
+        )
+        db.execute(
+            """
+            INSERT INTO settings (key, value) VALUES ('holiday_last_sync_at', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (json.dumps(synced_at),),
+        )
+    return {"ok": True, "count": len(holidays), "source": source, "synced_at": synced_at}
+
+
+def _json_body(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+        if length <= 0 or length > 100_000:
+            raise RequestError("Request body must be between 1 byte and 100 KB.")
+        payload = json.loads(handler.rfile.read(length))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RequestError("Request body must be valid JSON.") from exc
+    if not isinstance(payload, dict):
+        raise RequestError("Request body must be a JSON object.")
+    return payload
+
+
+def _create_database_backup(path: Path | None = None) -> Path:
+    database_path = path or DB_PATH
+    descriptor, filename = tempfile.mkstemp(prefix="kryllix-backup-", suffix=".sqlite3")
+    os.close(descriptor)
+    backup_path = Path(filename)
+    try:
+        with connect_db(database_path) as source, sqlite3.connect(
+            backup_path, factory=ClosingConnection
+        ) as backup:
+            source.backup(backup)
+            for table in ("dhan_credentials", "app_license"):
+                exists = backup.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (table,),
+                ).fetchone()
+                if exists:
+                    backup.execute(f'DELETE FROM "{table}"')
+    except sqlite3.Error as exc:
+        backup_path.unlink(missing_ok=True)
+        raise RequestError(f"Could not create the database backup: {exc}") from exc
+    return backup_path
+
+
+def _validate_backup_database(path: Path) -> None:
+    required_columns = {
+        "settings": {"key", "value"},
+        "daily_bars": {"session_date", "high", "low"},
+        "holidays": {"holiday_date", "description", "source"},
+        "option_quotes": {
+            "expiry", "option_type", "strike", "high_2d", "low_2d",
+            "open_interest", "updated_at",
+        },
+        "dhan_credentials": {"credential_id", "encrypted_payload", "updated_at"},
+        "trade_sessions": {
+            "session_date", "data_as_of", "created_at", "status",
+            "error_message", "expiries_json",
+        },
+        "session_option_quotes": {
+            "session_date", "expiry", "option_type", "strike", "security_id",
+            "last_price", "high_2d", "low_2d", "open_interest", "updated_at",
+        },
+    }
+    try:
+        with sqlite3.connect(path, factory=ClosingConnection) as db:
+            integrity = db.execute("PRAGMA quick_check").fetchall()
+            if not integrity or any(row[0] != "ok" for row in integrity):
+                raise RequestError("The selected backup failed its SQLite integrity check.")
+            for table, columns in required_columns.items():
+                found = {
+                    row[1]
+                    for row in db.execute(f'PRAGMA table_info("{table}")')
+                }
+                if not columns.issubset(found):
+                    raise RequestError(
+                        "The selected file is not a compatible Kryllix Trade backup."
+                    )
+            strategy_settings = {
+                row[1] for row in db.execute('PRAGMA table_info("strategy_settings")')
+            }
+            if strategy_settings and not {"strategy_id", "key", "value"}.issubset(
+                strategy_settings
+            ):
+                raise RequestError(
+                    "The selected file has incompatible strategy settings."
+                )
+            license_columns = {
+                row[1] for row in db.execute('PRAGMA table_info("app_license")')
+            }
+            if license_columns and not {
+                "license_id", "encrypted_payload", "updated_at"
+            }.issubset(license_columns):
+                raise RequestError("The selected file has incompatible license data.")
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise RequestError("The selected backup contains invalid related records.")
+            db.execute("DELETE FROM dhan_credentials")
+            if license_columns:
+                db.execute("DELETE FROM app_license")
+    except sqlite3.Error as exc:
+        raise RequestError(f"The selected file is not a valid Kryllix Trade backup: {exc}") from exc
+
+
+def _restore_database_backup(
+    payload: bytes, path: Path | None = None
+) -> dict[str, Any]:
+    if not payload or len(payload) > MAX_BACKUP_BYTES:
+        raise RequestError("Choose a backup file smaller than 100 MB.")
+    if not payload.startswith(b"SQLite format 3\x00"):
+        raise RequestError("The selected file is not a SQLite backup.")
+    database_path = path or DB_PATH
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, filename = tempfile.mkstemp(
+        prefix="kryllix-restore-", suffix=".sqlite3", dir=database_path.parent
+    )
+    staged_path = Path(filename)
+    try:
+        with os.fdopen(descriptor, "wb") as staged:
+            staged.write(payload)
+        _validate_backup_database(staged_path)
+        with sqlite3.connect(
+            staged_path, factory=ClosingConnection
+        ) as source, connect_db(database_path) as target:
+            source.backup(target)
+        initialize_db(database_path)
+        database_file = str(database_path.expanduser().resolve())
+        with SESSION_PREVIEW_LOCK:
+            for key in [
+                key for key in SESSION_PREVIEWS if key[0] == database_file
+            ]:
+                SESSION_PREVIEWS.pop(key, None)
+                SESSION_LAST_ATTEMPT.pop(key, None)
+                SESSION_LAST_ERROR.pop(key, None)
+        return {"ok": True, "credentials_included": False}
+    except sqlite3.Error as exc:
+        raise RequestError(f"Could not restore the selected database backup: {exc}") from exc
+    finally:
+        staged_path.unlink(missing_ok=True)
+
+
+DHAN_AUTH_PENDING_SINCE: float | None = None
+DHAN_AUTH_PENDING_LOCK = threading.Lock()
+DHAN_CALLBACK_SERVER: ThreadingHTTPServer | None = None
+DHAN_CALLBACK_THREAD: threading.Thread | None = None
+DHAN_CALLBACK_LOCK = threading.Lock()
+APP_SHUTDOWN_TOKEN: str | None = None
+_APP_MUTEX_HANDLE: Any | None = None
+
+
+class AppHandler(BaseHTTPRequestHandler):
+    server_version = "KryllixTrade/1.0"
+
+    def _require_active_license(self) -> bool:
+        status = _refresh_license_status()
+        if status["active"]:
+            return True
+        self._send_json(
+            HTTPStatus.FORBIDDEN,
+            {
+                "error": status["message"],
+                "license_required": True,
+            },
+        )
+        return False
+
+    def _send_json(self, status: HTTPStatus, body: Any) -> None:
+        data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_callback_page(
+        self, status: HTTPStatus, heading: str, message: str
+    ) -> None:
+        page = (
+            "<!doctype html><html><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>Kryllix Trade Dhan authorization</title></head><body>"
+            f"<h1>{html.escape(heading)}</h1><p>{html.escape(message)}</p>"
+            "<p>You can close this tab and return to Kryllix Trade.</p>"
+            "</body></html>"
+        ).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(page)
+
+    def _send_asset(self, asset: Path) -> None:
+        if not asset.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset not found."})
+            return
+        content_type = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".gs": "text/plain; charset=utf-8",
+            ".svg": "image/svg+xml",
+        }.get(asset.suffix, "application/octet-stream")
+        data = asset.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_backup(self, backup_path: Path) -> None:
+        filename = f"KryllixTrade-{datetime.now(IST):%Y%m%d-%H%M%S}.sqlite3"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/vnd.sqlite3")
+        self.send_header(
+            "Content-Disposition", f'attachment; filename="{filename}"'
+        )
+        self.send_header("Content-Length", str(backup_path.stat().st_size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        with backup_path.open("rb") as backup:
+            while chunk := backup.read(64 * 1024):
+                self.wfile.write(chunk)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path.rstrip("/") == DHAN_CALLBACK_PATH.rstrip("/"):
+            if not self._require_active_license():
+                return
+            if self.server.server_port != DHAN_CALLBACK_PORT:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+                return
+            token_ids = parse_qs(parsed.query).get("tokenId", [])
+            token_id = token_ids[0] if len(token_ids) == 1 else ""
+            try:
+                if not token_id:
+                    raise RequestError("Dhan did not return the consent token ID.")
+                _finish_dhan_authorization(token_id)
+                self._send_callback_page(
+                    HTTPStatus.OK,
+                    "Dhan authorization complete",
+                    "The Dhan API credentials were authorized and saved securely.",
+                )
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                self._send_callback_page(
+                    HTTPStatus.BAD_GATEWAY,
+                    "Dhan authorization failed",
+                    str(exc),
+                )
+            return
+        if parsed.path == "/":
+            self._send_asset(ASSET_DIR / "static" / "index.html")
+            return
+        if parsed.path.startswith("/static/"):
+            relative = Path(unquote(parsed.path.removeprefix("/static/")))
+            if relative.is_absolute() or ".." in relative.parts:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset not found."})
+                return
+            self._send_asset(ASSET_DIR / "static" / relative)
+            return
+        if parsed.path == "/api/version":
+            self._send_json(HTTPStatus.OK, {"name": APP_NAME, "version": APP_VERSION})
+            return
+        if parsed.path == "/api/license/status":
+            self._send_json(
+                HTTPStatus.OK, _refresh_license_status(force=True)
+            )
+            return
+        if not self._require_active_license():
+            return
+        if parsed.path == "/api/backtest":
+            run_ids = parse_qs(parsed.query).get("run_id", [])
+            try:
+                with connect_db() as db:
+                    if run_ids:
+                        result = _backtest_run_payload(db, run_ids[0])
+                        if result is None:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Backtest run not found."})
+                        else:
+                            self._send_json(HTTPStatus.OK, result)
+                    else:
+                        self._send_json(HTTPStatus.OK, _backtest_availability(db))
+            except (sqlite3.Error, ValueError) as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Could not read backtest data: {exc}"})
+            return
+        if parsed.path == "/api/backtest/candles":
+            query = parse_qs(parsed.query)
+            run_ids = query.get("run_id", [])
+            dates = query.get("session_date", [])
+            option_types = query.get("option_type", [])
+            try:
+                if not run_ids or not dates or not option_types:
+                    raise RequestError("Choose a completed backtest trade to load its chart.")
+                option_type = option_types[0].upper()
+                if option_type not in {"PUT", "CALL"}:
+                    raise RequestError("The selected trade type is invalid.")
+                with connect_db() as db:
+                    payload = _backtest_candles_payload(
+                        db, run_ids[0], dates[0], option_type
+                    )
+                self._send_json(HTTPStatus.OK, payload)
+            except RequestError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except (sqlite3.Error, ValueError) as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Could not read backtest candles: {exc}"},
+                )
+            return
+        if parsed.path == "/api/live-test":
+            try:
+                with connect_db() as db:
+                    self._send_json(HTTPStatus.OK, _live_test_payload(db))
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+            return
+        if parsed.path == "/api/alerts":
+            try:
+                with connect_db() as db:
+                    self._send_json(HTTPStatus.OK, {"alerts": _recent_alerts(db, 50)})
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+            return
+        if parsed.path == "/api/backup":
+            try:
+                backup_path = _create_database_backup(DB_PATH)
+            except (RequestError, sqlite3.Error, OSError) as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Could not download backup: {exc}"},
+                )
+            else:
+                try:
+                    self._send_backup(backup_path)
+                finally:
+                    backup_path.unlink(missing_ok=True)
+            return
+        if parsed.path == "/api/strategy-settings":
+            try:
+                with connect_db() as db:
+                    self._send_json(
+                        HTTPStatus.OK, _read_strategy_settings(db)
+                    )
+            except (RequestError, sqlite3.Error) as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Could not read strategy settings: {exc}"},
+                )
+            return
+        if parsed.path == "/api/integration-settings":
+            try:
+                with connect_db() as db:
+                    self._send_json(
+                        HTTPStatus.OK, _read_integration_settings(db)
+                    )
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Database error: {exc}"},
+                )
+            return
+        if parsed.path == "/api/status":
+            try:
+                with connect_db() as db:
+                    status = _automation_status(db)
+                    session_date = status["preferred_session_date"]
+                    preview = _get_session_preview(DB_PATH, session_date)
+                    if preview and not (
+                        status["session_for_next"]
+                        and status["session_for_next"]["status"] == "complete"
+                    ):
+                        status["session_for_next"] = {
+                            "session_date": preview["session_date"],
+                            "data_as_of": preview["data_as_of"],
+                            "created_at": preview["created_at"],
+                            "status": "preview",
+                            "error_message": "",
+                        }
+                    key = _session_state_key(DB_PATH, session_date)
+                    with SESSION_PREVIEW_LOCK:
+                        status["session_error"] = SESSION_LAST_ERROR.get(key, "")
+                    self._send_json(HTTPStatus.OK, status)
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Database error: {exc}"},
+                )
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        if parsed.path != "/api/dashboard":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+            return
+        values = parse_qs(parsed.query).get("date")
+        try:
+            with connect_db() as db:
+                selected = (
+                    _parse_iso_date(values[0], "Date")
+                    if values
+                    else date.fromisoformat(
+                        _automation_status(db)["preferred_session_date"]
+                    )
+                )
+                preview = _get_session_preview(DB_PATH, selected.isoformat())
+                self._send_json(
+                    HTTPStatus.OK,
+                    _build_dashboard(
+                        db,
+                        selected,
+                        preview=preview,
+                        preview_history=_list_session_previews(DB_PATH),
+                    ),
+                )
+        except RequestError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+
+    def do_POST(self) -> None:
+        global DHAN_AUTH_PENDING_SINCE
+        path = urlparse(self.path).path
+        try:
+            if path == "/api/license/activate":
+                result = activate_license(_json_body(self), DB_PATH)
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path != "/api/shutdown" and not self._require_active_license():
+                return
+            if path == "/api/restore":
+                content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if content_type not in {
+                    "application/vnd.sqlite3",
+                    "application/x-sqlite3",
+                    "application/octet-stream",
+                }:
+                    raise RequestError("Upload a Kryllix Trade SQLite backup file.")
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError as exc:
+                    raise RequestError("The backup upload size is invalid.") from exc
+                if length <= 0 or length > MAX_BACKUP_BYTES:
+                    raise RequestError("Choose a backup file smaller than 100 MB.")
+                backup = self.rfile.read(length)
+                if len(backup) != length:
+                    raise RequestError("The backup upload was incomplete. Try again.")
+                result = _restore_database_backup(backup, DB_PATH)
+                self._send_json(HTTPStatus.OK, result)
+                return
+            payload = _json_body(self)
+            if path == "/api/backtest":
+                start = _parse_iso_date(payload.get("from_date"), "Start date")
+                end = _parse_iso_date(payload.get("to_date"), "End date")
+                if end < start:
+                    raise RequestError("The backtest end date must be on or after its start date.")
+                if end > _backtest_through_date():
+                    raise RequestError(
+                        "That session is not available for backtesting yet. Today's saved session "
+                        "becomes available after 3:30 PM IST; use Live Test during market hours."
+                    )
+                run_id = uuid.uuid4().hex
+                with connect_db() as db:
+                    running = db.execute(
+                        "SELECT 1 FROM backtest_runs WHERE status = 'running' LIMIT 1"
+                    ).fetchone()
+                    if running:
+                        raise RequestError("A backtest is already running. Wait for it to finish.")
+                    records = _prepare_backtest_records(db, start, end)
+                    if not records:
+                        raise RequestError(
+                            "No saved sessions with qualifying option setups exist in this date range."
+                        )
+                    total = len({record["security_id"] for record in records})
+                    created_at = datetime.now(IST).isoformat(timespec="seconds")
+                    db.execute(
+                        """
+                        INSERT INTO backtest_runs
+                            (run_id, status, from_date, to_date, progress, total,
+                             created_at, updated_at)
+                        VALUES (?, 'running', ?, ?, 0, ?, ?, ?)
+                        """,
+                        (run_id, start.isoformat(), end.isoformat(), total, created_at, created_at),
+                    )
+                threading.Thread(
+                    target=_run_backtest_worker,
+                    args=(run_id, DB_PATH, start, end),
+                    daemon=True,
+                ).start()
+                with connect_db() as db:
+                    self._send_json(
+                        HTTPStatus.ACCEPTED, _backtest_run_payload(db, run_id)
+                    )
+                return
+            if path == "/api/alerts/test":
+                if not _send_desktop_notification(
+                    f"{STRATEGY_NAME} · Test alert",
+                    "Desktop alerts are working. You will be notified when a setup hits entry, target or stop loss.",
+                ):
+                    raise RequestError(
+                        "The system could not show the notification. Check that notifications "
+                        "are allowed for this app (Windows: Focus assist / Do not disturb; "
+                        "macOS: System Settings → Notifications → Script Editor)."
+                    )
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if path == "/api/live-test":
+                    self._send_json(HTTPStatus.OK, _start_live_test(DB_PATH))
+                    return
+            if path == "/api/shutdown":
+                supplied_token = payload.get("runtime_token")
+                if supplied_token is not None and (
+                    not APP_SHUTDOWN_TOKEN
+                    or not isinstance(supplied_token, str)
+                    or not secrets.compare_digest(
+                        supplied_token, APP_SHUTDOWN_TOKEN
+                    )
+                ):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "The shutdown request is not for this app instance."},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            if path == "/api/dhan/credentials":
+                with connect_db() as db:
+                    save_dhan_credentials(db, payload)
+                with DHAN_AUTH_PENDING_LOCK:
+                    DHAN_AUTH_PENDING_SINCE = None
+                result: dict[str, Any] = {"ok": True, "authorized": False}
+                with connect_db() as db:
+                    auto = _dhan_auto_authorization_configured(
+                        _load_dhan_credentials(db)
+                    )
+                    if auto:
+                        try:
+                            authorized = _ensure_dhan_credentials(db, force=True)
+                            result["authorized"] = True
+                            result["access_token_expiry"] = authorized[
+                                "access_token_expiry"
+                            ]
+                        except RequestError as exc:
+                            result["warning"] = str(exc)
+                result["auto_authorization"] = auto
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/dhan/auth/start":
+                with connect_db() as db:
+                    credentials = _load_dhan_credentials(db)
+                if (
+                    not credentials
+                    or not credentials.get("client_id")
+                    or not credentials.get("api_key")
+                    or not credentials.get("api_secret")
+                ):
+                    raise RequestError("Save your Dhan client ID, API key, and API secret first.")
+                with DHAN_AUTH_PENDING_LOCK:
+                    DHAN_AUTH_PENDING_SINCE = None
+                try:
+                    _ensure_dhan_callback_server()
+                except OSError as exc:
+                    raise RequestError(
+                        f"Could not start Dhan's local callback on port {DHAN_CALLBACK_PORT}. "
+                        "Close the app using that port and retry."
+                    ) from exc
+                consent_id = _generate_dhan_consent(credentials)
+                with DHAN_AUTH_PENDING_LOCK:
+                    DHAN_AUTH_PENDING_SINCE = time.monotonic()
+                login_query = urlencode({"consentAppId": consent_id})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "authorization_url": (
+                            f"{DHAN_AUTH}/login/consentApp-login?{login_query}"
+                        ),
+                        "redirect_uri": DHAN_CALLBACK_URI,
+                    },
+                )
+                return
+            if path == "/api/dhan/test":
+                with connect_db() as db:
+                    credentials = _ensure_dhan_credentials(db)
+                if credentials is None:
+                    raise RequestError("Enter and save your Dhan credentials first.")
+                profile = _load_profile(DhanApi(credentials))
+                self._send_json(HTTPStatus.OK, {"ok": True, "profile": profile})
+                return
+            if path == "/api/dhan/create-session":
+                result = create_next_trade_session()
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/dhan/save-session":
+                session_date = _parse_iso_date(
+                    payload.get("session_date"), "Session date"
+                ).isoformat()
+                result = save_next_trade_session(session_date=session_date)
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/holidays/sync":
+                self._send_json(HTTPStatus.OK, sync_holidays())
+                return
+            if path == "/api/integration-settings":
+                with connect_db() as db:
+                    settings = update_integration_settings(db, payload)
+                self._send_json(HTTPStatus.OK, settings)
+                return
+            if path == "/api/strategy-settings":
+                with connect_db() as db:
+                    settings = update_strategy_settings(db, payload)
+                self._send_json(HTTPStatus.OK, settings)
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+        except DhanApiError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+        except RequestError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except (ValueError, TypeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+        except OSError as exc:
+            self._send_json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": f"External data request failed: {exc}"},
+            )
+
+    def do_DELETE(self) -> None:
+        global DHAN_AUTH_PENDING_SINCE
+        path = urlparse(self.path).path
+        if path == "/api/license":
+            try:
+                self._send_json(
+                    HTTPStatus.OK, deactivate_license(DB_PATH)
+                )
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Database error: {exc}"},
+                )
+            return
+        if not self._require_active_license():
+            return
+        session_match = re.fullmatch(r"/api/sessions/(\d{4}-\d{2}-\d{2})", path)
+        if session_match:
+            try:
+                result = delete_saved_session(DB_PATH, session_match.group(1))
+                self._send_json(HTTPStatus.OK, result)
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Database error: {exc}"},
+                )
+            return
+        if path == "/api/alerts" or re.fullmatch(r"/api/alerts/\d+", path):
+            try:
+                alert_id = None if path == "/api/alerts" else int(path.rsplit("/", 1)[1])
+                self._send_json(HTTPStatus.OK, dismiss_alerts(DB_PATH, alert_id))
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"}
+                )
+            return
+        if path == "/api/live-test":
+            try:
+                with connect_db() as db:
+                    db.execute(
+                        "UPDATE live_tests SET status = 'stopped', updated_at = ? WHERE test_id = 1",
+                        (datetime.now(IST).isoformat(timespec="seconds"),),
+                    )
+                    self._send_json(HTTPStatus.OK, _live_test_payload(db))
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+            return
+        if path == "/api/dhan/credentials":
+            try:
+                with connect_db() as db:
+                    _revoke_dhan_credentials(db)
+                DHAN_TOKEN_STATE.update(last_attempt=None, last_error="")
+                with DHAN_AUTH_PENDING_LOCK:
+                    DHAN_AUTH_PENDING_SINCE = None
+                self._send_json(HTTPStatus.OK, {"ok": True})
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Database error: {exc}"},
+                )
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+
+    def log_message(self, format: str, *args: Any) -> None:
+        message = re.sub(
+            r"(?i)(tokenId=)[^&\s]+",
+            r"\1[REDACTED]",
+            format % args,
+        )
+        _console_log(f"[{self.log_date_time_string()}] {message}")
+
+
+def _finish_dhan_authorization(token_id: str, path: Path = DB_PATH) -> None:
+    global DHAN_AUTH_PENDING_SINCE
+    if len(token_id) > 2048 or re.search(r"[\x00-\x20\x7f]", token_id):
+        raise RequestError("Dhan returned an invalid consent token ID.")
+    with DHAN_AUTH_PENDING_LOCK:
+        started = DHAN_AUTH_PENDING_SINCE
+        DHAN_AUTH_PENDING_SINCE = None
+    if started is None:
+        raise RequestError("No Dhan authorization is pending. Start the consent flow again.")
+    if time.monotonic() - started > 600:
+        raise RequestError("Dhan authorization timed out. Start the consent flow again.")
+    with connect_db(path) as db:
+        credentials = _load_dhan_credentials(db)
+    if not credentials or not credentials.get("api_key") or not credentials.get("api_secret"):
+        raise RequestError("Save your Dhan API credentials and restart authorization.")
+    authorized = _consume_dhan_consent(credentials, token_id)
+    with connect_db(path) as db:
+        _save_dhan_credentials(db, authorized)
+
+
+def _ensure_dhan_callback_server() -> None:
+    global DHAN_CALLBACK_SERVER, DHAN_CALLBACK_THREAD
+    with DHAN_CALLBACK_LOCK:
+        if DHAN_CALLBACK_SERVER is not None:
+            return
+        server = ThreadingHTTPServer(
+            (DHAN_CALLBACK_HOST, DHAN_CALLBACK_PORT), AppHandler
+        )
+        server.daemon_threads = True
+        thread = threading.Thread(
+            target=server.serve_forever,
+            name="dhan-oauth-callback",
+            daemon=True,
+        )
+        thread.start()
+        DHAN_CALLBACK_SERVER = server
+        DHAN_CALLBACK_THREAD = thread
+
+
+def _stop_dhan_callback_server() -> None:
+    global DHAN_CALLBACK_SERVER, DHAN_CALLBACK_THREAD
+    with DHAN_CALLBACK_LOCK:
+        server = DHAN_CALLBACK_SERVER
+        thread = DHAN_CALLBACK_THREAD
+        DHAN_CALLBACK_SERVER = None
+        DHAN_CALLBACK_THREAD = None
+    if server is not None:
+        server.shutdown()
+        server.server_close()
+    if thread is not None:
+        thread.join(timeout=3)
+
+
+def _acquire_app_mutex() -> Any | None:
+    if os.name != "nt":
+        # Single-instance guard for macOS/Linux: an exclusive lock on a file in the data folder.
+        import fcntl
+
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        lock_file = open(DATA_DIR / "app.lock", "w")
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock_file.close()
+            return None
+        return lock_file  # kept open for the life of the process
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_mutex = kernel32.CreateMutexW
+    create_mutex.argtypes = (
+        ctypes.c_void_p,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.LPCWSTR,
+    )
+    create_mutex.restype = ctypes.wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (ctypes.wintypes.HANDLE,)
+    close_handle.restype = ctypes.wintypes.BOOL
+    handle = create_mutex(None, False, APP_MUTEX_NAME)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:
+        close_handle(handle)
+        return None
+    return handle
+
+
+def _write_runtime_state(port: int, token: str) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    temporary_path = RUNTIME_PATH.with_suffix(f".{os.getpid()}.tmp")
+    temporary_path.write_text(
+        json.dumps(
+            {"pid": os.getpid(), "port": port, "token": token},
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, RUNTIME_PATH)
+
+def _read_runtime_state() -> dict[str, Any] | None:
+    try:
+        state = json.loads(RUNTIME_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RequestError("The running app state could not be read.") from exc
+    if not isinstance(state, dict):
+        raise RequestError("The running app state is invalid.")
+    pid = state.get("pid")
+    port = state.get("port")
+    token = state.get("token")
+    if (
+        not isinstance(pid, int)
+        or pid <= 0
+        or not isinstance(port, int)
+        or not 1 <= port <= 65535
+        or not isinstance(token, str)
+        or not token
+    ):
+        raise RequestError("The running app state is invalid.")
+    return state
+
+
+def _remove_runtime_state(token: str) -> None:
+    try:
+        state = json.loads(RUNTIME_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, json.JSONDecodeError):
+        return
+    if (
+        isinstance(state, dict)
+        and state.get("pid") == os.getpid()
+        and state.get("token") == token
+    ):
+        RUNTIME_PATH.unlink(missing_ok=True)
+
+
+def _open_running_app(timeout: float = 5) -> str:
+    deadline = time.monotonic() + timeout
+    last_error: Exception | None = None
+    while True:
+        try:
+            state = _read_runtime_state()
+            if state is not None:
+                url = f"http://127.0.0.1:{state['port']}/"
+                with urllib.request.urlopen(url, timeout=1) as response:
+                    page = response.read(64 * 1024)
+                    if (
+                        response.status != HTTPStatus.OK
+                        or b"<title>Kryllix Trade" not in page
+                    ):
+                        raise RequestError(
+                            "The existing app's local page did not respond correctly."
+                        )
+                webbrowser.open(url)
+                return url
+        except (RequestError, urllib.error.URLError, OSError) as exc:
+            last_error = exc
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    raise RequestError(
+        "Kryllix Trade is already running, but its existing page could not be opened."
+    ) from last_error
+
+
+def _wait_for_process_exit(pid: int, timeout: float = 15) -> None:
+    if os.name != "nt":
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = (
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.DWORD,
+    )
+    open_process.restype = ctypes.wintypes.HANDLE
+    wait_for_single_object = kernel32.WaitForSingleObject
+    wait_for_single_object.argtypes = (
+        ctypes.wintypes.HANDLE,
+        ctypes.wintypes.DWORD,
+    )
+    wait_for_single_object.restype = ctypes.wintypes.DWORD
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (ctypes.wintypes.HANDLE,)
+    close_handle.restype = ctypes.wintypes.BOOL
+    handle = open_process(0x00100000, False, pid)
+    if not handle:
+        if ctypes.get_last_error() == 87:
+            return
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        result = wait_for_single_object(handle, int(timeout * 1000))
+        if result == 0x00000102:
+            raise RequestError(
+                "Kryllix Trade did not close in time. Stop it and retry installation."
+            )
+        if result != 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        close_handle(handle)
+
+
+def _windows_process_image_path(pid: int) -> str | None:
+    if os.name != "nt":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = (
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.BOOL,
+        ctypes.wintypes.DWORD,
+    )
+    open_process.restype = ctypes.wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (ctypes.wintypes.HANDLE,)
+    close_handle.restype = ctypes.wintypes.BOOL
+    handle = open_process(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        if ctypes.get_last_error() == 87:
+            return None
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        query_image = kernel32.QueryFullProcessImageNameW
+        query_image.argtypes = (
+            ctypes.wintypes.HANDLE,
+            ctypes.wintypes.DWORD,
+            ctypes.wintypes.LPWSTR,
+            ctypes.POINTER(ctypes.wintypes.DWORD),
+        )
+        query_image.restype = ctypes.wintypes.BOOL
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.wintypes.DWORD(len(buffer))
+        if not query_image(handle, 0, buffer, ctypes.byref(length)):
+            if ctypes.get_last_error() == 87:
+                return None
+            raise ctypes.WinError(ctypes.get_last_error())
+        return buffer.value
+    finally:
+        close_handle(handle)
+
+
+def _process_parent_id(pid: int) -> int | None:
+    if os.name != "nt":
+        return None
+
+    class ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.wintypes.DWORD),
+            ("cntUsage", ctypes.wintypes.DWORD),
+            ("th32ProcessID", ctypes.wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.wintypes.DWORD),
+            ("cntThreads", ctypes.wintypes.DWORD),
+            ("th32ParentProcessID", ctypes.wintypes.DWORD),
+            ("pcPriClassBase", ctypes.wintypes.LONG),
+            ("dwFlags", ctypes.wintypes.DWORD),
+            ("szExeFile", ctypes.wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snapshot_processes = kernel32.CreateToolhelp32Snapshot
+    snapshot_processes.argtypes = (
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+    )
+    snapshot_processes.restype = ctypes.wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (ctypes.wintypes.HANDLE,)
+    close_handle.restype = ctypes.wintypes.BOOL
+    snapshot = snapshot_processes(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        first_process = kernel32.Process32FirstW
+        first_process.argtypes = (
+            ctypes.wintypes.HANDLE,
+            ctypes.POINTER(ProcessEntry32W),
+        )
+        first_process.restype = ctypes.wintypes.BOOL
+        next_process = kernel32.Process32NextW
+        next_process.argtypes = (
+            ctypes.wintypes.HANDLE,
+            ctypes.POINTER(ProcessEntry32W),
+        )
+        next_process.restype = ctypes.wintypes.BOOL
+        entry = ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        if not first_process(snapshot, ctypes.byref(entry)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        while True:
+            if entry.th32ProcessID == pid:
+                return entry.th32ParentProcessID
+            if not next_process(snapshot, ctypes.byref(entry)):
+                break
+        return None
+    finally:
+        close_handle(snapshot)
+
+
+def _running_app_bootstrap_pid(pid: int) -> int | None:
+    if os.name != "nt":
+        return None
+    child_image = _windows_process_image_path(pid)
+    if not child_image or Path(child_image).name.casefold() != "kryllixtrade.exe":
+        return None
+    parent_pid = _process_parent_id(pid)
+    if not parent_pid or parent_pid == pid:
+        return None
+    parent_image = _windows_process_image_path(parent_pid)
+    if parent_image and os.path.normcase(os.path.abspath(parent_image)) == os.path.normcase(
+        os.path.abspath(child_image)
+    ):
+        return parent_pid
+    return None
+
+
+def _wait_for_running_app_exit(pid: int, bootstrap_pid: int | None) -> None:
+    _wait_for_process_exit(pid)
+    if bootstrap_pid is not None:
+        _wait_for_process_exit(bootstrap_pid)
+
+
+def _request_running_app_shutdown() -> None:
+    state = _read_runtime_state()
+    if state is None:
+        return
+    pid = state.get("pid")
+    port = state.get("port")
+    token = state.get("token")
+    try:
+        bootstrap_pid = _running_app_bootstrap_pid(pid)
+    except OSError as exc:
+        raise RequestError(
+            "Could not verify the running app process before shutdown."
+        ) from exc
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/shutdown",
+        data=json.dumps({"runtime_token": token}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=4) as response:
+            if response.status != HTTPStatus.OK:
+                raise RequestError("The running app rejected the shutdown request.")
+    except (urllib.error.URLError, OSError) as exc:
+        try:
+            _wait_for_running_app_exit(pid, bootstrap_pid)
+        except RequestError as wait_error:
+            raise RequestError(
+                "Could not close the running app. Stop Kryllix Trade and retry."
+            ) from wait_error
+    else:
+        _wait_for_running_app_exit(pid, bootstrap_pid)
+
+
+def _uninstall_cleanup(*, clear_data: bool, clear_dhan_credentials: bool) -> None:
+    if clear_data:
+        for path in (
+            Path(f"{DB_PATH}-wal"),
+            Path(f"{DB_PATH}-shm"),
+            DB_PATH,
+        ):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        try:
+            DATA_DIR.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
+        return
+    if clear_dhan_credentials and DB_PATH.is_file():
+        with connect_db(DB_PATH) as db:
+            table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dhan_credentials'"
+            ).fetchone()
+            if table:
+                _revoke_dhan_credentials(db)
+
+
+def main() -> int:
+    global APP_SHUTDOWN_TOKEN, _APP_MUTEX_HANDLE
+    arguments = sys.argv[1:]
+    if arguments:
+        if arguments == ["--shutdown"]:
+            try:
+                _request_running_app_shutdown()
+            except RequestError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            return 0
+        if arguments == ["--uninstall-clear-data"]:
+            _uninstall_cleanup(clear_data=True, clear_dhan_credentials=True)
+            return 0
+        if arguments == ["--uninstall-clear-dhan-credentials"]:
+            _uninstall_cleanup(clear_data=False, clear_dhan_credentials=True)
+            return 0
+        return 2
+    _APP_MUTEX_HANDLE = _acquire_app_mutex()
+    if _APP_MUTEX_HANDLE is None:
+        try:
+            url = _open_running_app()
+        except RequestError as exc:
+            if sys.stderr is not None:
+                print(str(exc), file=sys.stderr)
+            return 1
+        if sys.stdout is not None:
+            print(f"{APP_NAME} is already running at {url}")
+        return 0
+    initialize_db()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), AppHandler)
+    host, port = server.server_address
+    url = f"http://{host}:{port}/"
+    APP_SHUTDOWN_TOKEN = secrets.token_urlsafe(32)
+    _write_runtime_state(port, APP_SHUTDOWN_TOKEN)
+    stop_scheduler = threading.Event()
+    session_scheduler = threading.Thread(
+        target=_session_scheduler,
+        args=(stop_scheduler,),
+        name="dhan-session-scheduler",
+        daemon=True,
+    )
+    holiday_scheduler = threading.Thread(
+        target=_holiday_scheduler,
+        args=(stop_scheduler,),
+        name="holiday-calendar-scheduler",
+        daemon=True,
+    )
+    token_scheduler = threading.Thread(
+        target=_dhan_token_scheduler,
+        args=(stop_scheduler,),
+        name="dhan-token-scheduler",
+        daemon=True,
+    )
+    live_monitor = threading.Thread(
+        target=_live_monitor,
+        args=(stop_scheduler,),
+        name="live-monitor",
+        daemon=True,
+    )
+    live_monitor.start()
+    session_scheduler.start()
+    holiday_scheduler.start()
+    token_scheduler.start()
+    if sys.stdout is not None:
+        print(f"{APP_NAME} is running at {url}")
+    threading.Timer(0.7, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        if sys.stdout is not None:
+            print("\nShutting down Kryllix Trade.")
+    finally:
+        stop_scheduler.set()
+        server.server_close()
+        session_scheduler.join(timeout=3)
+        holiday_scheduler.join(timeout=3)
+        token_scheduler.join(timeout=3)
+        live_monitor.join(timeout=3)
+        _stop_dhan_callback_server()
+        _remove_runtime_state(APP_SHUTDOWN_TOKEN)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

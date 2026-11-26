@@ -1,0 +1,1737 @@
+const state = {
+  dashboard: null,
+  home: null,
+  automation: null,
+  integrationSettings: null,
+  strategySettings: null,
+  license: null,
+  backtest: null,
+  backtestAvailability: null,
+  backtestTimer: null,
+  backtestTradeKey: null,
+  tradeFilter: "all",
+  liveTest: null,
+  liveChartType: "PUT",
+  generating: false,
+  alerts: [],
+  alertsLoaded: false,
+  charts: {},
+};
+const currency = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
+const inr = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 });
+const quantity = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
+const SHORT_DATE = { day: "2-digit", month: "short" };
+
+// Every strategy listed here appears in the sidebar and on the Dashboard.
+// `views` are the pages that belong to the strategy: [view id, label].
+const STRATEGIES = [
+  {
+    id: "nifty-two-day-premium",
+    name: "NIFTY 2-Day Premium",
+    icon: "N",
+    tagline: "Weekly option selling",
+    description: "Sells weekly NIFTY puts and calls from the two-day high and low, filtered by premium and open interest.",
+    views: [
+      ["overview", "Overview", "layers"],
+      ["sessions", "Session history", "history"],
+      ["market", "Market data", "database"],
+      ["chain", "Option chain", "grid"],
+      ["rules", "Strategy rules", "sliders"],
+      ["backtest", "Backtest / Live Test", "flask"],
+    ],
+  },
+];
+
+function icon(name, extra = "") {
+  return `<svg class="icon ${extra}"><use href="#i-${name}"/></svg>`;
+}
+
+function h(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[char]);
+}
+
+function amount(value) {
+  return value == null ? "—" : currency.format(Number(value));
+}
+
+function money(value) {
+  return value == null ? "—" : inr.format(Number(value));
+}
+
+function integer(value) {
+  return value == null ? "—" : quantity.format(Number(value));
+}
+
+function dateLabel(value, options = { day: "2-digit", month: "short", year: "numeric" }) {
+  if (!value) return "—";
+  const [year, month, day] = value.slice(0, 10).split("-").map(Number);
+  return new Intl.DateTimeFormat("en-IN", options).format(new Date(year, month - 1, day));
+}
+
+function isoDate(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function todayString() {
+  return isoDate(new Date());
+}
+
+function previousDayString() {
+  const previous = new Date();
+  previous.setDate(previous.getDate() - 1);
+  return isoDate(previous);
+}
+
+function pnlClass(value) {
+  return value > 0 ? "positive-pnl" : value < 0 ? "negative-pnl" : "neutral-pnl";
+}
+
+function setText(selector, value) {
+  document.querySelector(selector).textContent = value;
+}
+
+function setHtml(selector, html) {
+  const element = typeof selector === "string" ? document.querySelector(selector) : selector;
+  if (element.__html === html) return;
+  element.__html = html;
+  element.innerHTML = html;
+}
+
+function notify(message, type = "success") {
+  const notice = document.querySelector("#notice");
+  notice.textContent = message;
+  notice.className = `notice ${type}`;
+  notice.hidden = false;
+  window.clearTimeout(notify.timeout);
+  notify.timeout = window.setTimeout(() => { notice.hidden = true; }, 5000);
+}
+
+async function request(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+  });
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error(`Unexpected server response (${response.status}).`);
+  }
+  if (!response.ok) {
+    if (response.status === 403 && result.license_required) {
+      applyLicenseStatus({ active: false, message: result.error });
+    }
+    throw new Error(result.error || `Request failed (${response.status}).`);
+  }
+  return result;
+}
+
+/* ───────── Navigation ───────── */
+
+function strategyForView(view) {
+  return STRATEGIES.find((strategy) => strategy.views.some(([id]) => id === view));
+}
+
+function renderNavigation() {
+  document.querySelector("#strategy-nav").innerHTML = STRATEGIES.map((strategy) => `
+    <div class="nav-group" data-strategy="${h(strategy.id)}">
+      <button class="strategy-card" type="button" data-strategy-toggle="${h(strategy.id)}" aria-expanded="true">
+        <span class="strategy-icon">${h(strategy.icon)}</span>
+        <span><strong>${h(strategy.name)}</strong><small>${h(strategy.tagline)}</small></span>
+        ${icon("chevron", "strategy-arrow")}
+      </button>
+      <div class="strategy-subnav" aria-label="${h(strategy.name)} pages">
+        ${strategy.views.map(([view, label, glyph]) =>
+          `<button class="nav-subitem" data-view="${h(view)}" type="button">${icon(glyph)}${h(label)}</button>`).join("")}
+      </div>
+    </div>`).join("");
+}
+
+function viewTitle(view) {
+  if (view === "dashboard") return "Dashboard";
+  if (view === "settings") return "Settings & data";
+  const strategy = strategyForView(view);
+  const label = strategy?.views.find(([id]) => id === view)?.[1] || "";
+  return strategy ? `${strategy.name} › ${label}` : "Dashboard";
+}
+
+function navigate(view) {
+  if (!state.license?.active && view !== "settings") view = "settings";
+  document.querySelectorAll(".view").forEach((section) => section.classList.toggle("active", section.id === `view-${view}`));
+  document.querySelectorAll("#sidebar [data-view]").forEach((button) => button.classList.toggle("active", button.dataset.view === view));
+  const owner = strategyForView(view);
+  if (owner) {
+    const group = document.querySelector(`[data-strategy="${owner.id}"]`);
+    group.classList.add("current");
+    group.querySelector("[data-strategy-toggle]").setAttribute("aria-expanded", "true");
+    group.querySelector(".strategy-subnav").hidden = false;
+  }
+  document.querySelectorAll(".nav-group").forEach((group) =>
+    group.classList.toggle("current", group.dataset.strategy === owner?.id));
+  setText("#current-section", viewTitle(view));
+  document.body.classList.remove("nav-open");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function showView(view) {
+  navigate(view);
+  if (view === "dashboard") {
+    refreshAutomation().catch(() => {});
+    refreshHome().catch((error) => notify(error.message, "error"));
+  }
+  if (view === "backtest") {
+    loadBacktestAvailability().catch((error) => notify(error.message, "error"));
+    refreshLiveTest().catch((error) => notify(error.message, "error"));
+    refitCharts();
+  }
+}
+
+/* ───────── Top bar: market + Dhan status, alerts bell ───────── */
+
+function istClock() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit", minute: "2-digit", weekday: "short", hour12: false, timeZone: "Asia/Kolkata",
+  }).formatToParts(new Date()).map((part) => [part.type, part.value]));
+  return { text: `${parts.hour}:${parts.minute}`, minutes: Number(parts.hour) * 60 + Number(parts.minute), weekend: ["Sat", "Sun"].includes(parts.weekday) };
+}
+
+function setChip(selector, tone, text, title) {
+  const chip = document.querySelector(selector);
+  chip.className = `top-chip ${tone}`;
+  if (title) chip.title = title;
+  return chip;
+}
+
+function updateTopChips() {
+  const clock = istClock();
+  setText("#market-clock", clock.text);
+  const status = state.automation;
+  let tone = "bad";
+  let label = "Closed";
+  if (status) {
+    if (!status.is_market_day) label = clock.weekend ? "Weekend" : "Holiday";
+    else if (clock.minutes >= 555 && clock.minutes < 930) { tone = "ok"; label = "Open"; }
+    else if (clock.minutes < 555) { tone = "wait"; label = "Pre-open"; }
+  }
+  setChip("#market-chip", tone, `NSE ${label} · ${clock.text} IST`);
+  document.querySelector("#market-chip span").textContent = `NSE ${label}`;
+  if (!status) return;
+  const [dhanTone, dhanText] = status.access_token_valid
+    ? ["ok", "Connected"]
+    : status.auto_authorization
+      ? [status.auto_authorization_error ? "bad" : "wait", status.auto_authorization_error ? "Auth failed" : "Authorizing"]
+      : status.credentials_configured ? ["bad", "Re-authorize"] : ["bad", "Not set"];
+  setChip("#dhan-chip", dhanTone, "Dhan data connection");
+  setText("#dhan-chip-text", dhanText);
+}
+
+const ALERTS_SEEN_KEY = "kryllix-alerts-seen";
+const ALERT_ICONS = { entry: "bell", target: "target", stop_loss: "alert", close: "check" };
+
+function alertMarkup(alert) {
+  return `<div class="alert-item ${h(alert.kind)}">
+    <span class="alert-icon">${icon(ALERT_ICONS[alert.kind] || "bell")}</span>
+    <div><strong>${h(alert.title)}</strong><small>${h(alert.message)}</small></div>
+    <span class="alert-side"><time>${h(clockTime(alert.event_time).slice(0, 5))}</time>
+      <button class="alert-dismiss" type="button" data-alert-dismiss="${h(alert.alert_id)}" aria-label="Clear this alert" title="Clear this alert">${icon("x")}</button></span>
+  </div>`;
+}
+
+function renderLiveAlerts() {
+  const alerts = state.liveTest?.alerts || [];
+  setText("#live-alert-count", String(alerts.length));
+  document.querySelectorAll("#view-backtest [data-alerts-clear]").forEach((button) => { button.disabled = !alerts.length; });
+  setHtml("#live-alerts", alerts.length
+    ? alerts.map(alertMarkup).join("")
+    : '<p class="empty-state compact">No alerts yet today.</p>');
+}
+
+async function clearAlerts(alertId) {
+  await request(alertId == null ? "/api/alerts" : `/api/alerts/${encodeURIComponent(alertId)}`, { method: "DELETE" });
+  const gone = (alert) => alertId == null || String(alert.alert_id) === String(alertId);
+  state.alerts = state.alerts.filter((alert) => !gone(alert));
+  if (state.liveTest?.alerts) state.liveTest.alerts = state.liveTest.alerts.filter((alert) => !gone(alert));
+  renderAlerts();
+  renderLiveAlerts();
+}
+
+function renderAlerts() {
+  const alerts = state.alerts;
+  const seen = (() => { try { return window.localStorage.getItem(ALERTS_SEEN_KEY) || ""; } catch { return ""; } })();
+  const unread = alerts.filter((alert) => alert.event_time > seen && alert.kind !== "close").length;
+  const badge = document.querySelector("#alert-badge");
+  badge.hidden = !unread;
+  badge.textContent = unread > 9 ? "9+" : String(unread);
+  setHtml("#alert-list", alerts.length
+    ? alerts.slice(0, 20).map(alertMarkup).join("")
+    : '<p class="empty-state compact">No alerts yet. You will be notified when a setup hits entry, target or stop loss.</p>');
+  document.querySelectorAll("#alert-popover [data-alerts-clear]").forEach((button) => { button.disabled = !alerts.length; });
+}
+
+async function pollAlerts() {
+  const { alerts } = await request("/api/alerts");
+  const known = new Set(state.alerts.map((alert) => alert.event_key));
+  const first = state.alertsLoaded;
+  state.alerts = alerts;
+  state.alertsLoaded = true;
+  if (first) {
+    alerts
+      .filter((alert) => !known.has(alert.event_key) && alert.kind !== "close"
+        && Date.now() - Date.parse(alert.event_time) < 10 * 60 * 1000)
+      .slice(0, 2)
+      .forEach((alert) => notify(`${alert.title} — ${alert.message.split("\n")[0]}`, "alert"));
+  }
+  renderAlerts();
+}
+
+function markAlertsSeen() {
+  const latest = state.alerts.reduce((max, alert) => (alert.event_time > max ? alert.event_time : max), "");
+  try { window.localStorage.setItem(ALERTS_SEEN_KEY, latest); } catch { /* ignore */ }
+  renderAlerts();
+}
+
+function toggleAlertPopover(open) {
+  const popover = document.querySelector("#alert-popover");
+  const show = open ?? popover.hidden;
+  popover.hidden = !show;
+  document.querySelector("#alert-bell").setAttribute("aria-expanded", String(show));
+  if (show) markAlertsSeen();
+}
+
+function selectSettingsTab(name) {
+  document.querySelectorAll("[data-settings-tab]").forEach((button) =>
+    button.classList.toggle("active", button.dataset.settingsTab === name));
+  document.querySelectorAll("[data-settings-panel]").forEach((panel) => {
+    panel.hidden = panel.dataset.settingsPanel !== name;
+  });
+}
+
+/* ───────── License ───────── */
+
+function renderLicense(status) {
+  state.license = status;
+  const badge = document.querySelector("#license-status-badge");
+  badge.textContent = status.active ? "Active" : "Activation required";
+  badge.className = `count-badge ${status.active ? "license-active" : "license-inactive"}`;
+  document.querySelector("#license-status-message").textContent =
+    status.active
+      ? `${status.name ? `${status.name} · ` : ""}${status.message}`
+      : status.message || "Activate a valid license to unlock Kryllix Trade.";
+  const expirySummary = document.querySelector("#license-expiry-summary");
+  expirySummary.hidden = !status.end_date;
+  if (status.end_date) {
+    const days = Number.isInteger(status.days_remaining) ? status.days_remaining : null;
+    const remaining = !status.active
+      ? "Not active"
+      : days === null
+        ? "Expiry unavailable"
+        : days < 0
+          ? `Expired ${integer(Math.abs(days))} days ago`
+          : days === 0
+            ? "Expires today"
+            : `${integer(days)} ${days === 1 ? "day" : "days"} remaining`;
+    expirySummary.className = `license-expiry-summary${status.active && days !== null && days <= 7 ? " near-expiry" : ""}`;
+    document.querySelector("#license-days-remaining").textContent = remaining;
+    document.querySelector("#license-expiry-date").textContent =
+      `Expiry date: ${dateLabel(status.end_date)}`;
+  }
+  const form = document.querySelector("#license-form");
+  if (document.activeElement !== form.elements.email && status.email) {
+    form.elements.email.value = status.email;
+  }
+  document.querySelector("#deactivate-license").disabled = !status.active;
+}
+
+function applyLicenseStatus(status) {
+  const wasLocked = document.body.classList.contains("license-required");
+  renderLicense(status);
+  document.body.classList.toggle("license-required", !status.active);
+  if (!status.active) {
+    navigate("settings");
+  } else if (wasLocked) {
+    navigate("dashboard");
+  }
+}
+
+async function refreshLicenseStatus() {
+  const status = await request("/api/license/status");
+  applyLicenseStatus(status);
+  return status;
+}
+
+async function refreshDashboard() {
+  const selectedDate = document.querySelector("#session-date").value || todayString();
+  state.dashboard = await request(`/api/dashboard?date=${encodeURIComponent(selectedDate)}`);
+  renderDashboard();
+}
+
+async function refreshHome() {
+  const date = state.automation?.preferred_session_date || todayString();
+  state.home = await request(`/api/dashboard?date=${encodeURIComponent(date)}`);
+  state.liveTest = await request("/api/live-test").catch(() => state.liveTest);
+  renderHome();
+}
+
+async function refreshAutomation() {
+  state.automation = await request("/api/status");
+  renderAutomation();
+}
+
+async function refreshIntegrationSettings() {
+  state.integrationSettings = await request("/api/integration-settings");
+  const holidayForm = document.querySelector("#holiday-source-form");
+  if (document.activeElement !== holidayForm.elements.holiday_source_url) {
+    holidayForm.elements.holiday_source_url.value =
+      state.integrationSettings.holiday_source_url;
+  }
+  const syncedAt = state.integrationSettings.holiday_last_sync_at;
+  document.querySelector("#holiday-sync-status").textContent = syncedAt
+    ? `Last refreshed ${syncedAt.replace("T", " ")} IST.`
+    : "The calendar will refresh automatically within an hour.";
+  const alertsOn = state.integrationSettings.desktop_alerts !== false;
+  document.querySelector("#alerts-toggle").checked = alertsOn;
+  setText("#alerts-state-badge", alertsOn ? "On" : "Off");
+}
+
+async function refreshStrategySettings() {
+  state.strategySettings = await request("/api/strategy-settings");
+  document.querySelector("#session-cutoff-time").value =
+    state.strategySettings.session_cutoff_time;
+  document.querySelector("#entry-start-time").value =
+    state.strategySettings.entry_start_time || "09:30";
+}
+
+/* ───────── Charts ───────── */
+
+function chartsAvailable() {
+  return Boolean(window.KryllixCharts && window.LightweightCharts);
+}
+
+// Charts are created on first use so hidden tabs cost nothing.
+function chart(name) {
+  if (!state.charts[name]) {
+    const hosts = {
+      backtest: ["#backtest-candle-chart", KryllixCharts.TradeChart],
+      equity: ["#backtest-chart", KryllixCharts.PnlChart],
+      live: ["#live-test-candle-chart", KryllixCharts.TradeChart],
+      livePnl: ["#live-test-chart", KryllixCharts.PnlChart],
+    };
+    const [selector, ChartClass] = hosts[name];
+    state.charts[name] = new ChartClass(document.querySelector(selector));
+  }
+  return state.charts[name];
+}
+
+function refitCharts() {
+  window.requestAnimationFrame(() => {
+    Object.values(state.charts).forEach((item) => item.fit?.());
+  });
+}
+
+function clockTime(value) {
+  if (!value) return "—";
+  return new Intl.DateTimeFormat("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+    timeZone: "Asia/Kolkata",
+  }).format(new Date(value));
+}
+
+function tradeOutcome(trade) {
+  if (trade.status === "missing_data") return "Data gap";
+  if (trade.status === "not_entered") return "Entry not reached";
+  return trade.exit_reason || trade.status;
+}
+
+function outcomeTone(trade) {
+  if (trade.status === "missing_data") return "gap";
+  if (trade.status === "not_entered" || trade.status === "waiting") return "idle";
+  if (trade.status === "open") return "open";
+  return trade.pnl > 0 ? "win" : trade.pnl < 0 ? "loss" : "idle";
+}
+
+function contractLabel(trade) {
+  const symbol = state.dashboard?.settings?.symbol || "NIFTY";
+  return `${symbol} ${dateLabel(trade.expiry, SHORT_DATE).toUpperCase()} ${amount(trade.strike)} ${trade.option_type === "PUT" ? "PE" : "CE"}`;
+}
+
+function legPill(optionType) {
+  return `<span class="leg-pill ${optionType === "PUT" ? "put" : "call"}">${h(optionType)}</span>`;
+}
+
+function entriesOf(trade) {
+  if (Array.isArray(trade.entries)) return trade.entries;
+  if (!trade.entry_time) return [];
+  // Runs saved before re-entries existed hold a single entry on the trade itself.
+  return [{
+    sequence: 1,
+    status: trade.status === "open" ? "open" : "closed",
+    entry_time: trade.entry_time,
+    entry_price: trade.entry_price,
+    exit_time: trade.exit_time,
+    exit_price: trade.exit_price,
+    exit_reason: trade.exit_reason,
+    pnl_points: trade.pnl_points,
+    pnl: trade.pnl,
+    lot_size: trade.lot_size,
+  }];
+}
+
+function renderEntries(blockSelector, bodySelector, summarySelector, trade) {
+  const entries = entriesOf(trade);
+  document.querySelector(blockSelector).hidden = !entries.length;
+  if (!entries.length) return;
+  const totalPnl = entries.reduce((sum, entry) => sum + Number(entry.pnl || 0), 0);
+  const totalPoints = entries.reduce((sum, entry) => sum + Number(entry.pnl_points || 0), 0);
+  const rows = entries.map((entry) => {
+    const open = entry.status === "open";
+    const tone = open ? "open" : entry.pnl > 0 ? "win" : entry.pnl < 0 ? "loss" : "idle";
+    return `<tr>
+      <td><span class="seq-pill">${h(entry.sequence)}</span></td>
+      <td>${h(clockTime(entry.entry_time))}</td><td class="num">${amount(entry.entry_price)}</td>
+      <td>${open ? "—" : h(clockTime(entry.exit_time))}</td>
+      <td class="num">${open ? `${amount(trade.last_price)} <small>mark</small>` : amount(entry.exit_price)}</td>
+      <td><i class="tone ${tone}">${h(open ? "Open" : entry.exit_reason)}</i></td>
+      <td class="num ${pnlClass(entry.pnl_points)}">${entry.pnl_points > 0 ? "+" : ""}${amount(entry.pnl_points)}</td>
+      <td class="num ${pnlClass(entry.pnl)}">${money(entry.pnl)}</td>
+    </tr>`;
+  });
+  rows.push(`<tr class="total"><td colspan="6">Total · ${entries.length} entr${entries.length === 1 ? "y" : "ies"}</td>
+    <td class="num ${pnlClass(totalPoints)}">${totalPoints > 0 ? "+" : ""}${amount(totalPoints)}</td>
+    <td class="num ${pnlClass(totalPnl)}">${money(totalPnl)}</td></tr>`);
+  document.querySelector(bodySelector).innerHTML = rows.join("");
+  setText(summarySelector, `${entries.length} entr${entries.length === 1 ? "y" : "ies"} · net ${money(totalPnl)} (1 lot, gross)`);
+}
+
+function chipRow(trade, live = false) {
+  const count = entriesOf(trade).length;
+  const items = [
+    ["Entries", count ? `${count}${count > 1 ? " (re-entries)" : ""}` : "None"],
+    [live ? "Current quote" : "Last close", amount(trade.last_price)],
+    ["P&L points", amount(trade.pnl_points)],
+    ["Gross P&L", `<b class="${pnlClass(trade.pnl)}">${money(trade.pnl)}</b>`, true],
+    ["Lot size", integer(trade.lot_size)],
+    ["Security ID", trade.security_id || "—"],
+  ];
+  return items.map(([label, value, raw]) =>
+    `<div class="chip"><span>${h(label)}</span><strong>${raw ? value : h(value)}</strong></div>`).join("");
+}
+
+function kpi(label, value, sub = "", tone = "") {
+  return `<div class="kpi"><span>${h(label)}</span><strong class="${tone}">${h(value)}</strong><small>${h(sub)}</small></div>`;
+}
+
+/* ───────── Backtest ───────── */
+
+function renderBacktest(run) {
+  state.backtest = run;
+  const running = run.status === "running";
+  const note = document.querySelector("#backtest-progress");
+  const bar = document.querySelector("#backtest-progress-bar");
+  bar.hidden = !running;
+  document.querySelector("#backtest-progress-fill").style.width =
+    `${run.total ? Math.min(100, Math.round((run.progress / run.total) * 100)) : 5}%`;
+  note.textContent = running
+    ? `Loading Dhan candles for saved option contracts: ${run.progress} of ${run.total}.`
+    : run.status === "failed"
+      ? run.error_message
+      : `Backtest ${run.status} · ${dateLabel(run.from_date)} – ${dateLabel(run.to_date)}${run.result?.summary?.entry_start_time ? ` · entries from ${run.result.summary.entry_start_time} IST` : ""}.${run.result?.trades?.some((trade) => trade.candles_count == null) ? " This is an older daily-candle run; run it again for 1-minute charts and event times." : ""}`;
+  const runButton = document.querySelector("#run-backtest");
+  runButton.disabled = running;
+  runButton.textContent = running ? "Running…" : "▶ Run backtest";
+  if (run.status !== "complete" || !run.result) return;
+
+  const { summary, equity_curve: curve, trades } = run.result;
+  const entryTotal = summary.entries ?? summary.closed;
+  const losses = summary.losses ?? Math.max(0, summary.closed - summary.wins);
+  const reentries = summary.reentries || 0;
+  document.querySelector("#backtest-metrics").innerHTML = [
+    kpi("Net P&L", money(summary.gross_pnl), summary.lot_basis, pnlClass(summary.gross_pnl)),
+    kpi("Win rate", `${entryTotal ? ((summary.wins / entryTotal) * 100).toFixed(1) : "0.0"}%`, `${summary.wins} win${summary.wins === 1 ? "" : "s"} · ${losses} loss${losses === 1 ? "" : "es"}`),
+    kpi("Entries", integer(entryTotal), `${reentries ? `${reentries} re-entr${reentries === 1 ? "y" : "ies"} · ` : ""}${integer(summary.missing_data)} data gaps · ${integer(summary.not_entered)} not entered`),
+    kpi("Avg win / loss", summary.avg_win != null ? `${money(summary.avg_win)} / ${money(summary.avg_loss)}` : "—", summary.profit_factor != null ? `Profit factor ${summary.profit_factor}` : "Per entry, 1 lot"),
+    kpi("Max drawdown", money(summary.max_drawdown), "Peak-to-trough, gross", "negative-pnl"),
+  ].join("");
+  if (chartsAvailable()) {
+    chart("equity").setPoints(
+      curve.map((point) => ({ time: point.date, value: Number(point.equity) })),
+      "No P&L data is available yet.",
+    );
+  }
+  document.querySelector("#export-trades").disabled = !trades.length;
+  renderTradeList();
+  if (!trades.length) {
+    document.querySelector("#backtest-trade-details").replaceChildren();
+    document.querySelector("#backtest-entries-block").hidden = true;
+    setText("#backtest-candle-status", "No trades");
+    if (chartsAvailable()) chart("backtest").setTrade([], null, { title: "", emptyMessage: "No qualifying setups were found for this range." });
+    return;
+  }
+  const selected = trades.find((trade) => tradeKey(run, trade) === state.backtestTradeKey) || trades[0];
+  loadBacktestTradeChart(run, selected);
+}
+
+function tradeKey(run, trade) {
+  return `${run.run_id}|${trade.session_date}|${trade.option_type}`;
+}
+
+function filteredTrades(trades) {
+  const filter = state.tradeFilter;
+  return trades
+    .map((trade, index) => ({ trade, index }))
+    .filter(({ trade }) =>
+      filter === "all"
+      || (filter === "PUT" || filter === "CALL" ? trade.option_type === filter : false)
+      || (filter === "win" && trade.pnl > 0)
+      || (filter === "loss" && trade.pnl < 0));
+}
+
+function renderTradeList() {
+  const run = state.backtest;
+  const trades = run?.result?.trades || [];
+  const rows = filteredTrades(trades);
+  setText("#backtest-trade-count", `${rows.length}${rows.length === trades.length ? "" : ` of ${trades.length}`} trade${trades.length === 1 ? "" : "s"}`);
+  document.querySelectorAll("#trade-filters [data-filter]").forEach((button) =>
+    button.classList.toggle("active", button.dataset.filter === state.tradeFilter));
+  document.querySelector("#backtest-trades").innerHTML = rows.length
+    ? rows.map(({ trade, index }) => `
+      <button type="button" class="trade-row${tradeKey(run, trade) === state.backtestTradeKey ? " selected" : ""}" data-trade-index="${index}">
+        ${legPill(trade.option_type)}
+        <span class="trade-main"><strong>${h(amount(trade.strike))} · ${h(dateLabel(trade.expiry, SHORT_DATE))}</strong><small>${h(dateLabel(trade.session_date, SHORT_DATE))} · ${entriesOf(trade).length} entr${entriesOf(trade).length === 1 ? "y" : "ies"} · <i class="tone ${outcomeTone(trade)}">${h(tradeOutcome(trade))}</i></small></span>
+        <span class="trade-pnl ${pnlClass(trade.pnl)}">${trade.pnl == null ? "—" : h(money(trade.pnl))}<small>${trade.pnl_points == null ? "" : `${trade.pnl_points > 0 ? "+" : ""}${h(amount(trade.pnl_points))} pts`}</small></span>
+      </button>`).join("")
+    : `<p class="empty-state">${trades.length ? "No trades match this filter." : "No results yet."}</p>`;
+}
+
+async function loadBacktestTradeChart(run, trade) {
+  const key = tradeKey(run, trade);
+  state.backtestTradeKey = key;
+  renderTradeList();
+  setText("#backtest-candle-title", contractLabel(trade));
+  setText("#backtest-candle-subtitle", `Session ${dateLabel(trade.session_date)} · exact saved contract · 1-minute candles`);
+  setText("#backtest-candle-status", "Loading…");
+  document.querySelector("#backtest-trade-details").innerHTML = chipRow(trade);
+  renderEntries("#backtest-entries-block", "#backtest-entries", "#backtest-entries-summary", trade);
+  if (!chartsAvailable()) return;
+  const view = chart("backtest");
+  view.showMessage("Loading Dhan candle data…", "loading");
+  const query = new URLSearchParams({
+    run_id: run.run_id,
+    session_date: trade.session_date,
+    option_type: trade.option_type,
+  });
+  try {
+    const result = await request(`/api/backtest/candles?${query.toString()}`);
+    if (state.backtestTradeKey !== key) return;
+    const badge = document.querySelector("#backtest-candle-status");
+    badge.textContent = result.legacy ? "Older daily-candle run" : tradeOutcome(result.trade);
+    badge.className = `outcome-badge ${outcomeTone(result.trade)}`;
+    document.querySelector("#backtest-trade-details").innerHTML = chipRow(result.trade);
+    if (result.legacy) {
+      view.setTrade([], result.trade, {
+        title: contractLabel(trade),
+        emptyMessage: "This saved run predates intraday detail. Run the backtest again to fetch 1-minute candles and event times.",
+      });
+      return;
+    }
+    view.setTrade(result.candles, result.trade, {
+      key,
+      title: contractLabel(trade),
+      emptyMessage: result.trade?.status === "missing_data"
+        ? "Dhan has no 1-minute history for this exact contract. This trade is recorded as a data gap."
+        : "No 1-minute candles are available for this contract.",
+    });
+  } catch (error) {
+    if (state.backtestTradeKey !== key) return;
+    setText("#backtest-candle-status", "Chart unavailable");
+    view.showMessage(h(error.message), "error");
+  }
+}
+
+async function pollBacktest(runId) {
+  const run = await request(`/api/backtest?run_id=${encodeURIComponent(runId)}`);
+  renderBacktest(run);
+  if (run.status !== "running" && state.backtestTimer) {
+    window.clearInterval(state.backtestTimer);
+    state.backtestTimer = null;
+  }
+  return run;
+}
+
+function failBacktestPolling(error) {
+  if (state.backtestTimer) window.clearInterval(state.backtestTimer);
+  state.backtestTimer = null;
+  document.querySelector("#backtest-progress").textContent =
+    `Progress updates stopped: ${error.message}`;
+  notify(error.message, "error");
+}
+
+async function loadBacktestAvailability() {
+  const availability = await request("/api/backtest");
+  state.backtestAvailability = availability;
+  setText("#backtest-availability", `${integer(availability.sessions)} saved session${availability.sessions === 1 ? "" : "s"}`);
+  if (availability.first_date) document.querySelector("#backtest-from").value = availability.first_date;
+  if (availability.last_date) document.querySelector("#backtest-to").value = availability.last_date;
+  if (availability.latest_run_id) {
+    const run = await pollBacktest(availability.latest_run_id);
+    if (run.status === "running" && !state.backtestTimer) {
+      state.backtestTimer = window.setInterval(() => {
+        pollBacktest(run.run_id).catch(failBacktestPolling);
+      }, 2000);
+    }
+  }
+}
+
+function applyRangeChip(range) {
+  const availability = state.backtestAvailability;
+  if (!availability?.last_date) return;
+  const last = new Date(`${availability.last_date}T00:00:00`);
+  let from = availability.first_date;
+  if (range !== "all") {
+    const start = new Date(last);
+    start.setDate(start.getDate() - (Number(range) - 1));
+    from = isoDate(start);
+    if (availability.first_date && from < availability.first_date) from = availability.first_date;
+  }
+  document.querySelector("#backtest-from").value = from;
+  document.querySelector("#backtest-to").value = availability.last_date;
+}
+
+function exportTradesCsv() {
+  const trades = state.backtest?.result?.trades || [];
+  if (!trades.length) return;
+  const header = ["Session", "Leg", "Expiry", "Strike", "Entry time", "Entry price", "Exit time", "Exit price", "Outcome", "P&L points", "Gross P&L (INR)"];
+  const rows = trades.map((trade) => [
+    trade.session_date, trade.option_type, trade.expiry, trade.strike,
+    trade.entry_time || "", trade.entry_price ?? "", trade.exit_time || "", trade.exit_price ?? "",
+    tradeOutcome(trade), trade.pnl_points ?? "", trade.pnl ?? "",
+  ]);
+  const csv = [header, ...rows]
+    .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
+    .join("\r\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  link.download = `backtest-${state.backtest.from_date}-to-${state.backtest.to_date}.csv`;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+/* ───────── Live test ───────── */
+
+function renderLiveTest(test) {
+  state.liveTest = test;
+  const warning = document.querySelector("#live-test-chart-warning");
+  const problem = test.refresh_error || test.monitor_error
+    || (test.chart_error
+      ? `Live quotes and P&L can continue, but the contract chart could not refresh: ${test.chart_error}`
+      : "");
+  warning.hidden = !problem;
+  warning.textContent = problem;
+  const label = test.status === "running" ? "Running"
+    : test.status === "complete" ? "Complete"
+      : test.status === "stopped" ? "Stopped"
+        : test.can_start === false ? "Market closed" : "Not started";
+  setText("#live-test-status", label);
+  document.querySelector("#live-test-state").className = `live-state ${test.status === "running" ? "running" : ""}`;
+  document.querySelector("#live-tab-dot").hidden = test.status !== "running";
+  document.querySelector("#start-live-test").disabled =
+    test.status === "running" || test.can_start === false;
+  document.querySelector("#stop-live-test").disabled = test.status !== "running";
+  setText("#live-chart-status", label);
+  if (test.entry_start_time) {
+    setText("#live-test-note", `Monitoring starts by itself during market hours once today's session exists and replays the day from the open. Entries are taken from ${test.entry_start_time} IST (change it under Strategy rules). Desktop alerts fire on entry, target and stop loss.`);
+  }
+  renderLiveAlerts();
+  if (!chartsAvailable()) return;
+
+  if (!test.legs?.length) {
+    document.querySelector("#live-test-metrics").replaceChildren();
+    document.querySelector("#live-test-details").replaceChildren();
+    document.querySelector("#live-entries-block").hidden = true;
+    document.querySelector("#live-test-legs").innerHTML = '<p class="empty-state">No paper test is active.</p>';
+    setText("#live-chart-title", "Today's option chart");
+    setText("#live-chart-subtitle", "Monitoring starts automatically once today's session exists.");
+    chart("live").setTrade([], null, { title: "", emptyMessage: "Start today's paper test to load 1-minute candles." });
+    chart("livePnl").setPoints([], "Start today's paper test to see live P&L.");
+    return;
+  }
+  const totalPnl = test.legs.reduce((sum, leg) => sum + Number(leg.pnl || 0), 0);
+  const entryTotal = test.legs.reduce((sum, leg) => sum + entriesOf(leg).length, 0);
+  document.querySelector("#live-test-metrics").innerHTML = [
+    kpi("Today's P&L", money(totalPnl), "One lot per entry · gross before costs", pnlClass(totalPnl)),
+    kpi("Entries today", integer(entryTotal), "Every entry and re-entry is recorded"),
+    kpi("Open positions", integer(test.legs.reduce((sum, leg) => sum + entriesOf(leg).filter((entry) => entry.status === "open").length, 0)), "Currently in a trade"),
+    kpi("Session", dateLabel(test.session_date), test.updated_at ? `Updated ${clockTime(test.updated_at)} IST` : "Saved or previewed setups"),
+  ].join("");
+
+  if (!test.legs.some((leg) => leg.option_type === state.liveChartType)) {
+    state.liveChartType = test.legs[0].option_type;
+  }
+  document.querySelector("#live-test-legs").innerHTML = test.legs.map((leg) => `
+    <button type="button" class="trade-row${leg.option_type === state.liveChartType ? " selected" : ""}" data-live-leg="${h(leg.option_type)}">
+      ${legPill(leg.option_type)}
+      <span class="trade-main"><strong>${h(amount(leg.strike))} · ${h(dateLabel(leg.expiry, SHORT_DATE))}</strong><small>${entriesOf(leg).length} entr${entriesOf(leg).length === 1 ? "y" : "ies"} · <i class="tone ${outcomeTone(leg)}">${h(leg.status)}</i> · LTP ${h(amount(leg.last_price))}</small></span>
+      <span class="trade-pnl ${pnlClass(leg.pnl)}">${h(money(leg.pnl))}<small>T ${h(amount(leg.target))} · SL ${h(amount(leg.stop))}</small></span>
+    </button>`).join("");
+
+  const leg = test.legs.find((item) => item.option_type === state.liveChartType);
+  setText("#live-chart-title", contractLabel(leg));
+  setText("#live-chart-subtitle", `Session ${dateLabel(test.session_date)} · 1-minute candles · replayed from the 9:15 open, refreshed every minute`);
+  document.querySelector("#live-chart-status").className = `outcome-badge ${outcomeTone(leg)}`;
+  document.querySelector("#live-test-details").innerHTML = chipRow(leg, true);
+  renderEntries("#live-entries-block", "#live-entries", "#live-entries-summary", leg);
+  chart("live").setTrade(test.candles?.[leg.option_type] || [], leg, {
+    key: `live|${test.session_date}|${leg.option_type}`,
+    title: contractLabel(leg),
+    emptyMessage: "No 1-minute candles are available for this contract yet.",
+  });
+  chart("livePnl").setPoints(
+    (test.pnl_series?.length ? test.pnl_series : (test.snapshots || [])).map((point) => ({
+      time: KryllixCharts.toChartTime(point.recorded_at),
+      value: Number(point.pnl),
+    })).filter((point) => point.time !== null),
+    "No P&L data is available yet.",
+  );
+}
+
+async function refreshLiveTest() {
+  renderLiveTest(await request("/api/live-test"));
+}
+
+/* ───────── Automation banner ───────── */
+
+function isBuilding() {
+  return Boolean(state.generating || state.automation?.session_building);
+}
+
+function renderAutomation() {
+  const status = state.automation;
+  if (!status) return;
+  const indicator = document.querySelector("#automation-indicator");
+  const button = document.querySelector("#create-session");
+  const title = document.querySelector("#automation-title");
+  const detail = document.querySelector("#automation-detail");
+  const connection = document.querySelector("#dhan-connection-status");
+  const session = status.session_for_next;
+  const building = isBuilding();
+  indicator.className = "automation-indicator";
+  indicator.hidden = building;
+  document.querySelector("#automation-spinner").hidden = !building;
+  document.querySelector("#build-progress").hidden = !building;
+  document.querySelector("#view-overview").classList.toggle("is-busy", building);
+  button.disabled = !status.can_create_session || building;
+  button.textContent = building
+    ? "Fetching data…"
+    : status.morning_catch_up
+    ? "Generate today's preview"
+    : session?.status === "preview"
+      ? "Refresh preview"
+      : status.cutoff_reached
+        ? "Generate next session"
+        : "Generate today's session";
+  if (building) {
+    document.querySelector("#save-session").disabled = true;
+    document.querySelector("#export-pdf").disabled = true;
+  }
+  connection.textContent = status.access_token_valid
+    ? `${status.auto_authorization ? "Auto-authorized" : "Token valid"} · ${status.access_token_expiry}`
+    : status.auto_authorization
+      ? (status.auto_authorization_error ? "Auto-authorization failed" : "Authorizing automatically…")
+      : status.credentials_configured ? "Authorization required" : "Not connected";
+  renderHome();
+  updateTopChips();
+  if (building) {
+    title.textContent = `Fetching Dhan data · ${dateLabel(status.preferred_session_date)}`;
+    detail.textContent = "Downloading NIFTY candles and option-chain data from Dhan. This can take a few minutes; the page updates when it finishes.";
+    return;
+  }
+  if (session?.status === "preview") {
+    indicator.classList.add("waiting");
+    title.textContent = `Review session preview · ${dateLabel(session.session_date)}`;
+    detail.textContent = `Data through ${dateLabel(session.data_as_of)}. Nothing is stored until you confirm Save; PDF export is available now.`;
+    return;
+  }
+  if (session?.status === "complete") {
+    indicator.classList.add("ready");
+    title.textContent = `Session saved · ${dateLabel(session.session_date)}`;
+    detail.textContent = `Saved Dhan market data through ${dateLabel(session.data_as_of)}.`;
+    return;
+  }
+  if (!status.credentials_configured) {
+    title.textContent = "Connect Dhan for automatic sessions";
+    detail.textContent = "Enter your Dhan client ID, PIN and TOTP secret in Settings & data. The access token is then renewed automatically.";
+    return;
+  }
+  if (!status.access_token_valid && status.auto_authorization) {
+    indicator.classList.add("waiting");
+    title.textContent = status.auto_authorization_error ? "Automatic Dhan authorization failed" : "Authorizing Dhan automatically";
+    detail.textContent = status.auto_authorization_error
+      || "The app is generating a fresh access token from the saved PIN and TOTP secret.";
+    return;
+  }
+  if (!status.access_token_valid) {
+    title.textContent = "Dhan authorization required";
+    detail.textContent = "Save your PIN and TOTP secret in Settings & data for automatic renewal, or use Save & connect to approve in the browser (expires after 24 hours).";
+    return;
+  }
+  if (session?.status === "failed") {
+    indicator.classList.add("waiting");
+    title.textContent = `Dhan refresh needs attention · ${dateLabel(session.session_date)}`;
+    detail.textContent = session.error_message || "Check the Dhan connection and retry.";
+    return;
+  }
+  if (status.session_error) {
+    indicator.classList.add("waiting");
+    title.textContent = `Waiting for Dhan data · ${dateLabel(status.preferred_session_date)}`;
+    detail.textContent = status.session_error;
+    return;
+  }
+  if (session?.status === "running") {
+    indicator.classList.add("waiting");
+    title.textContent = `Building session · ${dateLabel(session.session_date)}`;
+    detail.textContent = "Downloading NIFTY candles and option-chain data from Dhan.";
+    return;
+  }
+  if (status.morning_catch_up) {
+    indicator.classList.add("waiting");
+    title.textContent = `Today's session · ${dateLabel(status.preferred_session_date)}`;
+    detail.textContent = `You can prepare today's session before ${status.session_cutoff_time} IST using the latest completed market candles.`;
+    return;
+  }
+  if (!status.is_market_day) {
+    title.textContent = "NSE is closed today";
+    detail.textContent = `The next trading session is ${dateLabel(status.preferred_session_date)}.`;
+    return;
+  }
+  if (!status.cutoff_reached) {
+    indicator.classList.add("waiting");
+    title.textContent = `Today's session · ${dateLabel(status.preferred_session_date)}`;
+    detail.textContent = `Before ${status.session_cutoff_time} IST, generated data is assigned to today. Automatic fetch runs after the cutoff.`;
+    return;
+  }
+  indicator.classList.add("waiting");
+  title.textContent = `Next session · ${dateLabel(status.preferred_session_date)}`;
+  detail.textContent = `The app automatically fetches data after ${status.session_cutoff_time} IST while it is running.`;
+}
+
+/* ───────── Boot ───────── */
+
+function finishBoot() {
+  document.body.classList.remove("app-loading");
+  document.querySelector("#boot-screen").hidden = true;
+}
+
+async function initializeApp() {
+  // The version is public, so it can be shown while the license check is still running.
+  fetch("/api/version").then((response) => response.json()).then(({ version }) => {
+    setText("#app-version", /^\d/.test(version) ? `v${version}` : version);
+    document.querySelector("#app-version-row").title = `Kryllix Trade ${version}`;
+  }).catch(() => {});
+  try {
+    // The workspace stays hidden behind the boot screen until the license is known,
+    // so a refresh never flashes Settings before the real landing page.
+    const license = await refreshLicenseStatus();
+    if (license.active) {
+      await refreshAutomation();
+      await refreshIntegrationSettings();
+      await refreshStrategySettings();
+      document.querySelector("#session-date").value = state.automation.preferred_session_date;
+      await refreshDashboard();
+      state.home = state.dashboard;
+      state.liveTest = await request("/api/live-test").catch(() => null);
+      renderHome();
+      navigate("dashboard");
+      pollAlerts().catch(() => {});
+      updateTopChips();
+    }
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    finishBoot();
+  }
+}
+
+/* ───────── Dashboard (landing page) ───────── */
+
+function sessionPill(status, building) {
+  if (building) return '<span class="status-pill building"><span class="spinner small"></span>Fetching data</span>';
+  const session = status?.session_for_next;
+  if (session?.status === "preview") return '<span class="status-pill warn">Preview · not saved</span>';
+  if (session?.status === "complete") return '<span class="status-pill match">Saved session</span>';
+  return '<span class="status-pill">No session yet</span>';
+}
+
+function renderHomeStatus() {
+  const status = state.automation;
+  const license = state.license;
+  if (!status) return "";
+  const live = state.liveTest;
+  const liveTile = live?.status === "running"
+    ? [money(live.legs.reduce((sum, leg) => sum + Number(leg.pnl || 0), 0)), `Live monitor running · ${live.alerts?.length || 0} alert${live.alerts?.length === 1 ? "" : "s"}`, "ok"]
+    : status.desktop_alerts
+      ? ["Armed", status.is_market_day ? "Starts when today's session exists" : "Market closed today", "idle"]
+      : ["Alerts off", "Enable in Settings → Alerts", "idle"];
+  const dhan = status.access_token_valid
+    ? ["Connected", status.auto_authorization ? "Token renews automatically" : "Browser-approved token", "ok"]
+    : status.auto_authorization
+      ? [status.auto_authorization_error ? "Authorization failed" : "Authorizing…", status.auto_authorization_error || "Generating a fresh token", status.auto_authorization_error ? "bad" : "wait"]
+      : status.credentials_configured
+        ? ["Authorization required", "Open Settings & data", "bad"]
+        : ["Not connected", "Add Dhan credentials in Settings", "bad"];
+  const session = status.session_for_next;
+  const sessionTile = isBuilding()
+    ? ["Fetching data", `Session ${dateLabel(status.preferred_session_date)}`, "wait"]
+    : session?.status === "complete"
+      ? [dateLabel(status.preferred_session_date), "Saved session ready", "ok"]
+      : session?.status === "preview"
+        ? [dateLabel(status.preferred_session_date), "Preview · review and save", "wait"]
+        : [dateLabel(status.preferred_session_date), status.is_market_day ? `Data fetched after ${status.session_cutoff_time} IST` : "Market closed today", "idle"];
+  const days = license?.days_remaining;
+  const licenseTile = license?.active
+    ? [Number.isInteger(days) ? `${integer(days)} day${days === 1 ? "" : "s"} left` : "Active", license.end_date ? `Expires ${dateLabel(license.end_date)}` : "License active", Number.isInteger(days) && days <= 7 ? "wait" : "ok"]
+    : ["Inactive", "Activate in Settings", "bad"];
+  const tile = ([title, detail, tone], label) =>
+    `<div class="status-tile ${tone}"><span class="status-dot"></span><div><small>${h(label)}</small><strong>${h(title)}</strong><em>${h(detail)}</em></div></div>`;
+  return tile(dhan, "Dhan connection") + tile(sessionTile, "Next trading session") + tile(liveTile, "Live monitor") + tile(licenseTile, "License");
+}
+
+function strategyCardMarkup(strategy, data, status) {
+  const building = isBuilding();
+  const market = data?.market;
+  const session = data?.trade_session;
+  const meta = data
+    ? `Session ${dateLabel(session?.session_date || data.as_of)}${session?.data_as_of ? ` · Data through ${dateLabel(session.data_as_of)}` : ""}`
+    : "Loading latest data…";
+  const refs = market
+    ? [["2-day high", market.highest_high], ["2-day low", market.lowest_low], ["Put sell strike", market.put_base], ["Call sell strike", market.call_base]]
+      .map(([label, value]) => `<div><span>${h(label)}</span><strong>${amount(value)}</strong></div>`).join("")
+    : "";
+  const setups = data
+    ? `<div class="setup-grid">
+        <article class="setup-card">${setupMarkup("PUT", data.recommendations.PUT, data)}</article>
+        <article class="setup-card">${setupMarkup("CALL", data.recommendations.CALL, data)}</article>
+      </div>`
+    : '<div class="setup-grid"><article class="setup-card skeleton"></article><article class="setup-card skeleton"></article></div>';
+  return `
+    <section class="strategy-panel${building ? " is-busy" : ""}" data-strategy-card="${h(strategy.id)}">
+      <header class="strategy-panel-head">
+        <span class="strategy-icon large">${h(strategy.icon)}</span>
+        <div class="strategy-title"><h2>${h(strategy.name)}</h2><p>${h(strategy.description)}</p></div>
+        <div class="strategy-meta">${sessionPill(status, building)}<small>${h(meta)}</small></div>
+      </header>
+      ${refs ? `<div class="ref-strip">${refs}</div>` : ""}
+      <div class="section-label">Potential setups</div>
+      ${setups}
+      <footer class="strategy-actions">
+        <button class="primary-button" type="button" data-view="overview">Open strategy →</button>
+        <button class="secondary-button" type="button" data-view="chain">Option chain</button>
+        <button class="secondary-button" type="button" data-view="backtest">Backtest / Live Test</button>
+        <button class="secondary-button" type="button" data-view="sessions">Session history</button>
+      </footer>
+    </section>`;
+}
+
+function renderHome() {
+  const status = state.automation;
+  setHtml("#dashboard-status", renderHomeStatus());
+  setHtml(
+    "#dashboard-strategies",
+    STRATEGIES.map((strategy) => strategyCardMarkup(strategy, state.home, status)).join(""),
+  );
+}
+
+/* ───────── Strategy pages ───────── */
+
+function renderDashboard() {
+  const data = state.dashboard;
+  const market = data.market;
+  const session = data.trade_session;
+  const sessionDate = session?.session_date || data.as_of;
+  const dataThrough = session?.data_as_of || market?.bars?.[0]?.date;
+  setText(
+    "#snapshot-date",
+    `Session: ${dateLabel(sessionDate)}${dataThrough ? ` · Data through: ${dateLabel(dataThrough)}` : ""}`,
+  );
+  setText(
+    "#report-status",
+    session?.status === "preview"
+      ? "Preview · not saved"
+      : session?.status === "complete" ? "Saved session" : "Market snapshot",
+  );
+  setText("#metric-high", market ? amount(market.highest_high) : "—");
+  setText("#metric-low", market ? amount(market.lowest_low) : "—");
+  setText("#metric-put", market ? amount(market.put_base) : "—");
+  setText("#metric-call", market ? amount(market.call_base) : "—");
+  document.querySelector("#put-setup").innerHTML = setupMarkup("PUT", data.recommendations.PUT, data);
+  document.querySelector("#call-setup").innerHTML = setupMarkup("CALL", data.recommendations.CALL, data);
+  document.querySelector("#expiry-list").innerHTML = data.expiries.map((expiry, index) => `
+    <div class="expiry-item"><small>WEEK ${String(index + 1).padStart(2, "0")}</small><strong>${h(dateLabel(expiry, SHORT_DATE))}</strong></div>
+  `).join("");
+  renderMarket(data);
+  renderChain(data);
+  renderSettings(data.settings);
+  renderHolidays(data.holidays);
+  renderSessionHistory(data.session_history || []);
+  const calendar = data.calendar;
+  const notTradingDay = Boolean(calendar && !calendar.is_trading_day);
+  document.querySelector("#calendar-warning").hidden = !notTradingDay;
+  if (notTradingDay) {
+    setText("#calendar-warning-title", `${dateLabel(data.as_of)} is not a trading day`);
+    setText("#calendar-warning-detail", `${calendar.reason}. No session can be created, saved or live-tested for this date.`);
+  }
+  document.querySelector("#save-session").hidden = session?.status !== "preview";
+  document.querySelector("#save-session").disabled = session?.status !== "preview" || isBuilding() || notTradingDay;
+  document.querySelector("#export-pdf").disabled = !market || isBuilding();
+  const syncedAt = data.holiday_last_sync_at;
+  document.querySelector("#holiday-sync-status").textContent = syncedAt
+    ? `Last refreshed ${syncedAt.replace("T", " ")} IST.`
+    : "The calendar will refresh automatically within an hour.";
+  renderAutomation();
+}
+
+function renderSessionHistory(sessions) {
+  document.querySelector("#session-history-count").textContent =
+    `${sessions.length} session${sessions.length === 1 ? "" : "s"}`;
+  document.querySelector("#session-history").innerHTML = sessions.length
+    ? sessions.map((session) => `
+      <tr class="session-row" data-session-open data-session-date="${h(session.session_date)}">
+        <td><button class="history-open" type="button" data-session-open data-session-date="${h(session.session_date)}">${h(dateLabel(session.session_date))}</button></td>
+        <td>${h(dateLabel(session.data_as_of))}</td>
+        <td>${session.status === "preview" ? "Preview · memory only" : "Saved"}</td>
+        <td class="history-actions">
+          ${session.status === "saved"
+            ? `<button class="history-delete" type="button" data-session-delete data-session-date="${h(session.session_date)}">Delete</button>`
+            : ""}
+        </td>
+      </tr>
+    `).join("")
+    : '<tr><td colspan="4" class="empty-cell">No sessions saved yet. A preview appears here after Dhan data is fetched.</td></tr>';
+}
+
+function setupMarkup(optionType, recommendation, data) {
+  const isPut = optionType === "PUT";
+  const label = isPut ? "Put sell" : "Call sell";
+  const badge = isPut ? "P" : "C";
+  const side = isPut ? "put" : "call";
+  const settings = data.settings;
+  if (!recommendation) {
+    const marketReady = Boolean(data.market);
+    return `
+      <div class="setup-top"><div class="setup-name"><span class="side-badge ${side}">${badge}</span><div><strong>${label}</strong><small>${marketReady ? "Waiting for a qualifying quote" : "Market references not available"}</small></div></div><span class="status-pill">No match</span></div>
+      <div class="setup-empty">${marketReady
+        ? `No Dhan quote currently meets the ${h(settings.premium_pct)}% premium threshold and ${integer(settings.min_open_interest)} minimum open interest.`
+        : "Dhan market sessions are needed to calculate reference strikes."}</div>`;
+  }
+  const levels = recommendation.levels;
+  return `
+    <div class="setup-top"><div class="setup-name"><span class="side-badge ${side}">${badge}</span><div><strong>${label}</strong><small>Nearest premium above target in earliest expiry</small></div></div><span class="status-pill match">Rule matched</span></div>
+    <div class="setup-contract">${h(settings.symbol)} ${h(dateLabel(recommendation.expiry, SHORT_DATE).toUpperCase())} ${h(amount(recommendation.strike))} ${optionType} <span>· ${h(dateLabel(recommendation.expiry))}</span></div>
+    <div class="setup-stats">
+      <div><span>Entry</span><strong>${amount(levels.entry)}</strong></div>
+      <div class="good"><span>Target</span><strong>${amount(levels.target)}</strong></div>
+      <div class="bad"><span>Stop loss</span><strong>${amount(levels.stop_loss)}</strong></div>
+      <div title="Main stop loss"><span>MSL</span><strong>${amount(levels.main_stop)}</strong></div>
+      <div title="Trailing stop loss"><span>TSL</span><strong>${amount(levels.trailing_stop)}</strong></div>
+      <div><span>2-day low</span><strong>${amount(recommendation.premium)}</strong></div>
+      <div><span>Open interest</span><strong>${integer(recommendation.open_interest)}</strong></div>
+    </div>`;
+}
+
+function renderMarket(data) {
+  const bars = data.bars;
+  document.querySelector("#bar-count").textContent = `${bars.length} session${bars.length === 1 ? "" : "s"}`;
+  document.querySelector("#bars-table").innerHTML = bars.length
+    ? bars.map((bar) => `<tr><td>${h(dateLabel(bar.date))}</td><td>${amount(bar.high)}</td><td>${amount(bar.low)}</td><td>${amount(bar.high - bar.low)}</td></tr>`).join("")
+    : '<tr><td colspan="4" class="empty-cell">No Dhan market sessions imported yet.</td></tr>';
+
+  const reference = data.market;
+  document.querySelector("#reference-levels").innerHTML = reference
+    ? `<div class="reference-row"><span>Sessions used</span><strong>${h(dateLabel(reference.bars[0].date, SHORT_DATE))} · ${h(dateLabel(reference.bars[1].date, SHORT_DATE))}</strong></div>
+       <div class="reference-row"><span>2-day highest high</span><strong>${amount(reference.highest_high)}</strong></div>
+       <div class="reference-row"><span>2-day lowest low</span><strong>${amount(reference.lowest_low)}</strong></div>
+       <div class="reference-row"><span>Buffered put reference</span><strong>${amount(reference.put_base)}</strong></div>
+       <div class="reference-row"><span>Buffered call reference</span><strong>${amount(reference.call_base)}</strong></div>`
+    : '<div class="setup-empty">Dhan market sessions will populate reference levels after the next data refresh.</div>';
+}
+
+function renderChain(data) {
+  document.querySelector("#quote-count").textContent = `${data.quotes.length} quote${data.quotes.length === 1 ? "" : "s"}`;
+  document.querySelector("#quotes-table").innerHTML = data.quotes.length
+    ? [...data.quotes].sort((a, b) => b.updated_at.localeCompare(a.updated_at)).map((quote) => `
+      <tr><td>${h(dateLabel(quote.expiry))}</td><td>${h(quote.option_type)}</td><td>${amount(quote.strike)}</td><td>${amount(quote.high_2d)}</td><td>${amount(quote.low_2d)}</td><td>${integer(quote.open_interest)}</td><td>${h(quote.updated_at.replace("T", " ").slice(0, 16))}</td></tr>`).join("")
+    : '<tr><td colspan="7" class="empty-cell">No Dhan option quotes imported yet.</td></tr>';
+  renderChainSide("PUT", data);
+  renderChainSide("CALL", data);
+}
+
+function renderChainSide(optionType, data) {
+  const rows = data.strikes[optionType] || [];
+  const recommendation = data.recommendations[optionType];
+  const el = document.querySelector(`#${optionType.toLowerCase()}-table`);
+  if (!rows.length) {
+    el.innerHTML = '<div class="setup-empty">Dhan market sessions are needed to generate the strike ladder.</div>';
+    return;
+  }
+  const quoteMap = new Map(data.quotes
+    .filter((quote) => quote.option_type === optionType)
+    .map((quote) => [`${quote.expiry}|${Number(quote.strike)}`, quote]));
+  const head = `<table class="chain-table"><thead><tr><th>Strike</th><th>Target</th>${data.expiries.map((expiry, index) =>
+    `<th title="Week ${index + 1} expiry · ${h(dateLabel(expiry))}">${h(dateLabel(expiry, SHORT_DATE))}</th>`).join("")}</tr></thead><tbody>`;
+  const body = rows.map((row) => {
+    const cells = data.expiries.map((expiry) => {
+      const quote = quoteMap.get(`${expiry}|${Number(row.strike)}`);
+      if (!quote) return '<td class="muted-cell">—</td>';
+      const matched = quote.low_2d > row.target_premium
+        && quote.open_interest != null
+        && quote.open_interest >= data.settings.min_open_interest;
+      const selected = recommendation?.expiry === expiry
+        && Number(recommendation.strike) === Number(row.strike);
+      const observedPrice = quote.low_2d ?? quote.last_price;
+      const priceLabel = quote.low_2d == null ? "LTP" : "2D low";
+      const cellClass = selected ? "selected-cell" : matched ? "match-cell" : "";
+      const tag = selected
+        ? '<br><span class="match-tag selected-tag">SELECTED</span>'
+        : matched ? '<br><span class="match-tag">MATCH</span>' : "";
+      return `<td class="${cellClass}">${amount(observedPrice)}<br><small>${priceLabel} · ${integer(quote.open_interest)} OI</small>${tag}</td>`;
+    }).join("");
+    return `<tr><td><strong>${amount(row.strike)}</strong></td><td>${amount(row.target_premium)}</td>${cells}</tr>`;
+  }).join("");
+  el.innerHTML = `${head}${body}</tbody></table>`;
+}
+
+function renderSettings(settings) {
+  const rows = [
+    ["Underlying", settings.symbol],
+    ["Reference buffer", `${settings.buffer_pct}%`],
+    ["Strike interval", `${amount(settings.strike_step)} points`],
+    ["Premium threshold", `${settings.premium_pct}%`],
+    ["Minimum open interest", integer(settings.min_open_interest)],
+    ["Entry discount", `${settings.entry_discount_pct}%`],
+    ["Target reduction", `${settings.target_pct}%`],
+    ["Main stop increase", `${settings.main_stop_pct}%`],
+    ["Trailing stop increase", `${settings.trailing_stop_pct}%`],
+  ];
+  document.querySelector("#playbook-summary").innerHTML = rows
+    .map(([label, value]) => `<div><span>${h(label)}</span><strong>${h(value)}</strong></div>`)
+    .join("");
+}
+
+function renderHolidays(holidays) {
+  document.querySelector("#holiday-count").textContent = `${holidays.length} date${holidays.length === 1 ? "" : "s"}`;
+  document.querySelector("#holidays-table").innerHTML = holidays.length
+    ? holidays.map((holiday) => `<tr><td>${h(dateLabel(holiday.date))}</td><td>${h(holiday.description || "—")}</td><td>${h(holiday.source)}</td></tr>`).join("")
+    : '<tr><td colspan="3" class="empty-cell">No holiday dates are available yet. Refresh the NSE calendar.</td></tr>';
+}
+
+function formValues(form) {
+  return Object.fromEntries(new FormData(form).entries());
+}
+
+/* ───────── Events ───────── */
+
+renderNavigation();
+document.addEventListener("click", (event) => {
+  const toggle = event.target.closest("[data-strategy-toggle]");
+  if (toggle) {
+    const expanded = toggle.getAttribute("aria-expanded") === "true";
+    toggle.setAttribute("aria-expanded", String(!expanded));
+    toggle.parentElement.querySelector(".strategy-subnav").hidden = expanded;
+    return;
+  }
+  const target = event.target.closest("[data-view], [data-navigate]");
+  if (target) {
+    event.preventDefault();
+    showView(target.dataset.view || target.dataset.navigate);
+  }
+});
+document.querySelector("#session-date").value = todayString();
+document.querySelector("#backtest-from").value = previousDayString();
+document.querySelector("#backtest-to").value = previousDayString();
+document.querySelector("#alert-bell").addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleAlertPopover();
+});
+document.addEventListener("click", (event) => {
+  if (!event.composedPath().some((node) => node.classList?.contains("popover-host"))) toggleAlertPopover(false);
+});
+document.addEventListener("click", async (event) => {
+  const dismiss = event.target.closest("[data-alert-dismiss]");
+  const clearAll = event.target.closest("[data-alerts-clear]");
+  if (!dismiss && !clearAll) return;
+  try {
+    await clearAlerts(dismiss ? dismiss.dataset.alertDismiss : null);
+    if (clearAll) notify("All alerts cleared.");
+  } catch (error) { notify(error.message, "error"); }
+});
+document.querySelector("#alert-open-settings").addEventListener("click", () => {
+  toggleAlertPopover(false);
+  showView("settings");
+  selectSettingsTab("alerts");
+});
+document.querySelector("#settings-tabs").addEventListener("click", (event) => {
+  const tab = event.target.closest("[data-settings-tab]");
+  if (tab) selectSettingsTab(tab.dataset.settingsTab);
+});
+document.querySelector("#alerts-toggle").addEventListener("change", async (event) => {
+  const toggle = event.currentTarget;
+  try {
+    state.integrationSettings = await request("/api/integration-settings", {
+      method: "POST",
+      body: JSON.stringify({ desktop_alerts: toggle.checked }),
+    });
+    setText("#alerts-state-badge", toggle.checked ? "On" : "Off");
+    await refreshAutomation();
+    notify(toggle.checked ? "Desktop alerts turned on." : "Desktop alerts turned off.");
+  } catch (error) {
+    toggle.checked = !toggle.checked;
+    notify(error.message, "error");
+  }
+});
+document.querySelector("#test-alert").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await request("/api/alerts/test", { method: "POST", body: "{}" });
+    notify("Test notification sent. Check the bottom-right corner of your screen.");
+  } catch (error) { notify(error.message, "error"); }
+  finally { button.disabled = false; }
+});
+document.querySelector("#dashboard-refresh").addEventListener("click", async () => {
+  try {
+    await refreshAutomation();
+    await refreshHome();
+  } catch (error) { notify(error.message, "error"); }
+});
+
+function selectTestTab(live) {
+  document.querySelector("#backtest-tab").classList.toggle("active", !live);
+  document.querySelector("#backtest-tab").setAttribute("aria-selected", String(!live));
+  document.querySelector("#live-test-tab").classList.toggle("active", live);
+  document.querySelector("#live-test-tab").setAttribute("aria-selected", String(live));
+  document.querySelector("#backtest-panel").hidden = live;
+  document.querySelector("#live-test-panel").hidden = !live;
+  refitCharts();
+}
+document.querySelector("#backtest-tab").addEventListener("click", () => selectTestTab(false));
+document.querySelector("#live-test-tab").addEventListener("click", () => {
+  selectTestTab(true);
+  refreshLiveTest().catch((error) => notify(error.message, "error"));
+});
+document.querySelector("#backtest-ranges").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-range]");
+  if (button) applyRangeChip(button.dataset.range);
+});
+document.querySelector("#trade-filters").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-filter]");
+  if (!button) return;
+  state.tradeFilter = button.dataset.filter;
+  renderTradeList();
+});
+document.querySelector("#export-trades").addEventListener("click", exportTradesCsv);
+document.querySelector("#backtest-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = document.querySelector("#run-backtest");
+  button.disabled = true;
+  state.backtestTradeKey = null;
+  try {
+    const run = await request("/api/backtest", {
+      method: "POST",
+      body: JSON.stringify(formValues(event.currentTarget)),
+    });
+    renderBacktest(run);
+    if (state.backtestTimer) window.clearInterval(state.backtestTimer);
+    state.backtestTimer = window.setInterval(() => {
+      pollBacktest(run.run_id).catch(failBacktestPolling);
+    }, 2000);
+  } catch (error) {
+    document.querySelector("#backtest-progress").textContent = error.message;
+    notify(error.message, "error");
+  } finally {
+    button.disabled = state.backtest?.status === "running";
+  }
+});
+document.querySelector("#backtest-trades").addEventListener("click", (event) => {
+  const row = event.target.closest("[data-trade-index]");
+  if (!row || !state.backtest?.result) return;
+  const trade = state.backtest.result.trades[Number(row.dataset.tradeIndex)];
+  if (trade) loadBacktestTradeChart(state.backtest, trade);
+});
+document.querySelector("#live-test-legs").addEventListener("click", (event) => {
+  const row = event.target.closest("[data-live-leg]");
+  if (!row) return;
+  state.liveChartType = row.dataset.liveLeg;
+  if (state.liveTest) renderLiveTest(state.liveTest);
+});
+document.querySelector("#start-live-test").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    renderLiveTest(await request("/api/live-test", { method: "POST", body: "{}" }));
+    await refreshLiveTest();
+    notify("Today's paper test started. No orders were placed.");
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = state.liveTest?.status === "running";
+  }
+});
+document.querySelector("#stop-live-test").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    renderLiveTest(await request("/api/live-test", { method: "DELETE" }));
+    notify("Paper test stopped. No orders were placed.");
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = state.liveTest?.status !== "running";
+  }
+});
+document.querySelector("#license-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const license = await request("/api/license/activate", {
+      method: "POST",
+      body: JSON.stringify(formValues(form)),
+    });
+    form.elements.license.value = "";
+    applyLicenseStatus(license);
+    await refreshAutomation();
+    await refreshIntegrationSettings();
+    await refreshStrategySettings();
+    document.querySelector("#session-date").value = state.automation.preferred_session_date;
+    await refreshDashboard();
+    state.home = state.dashboard;
+    renderHome();
+    notify("License activated. Kryllix Trade is now unlocked.");
+  } catch (error) {
+    document.querySelector("#license-status-message").textContent = error.message;
+    notify(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+document.querySelector("#deactivate-license").addEventListener("click", async (event) => {
+  if (!window.confirm("Remove the saved license from this device? The Sheet row will remain unchanged.")) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const status = await request("/api/license", { method: "DELETE" });
+    document.querySelector("#license-form").elements.license.value = "";
+    applyLicenseStatus(status);
+    notify("License removed from this device.");
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+document.querySelector("#session-date").addEventListener("change", () => refreshDashboard().catch((error) => notify(error.message, "error")));
+document.querySelector("#refresh-button").addEventListener("click", () => refreshDashboard().catch((error) => notify(error.message, "error")));
+document.querySelector("#export-pdf").addEventListener("click", () => window.print());
+document.querySelector("#session-history").addEventListener("click", async (event) => {
+  const deleteButton = event.target.closest("[data-session-delete]");
+  if (deleteButton) {
+    const sessionDate = deleteButton.dataset.sessionDate;
+    if (!window.confirm(
+      `Delete the saved session for ${dateLabel(sessionDate)}? Its saved option quotes will be removed. Shared market candles and completed backtest results will remain.`,
+    )) return;
+    deleteButton.disabled = true;
+    try {
+      await request(`/api/sessions/${encodeURIComponent(sessionDate)}`, {
+        method: "DELETE",
+      });
+      await refreshDashboard();
+      if (document.querySelector("#session-date").value === sessionDate) {
+        await refreshAutomation();
+        document.querySelector("#session-date").value =
+          state.automation.preferred_session_date;
+        await refreshDashboard();
+      }
+      notify(`Saved session for ${dateLabel(sessionDate)} deleted.`);
+    } catch (error) {
+      notify(error.message, "error");
+    }
+    return;
+  }
+  const openButton = event.target.closest("[data-session-open]");
+  if (!openButton) return;
+  document.querySelector("#session-date").value = openButton.dataset.sessionDate;
+  navigate("overview");
+  try { await refreshDashboard(); }
+  catch (error) { notify(error.message, "error"); }
+});
+document.querySelector("#create-session").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  state.generating = true;
+  renderAutomation();
+  try {
+    const result = await request("/api/dhan/create-session", { method: "POST", body: "{}" });
+    state.generating = false;
+    document.querySelector("#session-date").value = result.session_date;
+    await refreshAutomation();
+    await refreshDashboard();
+    await refreshHome();
+    notify(result.status === "complete"
+      ? `Session for ${dateLabel(result.session_date)} is already saved.`
+      : `Preview ready for ${dateLabel(result.session_date)}. Nothing has been saved yet.`);
+  } catch (error) {
+    state.generating = false;
+    notify(error.message, "error");
+    try { await refreshAutomation(); }
+    catch (refreshError) { notify(refreshError.message, "error"); }
+  } finally {
+    state.generating = false;
+    renderAutomation();
+  }
+});
+document.querySelector("#save-session").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const sessionDate = document.querySelector("#session-date").value;
+  if (!window.confirm(`Save the generated Dhan data for ${dateLabel(sessionDate)} to this app's database?`)) return;
+  button.disabled = true;
+  try {
+    const result = await request("/api/dhan/save-session", {
+      method: "POST",
+      body: JSON.stringify({ session_date: sessionDate }),
+    });
+    await refreshDashboard();
+    await refreshAutomation();
+    await refreshHome();
+    notify(result.already_exists
+      ? `Session for ${dateLabel(result.session_date)} was already saved.`
+      : `Session for ${dateLabel(result.session_date)} saved.`);
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+document.querySelector("#exit-app").addEventListener("click", async () => {
+  try {
+    await request("/api/shutdown", { method: "POST", body: "{}" });
+    notify("Local app stopped. You can close this tab.");
+  } catch (error) { notify(error.message, "error"); }
+});
+document.querySelector("#holiday-source-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    state.integrationSettings = await request("/api/integration-settings", {
+      method: "POST",
+      body: JSON.stringify(formValues(event.currentTarget)),
+    });
+    await refreshIntegrationSettings();
+    notify("Holiday data source saved. Refresh now to fetch its calendar.");
+  } catch (error) { notify(error.message, "error"); }
+});
+document.querySelector("#entry-start-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    state.strategySettings = await request("/api/strategy-settings", {
+      method: "POST",
+      body: JSON.stringify(formValues(form)),
+    });
+    form.elements.entry_start_time.value = state.strategySettings.entry_start_time;
+    notify(`Entries will be taken from ${state.strategySettings.entry_start_time} IST. Run the backtest again to apply it to saved sessions.`);
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+document.querySelector("#session-cutoff-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    state.strategySettings = await request("/api/strategy-settings", {
+      method: "POST",
+      body: JSON.stringify(formValues(form)),
+    });
+    await refreshAutomation();
+    notify(`Session cutoff saved: ${state.strategySettings.session_cutoff_time} IST.`);
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+document.querySelector("#restore-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const file = form.elements.backup.files[0];
+  if (!file) return;
+  if (file.size > 100_000_000) {
+    notify("Choose a backup file smaller than 100 MB.", "error");
+    return;
+  }
+  if (!window.confirm("Restore this backup? It will replace this app's saved sessions and settings. Dhan credentials will not be restored.")) return;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    await request("/api/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    await refreshAutomation();
+    await refreshIntegrationSettings();
+    await refreshStrategySettings();
+    document.querySelector("#session-date").value = state.automation.preferred_session_date;
+    await refreshDashboard();
+    state.home = state.dashboard;
+    renderHome();
+    form.reset();
+    notify("Backup restored. Reauthorize Dhan if this is a new machine.");
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+function showDhanConnection(profile) {
+  document.querySelector("#dhan-connection-status").textContent = profile.data_validity
+    ? `Connected · data valid to ${profile.data_validity}`
+    : "Connected · Data API active";
+}
+
+document.querySelector("#test-dhan").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const result = await request("/api/dhan/test", { method: "POST", body: "{}" });
+    showDhanConnection(result.profile);
+    await refreshAutomation();
+    notify("Saved Dhan credentials revalidated successfully.");
+  } catch (error) { notify(error.message, "error"); }
+  finally { button.disabled = false; }
+});
+document.querySelector("#revoke-dhan").addEventListener("click", async (event) => {
+  if (!window.confirm("Remove the saved Dhan credentials from this app?")) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await request("/api/dhan/credentials", { method: "DELETE" });
+    const form = document.querySelector("#dhan-form");
+    form.elements.client_id.value = "";
+    form.elements.pin.value = "";
+    form.elements.totp_secret.value = "";
+    form.elements.api_key.value = "";
+    form.elements.api_secret.value = "";
+    document.querySelector("#dhan-connection-status").textContent = "Not connected";
+    await refreshAutomation();
+    notify("Saved Dhan credentials revoked from local storage.");
+  } catch (error) { notify(error.message, "error"); }
+  finally { button.disabled = false; }
+});
+document.querySelector("#dhan-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  const values = formValues(form);
+  const usesBrowserConsent = !(values.pin && values.totp_secret) && !state.automation?.auto_authorization;
+  const authWindow = usesBrowserConsent ? window.open("about:blank", "_blank") : null;
+  if (authWindow) authWindow.opener = null;
+  button.disabled = true;
+  try {
+    const saved = await request("/api/dhan/credentials", {
+      method: "POST",
+      body: JSON.stringify(values),
+    });
+    form.elements.pin.value = "";
+    form.elements.totp_secret.value = "";
+    form.elements.api_key.value = "";
+    form.elements.api_secret.value = "";
+    if (saved.auto_authorization) {
+      if (authWindow) authWindow.close();
+      await refreshAutomation();
+      if (saved.authorized) notify("Dhan connected. The access token will renew automatically.");
+      else notify(saved.warning || "Credentials saved, but Dhan authorization failed.", "error");
+      return;
+    }
+    const result = await request("/api/dhan/auth/start", {
+      method: "POST",
+      body: "{}",
+    });
+    if (authWindow) authWindow.location.href = result.authorization_url;
+    else window.location.assign(result.authorization_url);
+    await refreshAutomation();
+    notify("Saved API credentials. Complete Dhan approval in the opened browser tab.");
+  } catch (error) {
+    if (authWindow) authWindow.close();
+    notify(error.message, "error");
+  }
+  finally { button.disabled = false; }
+});
+document.querySelector("#menu-toggle").addEventListener("click", (event) => {
+  const open = document.body.classList.toggle("nav-open");
+  event.currentTarget.setAttribute("aria-expanded", String(open));
+});
+document.querySelector(".main-area").addEventListener("click", () => {
+  document.body.classList.remove("nav-open");
+  document.querySelector("#menu-toggle").setAttribute("aria-expanded", "false");
+});
+let wasBuilding = false;
+window.setInterval(async () => {
+  if (!state.license?.active || document.hidden) return;
+  try {
+    await refreshAutomation();
+    const building = isBuilding();
+    if (wasBuilding && !building) {
+      await refreshDashboard();
+      await refreshHome();
+    }
+    wasBuilding = building;
+  } catch {
+    // The slower status poll below reports connection problems.
+  }
+}, 3000);
+window.setInterval(async () => {
+  try {
+    const license = await refreshLicenseStatus();
+    if (!license.active) return;
+    await refreshAutomation();
+    const session = state.automation.session_for_next;
+    const dashboardSession = state.dashboard?.trade_session;
+    if (session
+      && document.querySelector("#session-date").value === session.session_date
+      && dashboardSession?.status !== session.status) {
+      await refreshDashboard();
+    }
+  } catch (error) { notify(error.message, "error"); }
+}, 30000);
+window.setInterval(() => {
+  if (state.liveTest?.active
+    && document.querySelector("#view-backtest").classList.contains("active")
+    && !document.querySelector("#live-test-panel").hidden) {
+    refreshLiveTest().catch((error) => notify(error.message, "error"));
+  }
+}, 15000);
+window.setInterval(updateTopChips, 15000);
+window.setInterval(() => {
+  if (state.license?.active && !document.hidden) pollAlerts().catch(() => {});
+}, 20000);
+document.querySelector("#sync-holidays").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const result = await request("/api/holidays/sync", { method: "POST", body: "{}" });
+    notify(`Loaded ${result.count} holidays from ${result.source}.`);
+    await refreshDashboard();
+  } catch (error) { notify(error.message, "error"); }
+  finally { button.disabled = false; }
+});
+
+initializeApp();
