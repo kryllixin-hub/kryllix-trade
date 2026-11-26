@@ -27,9 +27,11 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   returns a clear error. Generation for a closed day rolls to the next trading
   day.
 - **Entries, re-entries and P&L.** The sell order rests at the entry level.
-  Each time price reaches it, a new entry is recorded and closes on its own
-  target or stop loss. Fills are at the planned levels (entry, target, stop
-  loss) with no slippage, so a gap through a level still books that level.
+  An entry requires price to cross the level after the configured start time;
+  being above the level by itself does not trigger a fill. Entries close on
+  their own target or stop loss. Fills are at the planned levels (entry,
+  target, stop loss) with no slippage, so a gap through a level still books
+  that level.
   After an exit, price must trade back below the entry level before another
   entry triggers. Open entries are closed at the session close (backtest) or
   marked to the live quote (live test). P&L is per lot, gross of fees; the
@@ -167,12 +169,13 @@ The **Live test · Today** tab tracks the current saved or previewed PUT/CALL
 setups using Dhan option quotes and 1-minute candles while the page is open. It
 starts only during market hours (9:15 AM–3:30 PM IST), refreshes once per
 minute while the page is open, and reports one-lot mark-to-
-market P&L. Entry/exit times are the first poll that observes a threshold
-crossing, so they can be up to one polling interval later than the exchange
-event. A failed candle request shows its Dhan endpoint and HTTP status while
-live quote and P&L refreshes continue. Use Backtest for a saved session after market
-close. It is a paper test only and never places
-orders.
+market P&L. Events use the matching 1-minute candle when available; otherwise
+fresh consecutive quotes can identify a crossing, but the previous candle
+close is not reused as a quote. Quote-only event times can be up to one poll
+interval later than the exchange event. A failed candle request shows its Dhan
+endpoint and HTTP status while live quote and P&L refreshes continue. Use
+Backtest for a saved session after market close. It is a paper test only and
+never places orders.
 
 ## Development
 

@@ -514,11 +514,39 @@ class StrategyTests(unittest.TestCase):
         )
 
         self.assertEqual(early["entry_time"], "2026-11-26T09:20:00+05:30")
-        self.assertEqual(late["entry_time"], "2026-11-26T09:31:00+05:30")
+        self.assertEqual(late["entry_time"], "2026-11-26T09:40:00+05:30")
         self.assertEqual(late["exit_reason"], "Target")
         self.assertEqual(late["pnl"], 1500)
         self.assertEqual(never["status"], "not_entered")
         self.assertEqual(never["entry_count"], 0)
+
+    def test_premium_already_above_entry_at_start_does_not_create_fill(self) -> None:
+        cases = [
+            (209.88, 367.29, 320.35, 323.95, 307.25, 313.05),
+            (199.35, 348.8625, 411.65, 425.5, 411.65, 425.35),
+        ]
+        for entry, stop, open_, high, low, close in cases:
+            with self.subTest(entry=entry):
+                result = app._simulate_short_option_intraday(
+                    [
+                        {
+                            "time": "2026-11-26T09:29:00+05:30",
+                            "open": open_, "high": high, "low": low, "close": close,
+                        },
+                        {
+                            "time": "2026-11-26T09:30:00+05:30",
+                            "open": open_, "high": high, "low": low, "close": close,
+                        },
+                    ],
+                    entry=entry,
+                    target=50,
+                    stop=stop,
+                    lot_size=65,
+                    entry_start=datetime_time(9, 30),
+                )
+                self.assertEqual(result["status"], "not_entered")
+                self.assertEqual(result["entry_count"], 0)
+                self.assertEqual(result["pnl"], 0)
 
     def test_entry_start_time_is_configurable_and_validated(self) -> None:
         with app.connect_db(self.db_path) as db:
@@ -564,6 +592,7 @@ class StrategyTests(unittest.TestCase):
 
     def test_stop_gap_through_books_the_planned_stop_level(self) -> None:
         candles = [
+            {"time": "2026-11-26T09:14:00+05:30", "open": 190, "high": 200, "low": 185, "close": 200},
             {"time": "2026-11-26T09:15:00+05:30", "open": 459.45, "high": 470, "low": 440, "close": 450},
             {"time": "2026-11-26T13:40:00+05:30", "open": 480, "high": 490, "low": 470, "close": 485},
         ]
@@ -577,6 +606,60 @@ class StrategyTests(unittest.TestCase):
         self.assertAlmostEqual(result["pnl"], -9915.75)
         self.assertEqual(result["entry_count"], 1)
         self.assertEqual(result["status"], "waiting")
+
+    def test_live_quote_without_current_candle_cannot_reuse_previous_close_for_entry(self) -> None:
+        previous_time = datetime(2026, 11, 19, 9, 29, tzinfo=app.IST)
+        current_time = datetime(2026, 11, 19, 9, 30, tzinfo=app.IST)
+        candles = [
+            {
+                "timestamp": int(previous_time.timestamp()),
+                "time": previous_time.isoformat(timespec="seconds"),
+                "open": 230,
+                "high": 240,
+                "low": 220,
+                "close": 230,
+                "volume": 10,
+            }
+        ]
+
+        with_quote = app._with_live_quote(candles, 190, current_time)
+        result = app._simulate_short_option_intraday(
+            with_quote,
+            entry=200,
+            target=50,
+            stop=350,
+            lot_size=10,
+            mark_price=190,
+            session_over=False,
+            entry_start=datetime_time(9, 30),
+        )
+
+        self.assertEqual(with_quote[-1]["open"], 190)
+        self.assertEqual(with_quote[-1]["high"], 190)
+        self.assertEqual(with_quote[-1]["low"], 190)
+        self.assertEqual(result["status"], "waiting")
+        self.assertEqual(result["entry_count"], 0)
+        self.assertEqual(result["pnl"], 0)
+
+    def test_consecutive_live_quotes_detect_an_entry_crossing(self) -> None:
+        current_time = datetime(2026, 11, 19, 9, 30, tzinfo=app.IST)
+        candle = app._with_live_quote(
+            [], 210, current_time, previous_price=190
+        )
+        result = app._simulate_short_option_intraday(
+            candle,
+            entry=200,
+            target=50,
+            stop=350,
+            lot_size=10,
+            mark_price=210,
+            session_over=False,
+            entry_start=datetime_time(9, 30),
+        )
+
+        self.assertEqual(result["entry_time"], "2026-11-19T09:30:00+05:30")
+        self.assertEqual(result["status"], "open")
+        self.assertEqual(result["pnl"], -100)
 
     def test_backtest_summary_counts_every_entry(self) -> None:
         def entry(pnl: float) -> dict:
@@ -745,6 +828,33 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(api.post.call_args.args[1]["interval"], 1)
         self.assertEqual(api.post.call_args.args[1]["toDate"], "2026-11-19 00:00:00")
 
+    def test_dhan_intraday_option_bars_exclude_out_of_session_candles(self) -> None:
+        api = MagicMock()
+        times = (9, 14), (9, 15), (15, 29), (15, 30)
+        api.post.return_value = {
+            "timestamp": [
+                int(datetime(2026, 11, 18, hour, minute, tzinfo=app.IST).timestamp())
+                for hour, minute in times
+            ],
+            "open": [100, 100, 100, 100],
+            "high": [101, 101, 101, 101],
+            "low": [99, 99, 99, 99],
+            "close": [100, 100, 100, 100],
+            "volume": [1, 1, 1, 1],
+        }
+
+        candles = app._dhan_intraday_option_bars(
+            api,
+            "option-security-id",
+            date(2026, 11, 18),
+            date(2026, 11, 18),
+        )
+
+        self.assertEqual(
+            [item["time"] for item in candles[date(2026, 11, 18)]],
+            ["2026-11-18T09:15:00+05:30", "2026-11-18T15:29:00+05:30"],
+        )
+
     def test_dhan_http_errors_include_endpoint_and_status(self) -> None:
         error = HTTPError(
             "https://api.dhan.co/v2/charts/intraday",
@@ -896,6 +1006,24 @@ class StrategyTests(unittest.TestCase):
                 """
                 INSERT INTO backtest_runs
                     (run_id, status, from_date, to_date, created_at, updated_at)
+                VALUES ('cached-run', 'complete', '2026-11-18', '2026-11-18',
+                        '2026-11-19T12:00:00+05:30', '2026-11-19T12:00:00+05:30')
+                """
+            )
+            cached_timestamp = int(datetime(2026, 11, 18, 9, 30, tzinfo=app.IST).timestamp())
+            db.executemany(
+                """
+                INSERT INTO backtest_candles
+                    (run_id, session_date, security_id, timestamp, open, high, low,
+                     close, volume)
+                VALUES ('cached-run', '2026-11-18', ?, ?, 230, 300, 50, 100, 500)
+                """,
+                [("put-id", cached_timestamp), ("call-id", cached_timestamp)],
+            )
+            db.execute(
+                """
+                INSERT INTO backtest_runs
+                    (run_id, status, from_date, to_date, created_at, updated_at)
                 VALUES ('test-run', 'running', '2026-11-18', '2026-11-18',
                         '2026-11-19T13:00:00+05:30', '2026-11-19T13:00:00+05:30')
                 """
@@ -906,23 +1034,7 @@ class StrategyTests(unittest.TestCase):
             patch.object(app, "DhanApi"),
             patch.object(app, "_load_profile"),
             patch.object(app, "_dhan_instrument_lot_sizes", return_value={"put-id": 50, "call-id": 50}),
-            patch.object(
-                app,
-                "_dhan_intraday_option_bars",
-                return_value={
-                    date(2026, 11, 18): [
-                        {
-                            "timestamp": int(datetime(2026, 11, 18, 9, 30, tzinfo=app.IST).timestamp()),
-                            "time": "2026-11-18T09:30:00+05:30",
-                            "open": 230,
-                            "high": 300,
-                            "low": 50,
-                            "close": 100,
-                            "volume": 500,
-                        }
-                    ]
-                },
-            ),
+            patch.object(app, "_dhan_intraday_option_bars", return_value={}),
         ):
             app._run_backtest_worker(
                 "test-run", self.db_path, date(2026, 11, 18), date(2026, 11, 18)
@@ -942,6 +1054,66 @@ class StrategyTests(unittest.TestCase):
             )
         self.assertEqual(len(chart["candles"]), 1)
         self.assertEqual(chart["candles"][0]["volume"], 500)
+
+    def test_completed_backtest_repairs_missing_candles_from_exact_saved_contract(self) -> None:
+        timestamp = int(datetime(2026, 11, 18, 9, 30, tzinfo=app.IST).timestamp())
+        trade = {
+            "session_date": "2026-11-18",
+            "option_type": "PUT",
+            "security_id": "put-id",
+            "entry": 200,
+            "target": 50,
+            "stop": 350,
+            "lot_size": 10,
+            "status": "missing_data",
+            "candles_count": 0,
+            "entries": [],
+            "pnl": None,
+            "pnl_points": None,
+        }
+        with app.connect_db(self.db_path) as db:
+            db.executemany(
+                """
+                INSERT INTO backtest_runs
+                    (run_id, status, from_date, to_date, created_at, updated_at, result_json)
+                VALUES (?, 'complete', '2026-11-18', '2026-11-18', 'old', 'old', '{}')
+                """,
+                [("cache-source",), ("empty-run",)],
+            )
+            db.execute(
+                """
+                INSERT INTO backtest_candles
+                    (run_id, session_date, security_id, timestamp, open, high, low,
+                     close, volume)
+                VALUES ('cache-source', '2026-11-18', 'put-id', ?, 210, 215, 190, 195, 25)
+                """,
+                (timestamp,),
+            )
+            db.execute(
+                """
+                UPDATE backtest_runs SET result_json = ?
+                WHERE run_id = 'empty-run'
+                """,
+                (
+                    json.dumps(
+                        {
+                            "summary": {"entry_start_time": "09:30"},
+                            "equity_curve": [],
+                            "trades": [trade],
+                        }
+                    ),
+                ),
+            )
+
+            repaired = app._backtest_run_payload(db, "empty-run")
+            chart = app._backtest_candles_payload(
+                db, "empty-run", "2026-11-18", "PUT"
+            )
+
+        self.assertEqual(repaired["result"]["trades"][0]["entry_time"], "2026-11-18T09:30:00+05:30")
+        self.assertEqual(repaired["result"]["trades"][0]["pnl"], 50)
+        self.assertEqual(repaired["result"]["trades"][0]["candles_count"], 1)
+        self.assertEqual(len(chart["candles"]), 1)
 
     def test_live_test_tracks_entry_and_target_with_dhan_quotes(self) -> None:
         legs = [
@@ -1079,8 +1251,8 @@ class StrategyTests(unittest.TestCase):
             "exit_price": None,
             "exit_time": None,
             "exit_reason": "",
-            "last_price": None,
-            "last_observed_at": None,
+            "last_price": 190,
+            "last_observed_at": "2026-11-19T13:29:00+05:30",
             "pnl": 0.0,
             "pnl_points": 0.0,
         }
@@ -1938,6 +2110,8 @@ class StrategyTests(unittest.TestCase):
 
         self.assertEqual(payload["status"], "not_started")
         self.assertFalse(payload["can_start"])
+        self.assertFalse(payload["market_open"])
+        self.assertEqual(payload["today"], "2026-11-19")
 
     def test_automatic_dhan_session_fetches_bars_chain_and_option_history(self) -> None:
         def epoch(day: int, minute: int = 0) -> int:

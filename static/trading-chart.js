@@ -83,13 +83,13 @@
     return [...byTime.values()].sort((a, b) => a.time - b.time);
   }
 
-  function snapTime(candles, target) {
-    let found = null;
+  function snapTime(candles, target, minutes) {
+    if (!Number.isFinite(target)) return null;
+    const duration = minutes * 60;
     for (const candle of candles) {
-      if (candle.time <= target) found = candle.time;
-      else break;
+      if (target >= candle.time && target < candle.time + duration) return candle.time;
     }
-    return found ?? candles[0]?.time ?? null;
+    return null;
   }
 
   function onThemeChange(callback) {
@@ -336,7 +336,7 @@
           : [];
       const many = entries.length > 1;
       for (const entry of entries) {
-        const entryTime = snapTime(this.data, toChartTime(entry.entry_time));
+        const entryTime = snapTime(this.data, toChartTime(entry.entry_time), this.timeframe);
         if (entryTime !== null) {
           markers.push({
             time: entryTime, position: "aboveBar", shape: "arrowDown", color: "#2962ff",
@@ -344,7 +344,7 @@
           });
         }
         if (entry.status === "closed" && entry.exit_time) {
-          const exitTime = snapTime(this.data, toChartTime(entry.exit_time));
+          const exitTime = snapTime(this.data, toChartTime(entry.exit_time), this.timeframe);
           if (exitTime !== null) {
             const profit = Number(entry.pnl) > 0;
             markers.push({

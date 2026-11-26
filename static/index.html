@@ -232,7 +232,7 @@
                 <input id="entry-start-time" name="entry_start_time" type="time" min="09:15" max="15:29" required>
                 <button class="primary-button" type="submit">Save entry time</button>
               </div>
-              <p class="form-help">Default 09:30. Choose a time from 09:15 to 15:29. Price moves before this time are ignored for entries: a setup whose entry level was touched earlier is entered at the first candle at or after this time that reaches the level. The setting applies to the Backtest, the Live test, and desktop alerts.</p>
+              <p class="form-help">Default 09:30. Choose a time from 09:15 to 15:29. Entries require price to cross the entry level after this time; if price is already above the level, no entry is assumed until it crosses back through. The setting applies to the Backtest, the Live test, and desktop alerts.</p>
             </form>
           </article>
           <article class="panel">
@@ -242,7 +242,7 @@
           <article class="panel">
             <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-target"/></svg></span><div><h2>Trade management</h2><p>How backtests and live tests treat each entry.</p></div></div></div>
             <ul class="rule-list">
-              <li>The sell order rests at the entry level and becomes active at the configured entry start time (default 09:30 IST); each time price reaches it after that, a new entry is recorded.</li>
+              <li>The sell order becomes active at the configured entry start time (default 09:30 IST); a new entry is recorded only when price crosses the entry level, including a gap up from below.</li>
               <li>Every entry closes on its own target or stop loss (stop loss first if one candle touches both).</li>
               <li>After an exit, price must trade back below the entry level before the next entry can trigger.</li>
               <li>Open entries are closed at the last price when the session ends. P&amp;L is one lot, gross of fees and taxes.</li>
@@ -320,7 +320,7 @@
             </article>
             <div class="kpi-strip" id="live-test-metrics"></div>
             <div class="terminal">
-              <article class="panel terminal-chart">
+              <article class="panel terminal-chart" id="live-candle-panel">
                 <div class="terminal-head">
                   <div><h2 id="live-chart-title">Today's option chart</h2><p id="live-chart-subtitle">Start the paper test to load 1-minute candles.</p></div>
                   <span class="outcome-badge" id="live-chart-status">Not started</span>
@@ -339,7 +339,7 @@
                 <div class="alert-list" id="live-alerts"><p class="empty-state compact">No alerts yet today.</p></div>
               </aside>
             </div>
-            <article class="panel">
+            <article class="panel" id="live-pnl-panel">
               <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-chart"/></svg></span><div><h2>Today's P&amp;L</h2><p>Minute-by-minute, one lot per leg, gross before charges — rebuilt from the 9:15 open.</p></div></div></div>
               <div class="pnl-host" id="live-test-chart"></div>
             </article>

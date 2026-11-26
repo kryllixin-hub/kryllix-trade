@@ -723,42 +723,72 @@ function exportTradesCsv() {
 /* ───────── Live test ───────── */
 
 function renderLiveTest(test) {
-  state.liveTest = test;
+  const marketOpen = test.market_open === true;
+  const sessionIsToday = test.session_date === test.today;
+  const showLiveData = marketOpen && sessionIsToday;
+  state.liveTest = showLiveData ? test : {
+    ...test,
+    legs: [],
+    snapshots: [],
+    pnl_series: [],
+    alerts: [],
+    candles: {},
+  };
   const warning = document.querySelector("#live-test-chart-warning");
-  const problem = test.refresh_error || test.monitor_error
+  const problem = showLiveData && (test.refresh_error || test.monitor_error
     || (test.chart_error
       ? `Live quotes and P&L can continue, but the contract chart could not refresh: ${test.chart_error}`
-      : "");
+      : ""));
   warning.hidden = !problem;
-  warning.textContent = problem;
-  const label = test.status === "running" ? "Running"
+  warning.textContent = problem || "";
+  const label = !marketOpen ? "Market closed"
+    : !sessionIsToday ? "Not started"
+      : test.status === "running" ? "Running"
     : test.status === "complete" ? "Complete"
       : test.status === "stopped" ? "Stopped"
         : test.can_start === false ? "Market closed" : "Not started";
   setText("#live-test-status", label);
-  document.querySelector("#live-test-state").className = `live-state ${test.status === "running" ? "running" : ""}`;
-  document.querySelector("#live-tab-dot").hidden = test.status !== "running";
+  document.querySelector("#live-test-state").className = `live-state ${showLiveData && test.status === "running" ? "running" : ""}`;
+  document.querySelector("#live-tab-dot").hidden = !(showLiveData && test.status === "running");
   document.querySelector("#start-live-test").disabled =
-    test.status === "running" || test.can_start === false;
-  document.querySelector("#stop-live-test").disabled = test.status !== "running";
+    (showLiveData && test.status === "running") || test.can_start === false;
+  document.querySelector("#stop-live-test").disabled =
+    !(showLiveData && test.status === "running");
   setText("#live-chart-status", label);
-  if (test.entry_start_time) {
+  if (showLiveData && test.entry_start_time) {
     setText("#live-test-note", `Monitoring starts by itself during market hours once today's session exists and replays the day from the open. Entries are taken from ${test.entry_start_time} IST (change it under Strategy rules). Desktop alerts fire on entry, target and stop loss.`);
+  } else if (!marketOpen) {
+    setText("#live-test-note", "Live test data and charts are available only during NSE market hours (9:15 AM–3:30 PM IST).");
+  } else if (!sessionIsToday) {
+    setText("#live-test-note", "Today's live test data will appear once today's paper test starts.");
   }
   renderLiveAlerts();
-  if (!chartsAvailable()) return;
+  document.querySelector("#live-candle-panel").hidden = !showLiveData;
+  document.querySelector("#live-pnl-panel").hidden = !showLiveData;
 
-  if (!test.legs?.length) {
+  if (!showLiveData || !test.legs?.length) {
     document.querySelector("#live-test-metrics").replaceChildren();
     document.querySelector("#live-test-details").replaceChildren();
     document.querySelector("#live-entries-block").hidden = true;
-    document.querySelector("#live-test-legs").innerHTML = '<p class="empty-state">No paper test is active.</p>';
+    document.querySelector("#live-test-legs").innerHTML = `<p class="empty-state">${!marketOpen ? "Live test data is hidden outside market hours." : "No paper test is active for today."}</p>`;
     setText("#live-chart-title", "Today's option chart");
-    setText("#live-chart-subtitle", "Monitoring starts automatically once today's session exists.");
-    chart("live").setTrade([], null, { title: "", emptyMessage: "Start today's paper test to load 1-minute candles." });
-    chart("livePnl").setPoints([], "Start today's paper test to see live P&L.");
+    setText("#live-chart-subtitle", !marketOpen
+      ? "Charts are available only during market hours."
+      : "Today's chart will load when today's paper test starts.");
+    if (chartsAvailable()) {
+      chart("live").setTrade([], null, {
+        title: "",
+        emptyMessage: !marketOpen
+          ? "Live-test charts are available only during market hours."
+          : "Start today's paper test to load 1-minute candles.",
+      });
+      chart("livePnl").setPoints([], !marketOpen
+        ? "Live-test P&L is available only during market hours."
+        : "Start today's paper test to see live P&L.");
+    }
     return;
   }
+  if (!chartsAvailable()) return;
   const totalPnl = test.legs.reduce((sum, leg) => sum + Number(leg.pnl || 0), 0);
   const entryTotal = test.legs.reduce((sum, leg) => sum + entriesOf(leg).length, 0);
   document.querySelector("#live-test-metrics").innerHTML = [

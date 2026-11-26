@@ -2236,6 +2236,8 @@ def _dhan_intraday_option_bars(
                 raise DhanApiError("Dhan intraday option data has an invalid OHLC range.")
             if not start <= local_time.date() <= end:
                 continue
+            if not datetime_time(9, 15) <= local_time.time() < datetime_time(15, 30):
+                continue
             candle = {
                 "timestamp": int(local_time.timestamp()),
                 "time": local_time.isoformat(timespec="seconds"),
@@ -2335,16 +2337,19 @@ def _simulate_short_option_intraday(
     Fills happen at the planned levels from the strategy workbook (entry, target,
     stop loss) with no slippage, so a gap through a level still books that level.
     The sell order rests at `entry` but is only active from `entry_start` (IST); candles
-    before that time can never trigger an entry. Every time price reaches the entry
-    level a new position is recorded; each position closes on its own target or stop
-    loss (stop first when a candle could have hit both). After an exit, price must
-    trade back below `entry` before the next entry can trigger, so each re-entry is a
-    genuine new cross.
+    before that time can never trigger an entry. An entry requires the candle range to
+    cross the level, or a gap from below the level to an open above it. Each position
+    closes on its own target or stop loss (stop first when a candle could have hit
+    both). After an exit, price must trade back below `entry` before the next entry
+    can trigger, so each re-entry is a genuine new cross.
     """
     entries: list[dict[str, Any]] = []
     position: dict[str, Any] | None = None
     armed = True
+    previous_candle: dict[str, Any] | None = None
     for candle in candles:
+        prior_candle = previous_candle
+        previous_candle = candle
         can_target = True
         if position is None:
             if (
@@ -2356,7 +2361,13 @@ def _simulate_short_option_intraday(
                 if candle["low"] < entry:
                     armed = True
                 continue
-            if candle["high"] < entry:
+            crossed_entry = candle["low"] <= entry <= candle["high"]
+            gapped_above_entry = (
+                prior_candle is not None
+                and prior_candle["close"] < entry
+                and candle["open"] >= entry
+            )
+            if not crossed_entry and not gapped_above_entry:
                 continue
             position = _entry_record(len(entries) + 1, candle["time"], entry, lot_size)
             entries.append(position)
@@ -2504,6 +2515,58 @@ def _summarize_backtest(trades: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _cached_backtest_candles(
+    db: sqlite3.Connection,
+    run_id: str,
+    session_day: date,
+    security_id: str,
+) -> list[dict[str, Any]]:
+    cached_run = db.execute(
+        """
+        SELECT candles.run_id
+        FROM backtest_candles AS candles
+        JOIN backtest_runs AS runs ON runs.run_id = candles.run_id
+        WHERE candles.run_id != ? AND candles.session_date = ?
+          AND candles.security_id = ? AND runs.status = 'complete'
+        GROUP BY candles.run_id
+        ORDER BY MAX(runs.updated_at) DESC
+        LIMIT 1
+        """,
+        (run_id, session_day.isoformat(), security_id),
+    ).fetchone()
+    if cached_run is None:
+        return []
+
+    candles = []
+    for row in db.execute(
+        """
+        SELECT timestamp, open, high, low, close, volume
+        FROM backtest_candles
+        WHERE run_id = ? AND session_date = ? AND security_id = ?
+        ORDER BY timestamp
+        """,
+        (cached_run["run_id"], session_day.isoformat(), security_id),
+    ):
+        local_time = datetime.fromtimestamp(row["timestamp"], timezone.utc).astimezone(IST)
+        if (
+            local_time.date() != session_day
+            or not datetime_time(9, 15) <= local_time.time() < datetime_time(15, 30)
+        ):
+            continue
+        candles.append(
+            {
+                "timestamp": row["timestamp"],
+                "time": local_time.isoformat(timespec="seconds"),
+                "open": row["open"],
+                "high": row["high"],
+                "low": row["low"],
+                "close": row["close"],
+                "volume": row["volume"],
+            }
+        )
+    return candles
+
+
 def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> None:
     now = datetime.now(IST).isoformat(timespec="seconds")
     try:
@@ -2543,6 +2606,13 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
             candles_by_security[security_id] = contract_candles
             with connect_db(path) as db:
                 for session_day in contract_dates:
+                    day_candles = contract_candles.get(session_day, [])
+                    if not day_candles:
+                        day_candles = _cached_backtest_candles(
+                            db, run_id, session_day, security_id
+                        )
+                        if day_candles:
+                            contract_candles[session_day] = day_candles
                     db.executemany(
                         """
                         INSERT OR REPLACE INTO backtest_candles
@@ -2562,7 +2632,7 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
                                 candle["close"],
                                 candle["volume"],
                             )
-                            for candle in contract_candles.get(session_day, [])
+                            for candle in day_candles
                         ],
                     )
                 db.execute(
@@ -2638,7 +2708,64 @@ def _backtest_run_payload(db: sqlite3.Connection, run_id: str) -> dict[str, Any]
     if row is None:
         return None
     result = dict(row)
-    result["result"] = json.loads(result.pop("result_json"))
+    run_result = json.loads(result.pop("result_json"))
+    if result["status"] == "complete":
+        entry_start_value = run_result.get("summary", {}).get("entry_start_time")
+        entry_start = _parse_entry_start(
+            entry_start_value or _read_strategy_settings(db)["entry_start_time"]
+        )
+        repaired = False
+        for trade in run_result.get("trades", []):
+            if trade.get("status") != "missing_data" or trade.get("candles_count") != 0:
+                continue
+            session_day = date.fromisoformat(trade["session_date"])
+            candles = _cached_backtest_candles(
+                db, run_id, session_day, trade["security_id"]
+            )
+            if not candles:
+                continue
+            db.executemany(
+                """
+                INSERT OR REPLACE INTO backtest_candles
+                    (run_id, session_date, security_id, timestamp, open, high, low,
+                     close, volume)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        run_id,
+                        session_day.isoformat(),
+                        trade["security_id"],
+                        candle["timestamp"],
+                        candle["open"],
+                        candle["high"],
+                        candle["low"],
+                        candle["close"],
+                        candle["volume"],
+                    )
+                    for candle in candles
+                ],
+            )
+            trade.update(
+                _simulate_short_option_intraday(
+                    candles,
+                    entry=trade["entry"],
+                    target=trade["target"],
+                    stop=trade["stop"],
+                    lot_size=trade["lot_size"],
+                    entry_start=entry_start,
+                )
+            )
+            trade["candles_count"] = len(candles)
+            repaired = True
+        if repaired:
+            run_result = _summarize_backtest(run_result["trades"])
+            run_result["summary"]["entry_start_time"] = entry_start.strftime("%H:%M")
+            db.execute(
+                "UPDATE backtest_runs SET result_json = ? WHERE run_id = ?",
+                (json.dumps(run_result), run_id),
+            )
+    result["result"] = run_result
     return result
 
 
@@ -3021,6 +3148,9 @@ def _live_test_can_start(now: datetime | None = None) -> bool:
 
 
 def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
+    current = datetime.now(IST)
+    market_open = _live_test_can_start(current)
+    today = current.date().isoformat()
     row = db.execute(
         "SELECT session_date, status, created_at, updated_at, legs_json FROM live_tests WHERE test_id = 1"
     ).fetchone()
@@ -3028,7 +3158,9 @@ def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
         return {
             "active": False,
             "status": "not_started",
-            "can_start": _live_test_can_start(),
+            "can_start": market_open,
+            "market_open": market_open,
+            "today": today,
             "legs": [],
             "snapshots": [],
             "pnl_series": [],
@@ -3080,7 +3212,12 @@ def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
         "active": row["status"] == "running",
         "session_date": row["session_date"],
         "status": row["status"],
-        "can_start": row["status"] != "running" and _live_test_can_start(),
+        "can_start": (
+            (row["status"] != "running" or row["session_date"] != today)
+            and market_open
+        ),
+        "market_open": market_open,
+        "today": today,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "legs": legs,
@@ -3210,9 +3347,13 @@ def _live_quote(chain: dict[str, Any], leg: dict[str, Any]) -> float:
 
 
 def _with_live_quote(
-    candles: list[dict[str, Any]], price: float, current: datetime
+    candles: list[dict[str, Any]],
+    price: float,
+    current: datetime,
+    *,
+    previous_price: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Fold the latest quote into the minute candle it belongs to."""
+    """Fold the latest quote into its candle without reusing a stale candle close."""
     minute = current.replace(second=0, microsecond=0)
     minute_ts = int(minute.timestamp())
     if candles and candles[-1]["timestamp"] >= minute_ts:
@@ -3221,15 +3362,15 @@ def _with_live_quote(
         last["low"] = min(last["low"], price)
         last["close"] = price
         return [*candles[:-1], last]
-    previous = candles[-1]["close"] if candles else price
+    open_price = previous_price if previous_price is not None else price
     return [
         *candles,
         {
             "timestamp": minute_ts,
             "time": minute.isoformat(timespec="seconds"),
-            "open": previous,
-            "high": max(previous, price),
-            "low": min(previous, price),
+            "open": open_price,
+            "high": max(open_price, price),
+            "low": min(open_price, price),
             "close": price,
             "volume": 0,
         },
@@ -3390,11 +3531,20 @@ def _refresh_live_test_locked(
     total_pnl = 0.0
     prices = []
     for leg in legs:
+        previous_price = None
+        previous_observed_at = leg.get("last_observed_at")
+        if previous_observed_at and leg.get("last_price") is not None:
+            previous_observed = datetime.fromisoformat(previous_observed_at).astimezone(IST)
+            quote_age = (current - previous_observed).total_seconds()
+            if 0 < quote_age <= 120:
+                previous_price = float(leg["last_price"])
         price = _live_quote(chains[leg["expiry"]], leg)
         leg["last_price"] = price
         leg["last_observed_at"] = now
         candles = live_candles[leg["security_id"]]
-        simulated = candles if market_closed else _with_live_quote(candles, price, current)
+        simulated = candles if market_closed else _with_live_quote(
+            candles, price, current, previous_price=previous_price
+        )
         _apply_simulation(
             leg,
             _simulate_short_option_intraday(
