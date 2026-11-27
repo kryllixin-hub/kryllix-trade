@@ -27,6 +27,8 @@ import uuid
 import urllib.error
 import urllib.request
 import webbrowser
+import zipfile
+import zlib
 from http.cookiejar import CookieJar
 import ctypes
 try:  # only needed for the Windows-specific code paths below
@@ -830,7 +832,7 @@ def _parse_entry_start(value: Any) -> datetime_time:
     return start
 
 
-def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, str]:
+def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, Any]:
     stored = {
         row["key"]: json.loads(row["value"])
         for row in db.execute(
@@ -846,13 +848,15 @@ def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, str]:
     return {
         "session_cutoff_time": cutoff.strftime("%H:%M"),
         "entry_start_time": entry_start.strftime("%H:%M"),
+        "auto_generate_session": stored.get("auto_generate_session", True) is not False,
+        "auto_save_session": stored.get("auto_save_session", False) is True,
     }
 
 
 def update_strategy_settings(
     db: sqlite3.Connection, payload: dict[str, Any]
-) -> dict[str, str]:
-    updates: dict[str, str] = {}
+) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
     if "session_cutoff_time" in payload:
         updates["session_cutoff_time"] = _parse_session_cutoff(
             payload["session_cutoff_time"]
@@ -861,6 +865,11 @@ def update_strategy_settings(
         updates["entry_start_time"] = _parse_entry_start(
             payload["entry_start_time"]
         ).strftime("%H:%M")
+    for key in ("auto_generate_session", "auto_save_session"):
+        if key in payload:
+            if not isinstance(payload[key], bool):
+                raise RequestError("Automatic session settings must be on or off.")
+            updates[key] = payload[key]
     if not updates:
         raise RequestError("Choose a strategy setting to save.")
     for key, value in updates.items():
@@ -3381,17 +3390,31 @@ def _persist_market_entries(
         )
 
 
+MARKET_ENTRIES_FINALISED: dict[str, str] = {}
+
+
 def _market_entries_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
-    """Keeps the saved entries current during market hours, even with no page open."""
+    """Background trigger check: saves entry, target and stop-loss outcomes to the database.
+
+    During market hours it runs every minute. Outside them it runs once per day, so a
+    session that ended while the app was off (or after the last in-hours run) is still
+    settled in the table the next time the app is running, with no page open.
+    """
     current = (now or datetime.now(IST)).astimezone(IST)
-    if not datetime_time(9, 15) <= current.time() < datetime_time(15, 45):
-        return
-    with connect_db(path) as db:
-        if not _calendar_status(db, current.date())["is_trading_day"]:
+    in_hours = datetime_time(9, 15) <= current.time() < datetime_time(15, 45)
+    if in_hours:
+        with connect_db(path) as db:
+            if not _calendar_status(db, current.date())["is_trading_day"]:
+                return
+    else:
+        key = str(path.expanduser().resolve())
+        if MARKET_ENTRIES_FINALISED.get(key) == current.date().isoformat():
             return
     _market_holdings_payload(
         path, HOLDINGS_DEFAULT_LOOKBACK_DAYS, current, live_quotes=False
     )
+    if not in_hours:
+        MARKET_ENTRIES_FINALISED[str(path.expanduser().resolve())] = current.date().isoformat()
 
 
 def _market_report_payload(
@@ -3450,6 +3473,476 @@ def _market_report_payload(
         },
         "last_updated": max((row["updated_at"] for row in rows), default=None),
     }
+
+
+REPORT_OUTCOME_LABELS = {
+    "open": "Open", "target": "Target", "stop_loss": "Stop loss", "expired": "Expired",
+}
+REPORT_FILTERS = {"all", *REPORT_OUTCOME_LABELS}
+
+
+def _report_export_data(
+    db: sqlite3.Connection,
+    from_date: str | None,
+    to_date: str | None,
+    outcome: str = "all",
+) -> dict[str, Any]:
+    """The saved report restricted to one outcome, with totals recomputed for it."""
+    if outcome not in REPORT_FILTERS:
+        raise RequestError("Choose a valid outcome filter.")
+    report = _market_report_payload(db, from_date, to_date)
+    entries = [row for row in report["entries"] if outcome in ("all", row["outcome"])]
+    closed = [row for row in entries if row["outcome"] != "open"]
+    wins = [row for row in closed if row["pnl"] > 0]
+    return {
+        "entries": entries,
+        "daily": report["daily"] if outcome == "all" else _daily_totals(entries),
+        "summary": {
+            "entries": len(entries),
+            "open": len(entries) - len(closed),
+            "closed": len(closed),
+            "win_rate": round(len(wins) / len(closed) * 100, 1) if closed else None,
+            "realized_pnl": round(sum(row["pnl"] for row in closed), 2),
+            "open_pnl": round(sum(row["pnl"] for row in entries if row["outcome"] == "open"), 2),
+            "total_pnl": round(sum(row["pnl"] for row in entries), 2),
+            "total_points": round(sum(row["pnl_points"] for row in entries), 2),
+        },
+        "from": from_date or "", "to": to_date or "", "outcome": outcome,
+    }
+
+
+def _daily_totals(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    days: dict[str, dict[str, Any]] = {}
+    keys = {"open": "open", "target": "targets", "stop_loss": "stop_losses", "expired": "expired"}
+    for row in entries:
+        day = days.setdefault(
+            row["session_date"],
+            {"session_date": row["session_date"], "entries": 0, "open": 0, "targets": 0,
+             "stop_losses": 0, "expired": 0, "pnl_points": 0.0, "pnl": 0.0},
+        )
+        day["entries"] += 1
+        day[keys[row["outcome"]]] += 1
+        day["pnl_points"] = round(day["pnl_points"] + row["pnl_points"], 2)
+        day["pnl"] = round(day["pnl"] + row["pnl"], 2)
+    return sorted(days.values(), key=lambda item: item["session_date"], reverse=True)
+
+
+def _report_stamp(value: str | None, *, iso: bool = False) -> str:
+    if not value:
+        return ""
+    moment = datetime.fromisoformat(value)
+    return moment.strftime("%Y-%m-%d %H:%M" if iso else "%d %b %H:%M")
+
+
+def _report_contract(row: dict[str, Any]) -> str:
+    return _contract_label(row)
+
+
+def _xml_text(value: Any) -> str:
+    return html.escape(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(value)), quote=False)
+
+
+def _xlsx_column(index: int) -> str:
+    name = ""
+    index += 1
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        name = chr(65 + remainder) + name
+    return name
+
+
+# Cell style ids defined in _build_xlsx: 0 text, 1 header, 2 number, 3 integer, 4 money, 5 total label.
+def _xlsx_sheet(
+    headers: list[str],
+    rows: list[list[Any]],
+    styles: list[int],
+    widths: list[int],
+    totals: dict[int, float] | None = None,
+) -> str:
+    def cell(column: int, row_number: int, value: Any, style: int) -> str:
+        reference = f"{_xlsx_column(column)}{row_number}"
+        if value is None or value == "":
+            return f'<c r="{reference}" s="{style}"/>'
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return f'<c r="{reference}" s="{style}"><v>{value!r}</v></c>'
+        return f'<c r="{reference}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{_xml_text(value)}</t></is></c>'
+
+    body = ['<row r="1">' + "".join(cell(i, 1, name, 1) for i, name in enumerate(headers)) + "</row>"]
+    for number, values in enumerate(rows, start=2):
+        body.append(
+            f'<row r="{number}">'
+            + "".join(cell(i, number, value, styles[i]) for i, value in enumerate(values))
+            + "</row>"
+        )
+    last = len(rows) + 1
+    if totals is not None and rows:
+        total_row = last + 1
+        cells = [cell(0, total_row, f"Total · {len(rows)} entries", 5)]
+        cells += [cell(i, total_row, "", 5) for i in range(1, len(headers))]
+        for column, value in totals.items():
+            letter = _xlsx_column(column)
+            cells[column] = (
+                f'<c r="{letter}{total_row}" s="6"><f>SUM({letter}2:{letter}{last})</f>'
+                f"<v>{round(value, 2)!r}</v></c>"
+            )
+        body.append(f'<row r="{total_row}">{"".join(cells)}</row>')
+    columns = "".join(
+        f'<col min="{i + 1}" max="{i + 1}" width="{width}" customWidth="1"/>'
+        for i, width in enumerate(widths)
+    )
+    filter_ref = f"A1:{_xlsx_column(len(headers) - 1)}{max(last, 1)}"
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
+        'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+        f"<cols>{columns}</cols><sheetData>{''.join(body)}</sheetData>"
+        f'<autoFilter ref="{filter_ref}"/></worksheet>'
+    )
+
+
+def _build_xlsx(data: dict[str, Any]) -> bytes:
+    entry_headers = [
+        "Session", "Side", "Contract", "Expiry", "Strike", "Lot size", "Entry time",
+        "Entry price", "Target", "Stop loss", "Type", "Exit time", "Exit price",
+        "Last price", "Points", "P&L (INR)", "Days held",
+    ]
+    entry_styles = [0, 0, 0, 0, 2, 3, 0, 2, 2, 2, 0, 0, 2, 2, 2, 4, 3]
+    entry_rows = [
+        [
+            row["session_date"], row["option_type"], _report_contract(row), row["expiry"],
+            row["strike"], row["lot_size"], _report_stamp(row["entry_time"], iso=True),
+            row["entry_price"], row["target"], row["stop"],
+            REPORT_OUTCOME_LABELS[row["outcome"]], _report_stamp(row["exit_time"], iso=True),
+            row["exit_price"], row["last_price"], row["pnl_points"], row["pnl"], row["days_held"],
+        ]
+        for row in data["entries"]
+    ]
+    daily_headers = ["Session", "Entries", "Open", "Target", "Stop loss", "Expired", "Points", "P&L (INR)"]
+    daily_rows = [
+        [d["session_date"], d["entries"], d["open"], d["targets"], d["stop_losses"],
+         d["expired"], d["pnl_points"], d["pnl"]]
+        for d in data["daily"]
+    ]
+    summary = data["summary"]
+    summary_rows = [
+        ["From", data["from"] or "All saved"], ["To", data["to"] or "All saved"],
+        ["Outcome filter", REPORT_OUTCOME_LABELS.get(data["outcome"], "All")],
+        ["Entries", summary["entries"]], ["Open", summary["open"]], ["Closed", summary["closed"]],
+        ["Win rate (%)", summary["win_rate"]], ["Realised P&L (INR)", summary["realized_pnl"]],
+        ["Open P&L (INR)", summary["open_pnl"]], ["Total P&L (INR)", summary["total_pnl"]],
+        ["Total points", summary["total_points"]],
+        ["Basis", "One lot per entry, gross before charges; first entry per PUT/CALL per session."],
+    ]
+    sheets = [
+        ("Entries", _xlsx_sheet(entry_headers, entry_rows, entry_styles,
+                                [12, 7, 24, 12, 9, 9, 17, 11, 9, 10, 11, 17, 11, 11, 9, 13, 10],
+                                {14: summary["total_points"], 15: sum(r["pnl"] for r in data["entries"])})),
+        ("Day by day", _xlsx_sheet(daily_headers, daily_rows, [0, 3, 3, 3, 3, 3, 2, 4],
+                                   [12, 9, 7, 8, 10, 9, 10, 13])),
+        ("Summary", _xlsx_sheet(["Item", "Value"], summary_rows, [0, 0], [22, 60])),
+    ]
+    count = len(sheets)
+    last_entry_row = max(len(entry_rows) + 1, 1)
+    parts = {
+        "[Content_Types].xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            + "".join(
+                f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                for i in range(1, count + 1)
+            )
+            + "</Types>"
+        ),
+        "_rels/.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            "</Relationships>"
+        ),
+        "xl/workbook.xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+            + "".join(
+                f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>'
+                for i, (name, _) in enumerate(sheets, start=1)
+            )
+            + "</sheets><definedNames>"
+            f'<definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Entries!$A$1:$Q${last_entry_row}</definedName>'
+            "</definedNames></workbook>"
+        ),
+        "xl/_rels/workbook.xml.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(
+                f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                for i in range(1, count + 1)
+            )
+            + f'<Relationship Id="rId{count + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+            "</Relationships>"
+        ),
+        "xl/styles.xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00;[Red]\\-#,##0.00"/></numFmts>'
+            '<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="4"><fill><patternFill patternType="none"/></fill>'
+            '<fill><patternFill patternType="gray125"/></fill>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FF1F4E79"/><bgColor indexed="64"/></patternFill></fill>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFEAF1F8"/><bgColor indexed="64"/></patternFill></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="7">'
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+            '<xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+            '<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+            '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+            '<xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+            '<xf numFmtId="164" fontId="2" fillId="3" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1"/>'
+            "</cellXfs>"
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'
+        ),
+    }
+    for index, (_, xml) in enumerate(sheets, start=1):
+        parts[f"xl/worksheets/sheet{index}.xml"] = xml
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+# Helvetica advance widths (per 1000 em) for the characters a report actually uses.
+_PDF_WIDTHS = {**{c: 556 for c in "0123456789"}, ".": 278, ",": 278, "-": 333, "+": 584,
+               " ": 278, ":": 278, "/": 278, "(": 333, ")": 333, "%": 889, "&": 667}
+
+
+def _pdf_text_width(text: str, size: float, bold: bool = False) -> float:
+    total = sum(_PDF_WIDTHS.get(char, 600 if char.isupper() else 520) for char in text)
+    return total * size / 1000 * (1.06 if bold else 1)
+
+
+def _pdf_clip(text: str, width: float, size: float, bold: bool = False) -> str:
+    if _pdf_text_width(text, size, bold) <= width:
+        return text
+    while text and _pdf_text_width(text + "...", size, bold) > width:
+        text = text[:-1]
+    return text + "..."
+
+
+class _SimplePdf:
+    """A tiny PDF writer (Helvetica text, rules and fills) so exports need no library."""
+
+    WIDTH, HEIGHT = 842, 595  # A4 landscape in points
+
+    def __init__(self) -> None:
+        self.pages: list[list[str]] = []
+
+    def add_page(self) -> None:
+        self.pages.append([])
+
+    def fill(self, x: float, top: float, width: float, height: float, rgb: tuple[float, float, float]) -> None:
+        self.pages[-1].append(
+            f"{rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg {x:.2f} {self.HEIGHT - top - height:.2f} "
+            f"{width:.2f} {height:.2f} re f"
+        )
+
+    def rule(self, x1: float, x2: float, top: float, rgb: tuple[float, float, float] = (0.8, 0.8, 0.8)) -> None:
+        y = self.HEIGHT - top
+        self.pages[-1].append(
+            f"{rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} RG 0.5 w {x1:.2f} {y:.2f} m {x2:.2f} {y:.2f} l S"
+        )
+
+    def text(
+        self, x: float, baseline: float, text: str, size: float = 8, *, bold: bool = False,
+        rgb: tuple[float, float, float] = (0.1, 0.1, 0.1), right: bool = False,
+    ) -> None:
+        if right:
+            x -= _pdf_text_width(text, size, bold)
+        data = text.encode("cp1252", "replace").decode("latin-1")
+        data = re.sub(r"[\x00-\x1f]", " ", data).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        self.pages[-1].append(
+            f"BT /{'F2' if bold else 'F1'} {size:g} Tf {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg "
+            f"{x:.2f} {self.HEIGHT - baseline:.2f} Td ({data}) Tj ET"
+        )
+
+    def render(self, footer: str) -> bytes:
+        total = len(self.pages)
+        out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets: dict[int, int] = {}
+
+        def add(number: int, body: bytes) -> None:
+            offsets[number] = len(out)
+            out.extend(f"{number} 0 obj\n".encode() + body + b"\nendobj\n")
+
+        page_ids = [5 + 2 * i for i in range(total)]
+        add(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+        kids = " ".join(f"{number} 0 R" for number in page_ids)
+        add(2, f"<< /Type /Pages /Kids [{kids}] /Count {total} >>".encode())
+        for number, name in ((3, "Helvetica"), (4, "Helvetica-Bold")):
+            add(number, f"<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>".encode())
+        for index, operations in enumerate(self.pages):
+            self.pages_footer(operations, f"{footer}  ·  Page {index + 1} of {total}")
+            stream = zlib.compress("\n".join(operations).encode("latin-1"))
+            page_number = page_ids[index]
+            add(
+                page_number,
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {self.WIDTH} {self.HEIGHT}] "
+                f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {page_number + 1} 0 R >>".encode(),
+            )
+            add(
+                page_number + 1,
+                f"<< /Length {len(stream)} /Filter /FlateDecode >>\nstream\n".encode()
+                + stream + b"\nendstream",
+            )
+        size = max(offsets) + 1
+        xref = len(out)
+        out.extend(f"xref\n0 {size}\n0000000000 65535 f \n".encode())
+        for number in range(1, size):
+            out.extend(f"{offsets[number]:010d} 00000 n \n".encode())
+        out.extend(f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+        return bytes(out)
+
+    def pages_footer(self, operations: list[str], text: str) -> None:
+        data = text.encode("cp1252", "replace").decode("latin-1").replace("\\", "\\\\")
+        data = data.replace("(", "\\(").replace(")", "\\)")
+        operations.append(
+            f"BT /F1 7 Tf 0.45 0.45 0.45 rg 28 18 Td ({data}) Tj ET"
+        )
+
+
+def _build_pdf(data: dict[str, Any]) -> bytes:
+    pdf = _SimplePdf()
+    left, right = 28, _SimplePdf.WIDTH - 28
+    summary = data["summary"]
+    ink, muted, green, red = (0.1, 0.1, 0.1), (0.4, 0.4, 0.4), (0.03, 0.5, 0.35), (0.8, 0.12, 0.17)
+    header_fill, stripe, total_fill = (0.12, 0.31, 0.47), (0.95, 0.97, 0.99), (0.9, 0.94, 0.98)
+
+    def tone(value: float) -> tuple[float, float, float]:
+        return green if value > 0 else red if value < 0 else ink
+
+    def number(value: Any) -> str:
+        return "" if value is None else f"{value:,.2f}"
+
+    columns = [  # title, width, right-aligned
+        ("Session", 52, False), ("Side", 34, False), ("Contract", 130, False),
+        ("Entry time", 72, False), ("Entry", 46, True), ("Target", 46, True),
+        ("Stop loss", 48, True), ("Type", 52, False), ("Exit time", 72, False),
+        ("Exit / last", 52, True), ("Points", 50, True), ("P&L (INR)", 70, True),
+    ]
+    gap = (right - left - sum(width for _, width, _ in columns)) / (len(columns) - 1)
+
+    def column_x(index: int) -> float:
+        return left + sum(width for _, width, _ in columns[:index]) + gap * index
+
+    def draw_row(top: float, cells: list[str], *, header: bool = False, fill_rgb=None,
+                 colors: dict[int, tuple[float, float, float]] | None = None, bold: bool = False) -> None:
+        if fill_rgb is not None:
+            pdf.fill(left - 4, top - 11, right - left + 8, 16, fill_rgb)
+        for index, (title, width, align_right) in enumerate(columns):
+            text = _pdf_clip(cells[index], width, 7.5, header or bold)
+            x = column_x(index) + (width if align_right else 0)
+            color = (1, 1, 1) if header else (colors or {}).get(index, ink)
+            pdf.text(x, top, text, 7.5, bold=header or bold, rgb=color, right=align_right)
+
+    def start_page(first: bool) -> float:
+        pdf.add_page()
+        if first:
+            pdf.text(left, 44, "Kryllix Trade — Market Report", 16, bold=True, rgb=ink)
+            window = f"{data['from'] or 'first saved'} to {data['to'] or 'latest'}"
+            pdf.text(left, 60, f"{STRATEGY_NAME}  ·  Session dates {window}  ·  "
+                     f"Filter: {REPORT_OUTCOME_LABELS.get(data['outcome'], 'All')}  ·  "
+                     f"Generated {datetime.now(IST):%d %b %Y %H:%M} IST", 8, rgb=muted)
+            win = "—" if summary["win_rate"] is None else f"{summary['win_rate']}%"
+            pdf.text(left, 80, f"Entries {summary['entries']} ({summary['open']} open, {summary['closed']} closed)"
+                     f"   Win rate {win}   Realised {number(summary['realized_pnl'])}   "
+                     f"Open {number(summary['open_pnl'])}", 9, bold=True)
+            pdf.text(left, 94, f"Total P&L (INR) {number(summary['total_pnl'])}   Points {number(summary['total_points'])}",
+                     9, bold=True, rgb=tone(summary["total_pnl"]))
+            return 126
+        return 44
+
+    top = start_page(True)
+    pdf.text(left, top - 8, "All entries", 11, bold=True)
+    top += 10
+    draw_row(top, [title for title, _, _ in columns], header=True, fill_rgb=header_fill)
+    top += 16
+    for index, row in enumerate(data["entries"]):
+        if top > _SimplePdf.HEIGHT - 44:
+            top = start_page(False)
+            draw_row(top, [title for title, _, _ in columns], header=True, fill_rgb=header_fill)
+            top += 16
+        outcome = row["outcome"]
+        open_entry = outcome == "open"
+        draw_row(
+            top,
+            [
+                datetime.fromisoformat(row["session_date"]).strftime("%d %b %y"),
+                row["option_type"], _report_contract(row), _report_stamp(row["entry_time"]),
+                number(row["entry_price"]), number(row["target"]), number(row["stop"]),
+                REPORT_OUTCOME_LABELS[outcome], "—" if open_entry else _report_stamp(row["exit_time"]),
+                number(row["last_price"] if open_entry else row["exit_price"]),
+                f"{row['pnl_points']:+,.2f}", number(row["pnl"]),
+            ],
+            fill_rgb=stripe if index % 2 else None,
+            colors={10: tone(row["pnl_points"]), 11: tone(row["pnl"]),
+                    7: green if outcome == "target" else red if outcome == "stop_loss" else ink},
+        )
+        top += 16
+    if data["entries"]:
+        draw_row(top, ["", "", "", "", "", "", "", "", "", "",
+                       f"{summary['total_points']:+,.2f}", number(summary["total_pnl"])],
+                 fill_rgb=total_fill, bold=True,
+                 colors={10: tone(summary["total_points"]), 11: tone(summary["total_pnl"])})
+        pdf.text(left, top, f"Total · {len(data['entries'])} entries", 7.5, bold=True)
+        top += 16
+    else:
+        pdf.text(left, top + 4, "No entries match these filters.", 9, rgb=muted)
+        top += 20
+
+    if data["daily"]:
+        top += 22
+        if top > _SimplePdf.HEIGHT - 110:
+            top = start_page(False)
+        pdf.text(left, top, "Day by day", 11, bold=True)
+        top += 20
+        daily_columns = [("Session", 70, False), ("Entries", 50, True), ("Open", 44, True), ("Target", 48, True),
+                         ("Stop loss", 56, True), ("Expired", 52, True), ("Points", 60, True), ("P&L (INR)", 78, True)]
+        daily_width = sum(w for _, w, _ in daily_columns) + 8
+
+        def daily_header(at: float) -> None:
+            x = left
+            pdf.fill(left - 4, at - 11, daily_width, 16, header_fill)
+            for title, width, align_right in daily_columns:
+                pdf.text(x + (width if align_right else 0), at, title, 7.5, bold=True, rgb=(1, 1, 1), right=align_right)
+                x += width
+
+        daily_header(top)
+        top += 16
+        for index, day in enumerate(data["daily"]):
+            if top > _SimplePdf.HEIGHT - 44:
+                top = start_page(False)
+                daily_header(top)
+                top += 16
+            values = [day["session_date"], str(day["entries"]), str(day["open"]), str(day["targets"]),
+                      str(day["stop_losses"]), str(day["expired"]), f"{day['pnl_points']:+,.2f}", number(day["pnl"])]
+            if index % 2:
+                pdf.fill(left - 4, top - 11, daily_width, 16, stripe)
+            x = left
+            for (title, width, align_right), value in zip(daily_columns, values):
+                color = tone(day["pnl"]) if title in ("Points", "P&L (INR)") else ink
+                pdf.text(x + (width if align_right else 0), top, value, 7.5, rgb=color, right=align_right)
+                x += width
+            top += 16
+    return pdf.render("One lot per entry, gross before charges. For research and planning only")
 
 
 TOAST_APP_ID = "KryllixTrade.App"
@@ -4272,9 +4765,8 @@ def save_dhan_credentials(db: sqlite3.Connection, payload: dict[str, Any]) -> No
 
 def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> dict[str, Any]:
     current = (now or datetime.now(IST)).astimezone(IST)
-    cutoff = _parse_session_cutoff(
-        _read_strategy_settings(db)["session_cutoff_time"]
-    )
+    strategy_settings = _read_strategy_settings(db)
+    cutoff = _parse_session_cutoff(strategy_settings["session_cutoff_time"])
     holidays = {
         date.fromisoformat(row["holiday_date"])
         for row in db.execute("SELECT holiday_date FROM holidays")
@@ -4327,6 +4819,8 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
         "preferred_session_date": preferred.isoformat(),
         "cutoff_reached": current.time() >= cutoff,
         "session_cutoff_time": cutoff.strftime("%H:%M"),
+        "auto_generate_session": strategy_settings["auto_generate_session"],
+        "auto_save_session": strategy_settings["auto_save_session"],
         "is_market_day": is_market_day,
         "can_create_session": (
             configured
@@ -4351,84 +4845,72 @@ def _console_log(message: str) -> None:
         print(message)
 
 
+def _session_scheduler_tick(
+    path: Path = DB_PATH, current: datetime | None = None
+) -> None:
+    """Generates (and optionally saves) the session that is due, whenever it is missing.
+
+    There is no time-of-day gate: after the cutoff the next session is due, and if the
+    app was off at the cutoff the missing session is generated as soon as it is running
+    and Dhan is authorised again. A generated preview is saved automatically only when
+    "auto save" is on; otherwise it waits for the user's confirmation.
+    """
+    current = (current or datetime.now(IST)).astimezone(IST)
+    with connect_db(path) as db:
+        strategy = _read_strategy_settings(db)
+        if not strategy["auto_generate_session"]:
+            return
+        cutoff = _parse_session_cutoff(strategy["session_cutoff_time"])
+        holidays = {
+            date.fromisoformat(row["holiday_date"])
+            for row in db.execute("SELECT holiday_date FROM holidays")
+        }
+        trade_date = _scheduled_session_dates(current, holidays, cutoff)[0]
+        row = db.execute(
+            "SELECT status FROM trade_sessions WHERE session_date = ?",
+            (trade_date.isoformat(),),
+        ).fetchone()
+        if row is not None and row["status"] == "complete":
+            return
+        try:
+            credentials = _ensure_dhan_credentials(db, current)
+        except RequestError:
+            credentials = None
+    session_date = trade_date.isoformat()
+    if _get_session_preview(path, session_date) is None:
+        if not _dhan_token_is_valid(credentials, current):
+            return
+        key = _session_state_key(path, session_date)
+        with SESSION_PREVIEW_LOCK:
+            attempted = SESSION_LAST_ATTEMPT.get(key)
+            if attempted and (current - attempted).total_seconds() < SESSION_RETRY_MINUTES * 60:
+                return
+            SESSION_LAST_ATTEMPT[key] = current
+        try:
+            result = create_next_trade_session(path, current)
+        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            with SESSION_PREVIEW_LOCK:
+                SESSION_LAST_ERROR[key] = str(exc)[:500]
+            _console_log(f"Automatic Dhan session preview failed: {exc}")
+            return
+        with SESSION_PREVIEW_LOCK:
+            SESSION_LAST_ERROR.pop(key, None)
+        _console_log(
+            f"Prepared unsaved Dhan session preview for {result['session_date']} "
+            f"using market data through {result.get('data_as_of', current.date())}."
+        )
+    if strategy["auto_save_session"] and _get_session_preview(path, session_date) is not None:
+        saved = save_next_trade_session(path, session_date)
+        _console_log(f"Automatically saved the Dhan session for {saved['session_date']}.")
+
+
 def _session_scheduler(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         if not _refresh_license_status()["active"]:
             stop_event.wait(30)
             continue
-        current = datetime.now(IST)
         try:
-            with connect_db() as db:
-                cutoff = _parse_session_cutoff(
-                    _read_strategy_settings(db)["session_cutoff_time"]
-                )
-                should_sync = (
-                    current.time() >= cutoff
-                    or current.time() < SESSION_MORNING_CUTOFF
-                )
-                if should_sync:
-                    holidays = {
-                        date.fromisoformat(row["holiday_date"])
-                        for row in db.execute("SELECT holiday_date FROM holidays")
-                    }
-                    try:
-                        credentials = _ensure_dhan_credentials(db, current)
-                    except RequestError:
-                        credentials = None
-                    token_valid = _dhan_token_is_valid(credentials, current)
-                    scheduled_dates = (
-                        _scheduled_session_dates(current, holidays, cutoff)
-                        if token_valid
-                        else None
-                    )
-                    row = None
-                    if scheduled_dates is not None:
-                        trade_date = scheduled_dates[0]
-                        row = db.execute(
-                            """
-                            SELECT status, created_at FROM trade_sessions WHERE session_date = ?
-                            """,
-                            (trade_date.isoformat(),),
-                        ).fetchone()
-                else:
-                    token_valid = False
-                    scheduled_dates = None
-                    row = None
-            if not should_sync or not token_valid or scheduled_dates is None:
-                stop_event.wait(30)
-                continue
-            if (
-                (row is not None and row["status"] == "complete")
-                or _get_session_preview(DB_PATH, trade_date.isoformat())
-            ):
-                stop_event.wait(30)
-                continue
-            key = _session_state_key(DB_PATH, trade_date.isoformat())
-            with SESSION_PREVIEW_LOCK:
-                attempted = SESSION_LAST_ATTEMPT.get(key)
-                retry_pending = (
-                    attempted
-                    and (current - attempted).total_seconds()
-                    < SESSION_RETRY_MINUTES * 60
-                )
-                if not retry_pending:
-                    SESSION_LAST_ATTEMPT[key] = current
-            if retry_pending:
-                stop_event.wait(30)
-                continue
-            try:
-                result = create_next_trade_session()
-            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
-                with SESSION_PREVIEW_LOCK:
-                    SESSION_LAST_ERROR[key] = str(exc)[:500]
-                _console_log(f"Automatic Dhan session preview failed: {exc}")
-            else:
-                with SESSION_PREVIEW_LOCK:
-                    SESSION_LAST_ERROR.pop(key, None)
-                _console_log(
-                    f"Prepared unsaved Dhan session preview for {result['session_date']} "
-                    f"using market data through {result.get('data_as_of', current.date())}."
-                )
+            _session_scheduler_tick()
         except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
             _console_log(f"Automatic Dhan session creation failed: {exc}")
         stop_event.wait(30)
@@ -4904,6 +5386,16 @@ class AppHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_download(self, data: bytes, content_type: str, filename: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _send_backup(self, backup_path: Path) -> None:
         filename = f"KryllixTrade-{datetime.now(IST):%Y%m%d-%H%M%S}.sqlite3"
         self.send_response(HTTPStatus.OK)
@@ -5008,6 +5500,31 @@ class AppHandler(BaseHTTPRequestHandler):
             try:
                 with connect_db() as db:
                     self._send_json(HTTPStatus.OK, _live_test_payload(db))
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+            return
+        if parsed.path == "/api/market-report/export":
+            try:
+                query = parse_qs(parsed.query)
+                file_format = (query.get("format") or [""])[0]
+                if file_format not in ("xlsx", "pdf"):
+                    raise RequestError("Choose xlsx or pdf as the export format.")
+                with connect_db() as db:
+                    report = _report_export_data(
+                        db,
+                        (query.get("from") or [None])[0] or None,
+                        (query.get("to") or [None])[0] or None,
+                        (query.get("outcome") or ["all"])[0],
+                    )
+                content = _build_xlsx(report) if file_format == "xlsx" else _build_pdf(report)
+                self._send_download(
+                    content,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    if file_format == "xlsx" else "application/pdf",
+                    f"KryllixTrade-Market-Report-{datetime.now(IST):%Y%m%d-%H%M}.{file_format}",
+                )
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except sqlite3.Error as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
             return
@@ -5834,9 +6351,371 @@ def _uninstall_cleanup(*, clear_data: bool, clear_dhan_credentials: bool) -> Non
                 _revoke_dhan_credentials(db)
 
 
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "KryllixTrade"
+
+
+def _autostart_command() -> str | None:
+    """Login command for the installed executable; none when running from source."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return None
+    return f'"{sys.executable}" --background'
+
+
+def _autostart_enabled() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY) as key:
+            return bool(winreg.QueryValueEx(key, AUTOSTART_VALUE_NAME)[0])
+    except OSError:
+        return False
+
+
+def _set_autostart(enabled: bool) -> None:
+    import winreg
+
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY) as key:
+        if enabled:
+            command = _autostart_command()
+            if command is None:
+                raise RequestError("Start with Windows is available in the installed app.")
+            winreg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, command)
+        else:
+            try:
+                winreg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+
+
+class _TrayController:
+    """Menu contents and actions for the system-tray icon (no windowing code here)."""
+
+    PAGES = {"open": "", "holdings": "#holdings", "report": "#report"}
+
+    def __init__(self, url: str, shutdown: Any, path: Path | None = None) -> None:
+        self.url = url
+        self.shutdown = shutdown
+        self.path = path or DB_PATH
+
+    def _status(self) -> tuple[str, str]:
+        current = datetime.now(IST)
+        today = current.date().isoformat()
+        with connect_db(self.path) as db:
+            open_count = db.execute(
+                "SELECT COUNT(*) FROM market_entries WHERE outcome = 'open'"
+            ).fetchone()[0]
+            pnl = db.execute(
+                """
+                SELECT COALESCE(SUM(pnl), 0) FROM market_entries
+                WHERE substr(entry_time, 1, 10) = ? OR substr(exit_time, 1, 10) = ?
+                """,
+                (today, today),
+            ).fetchone()[0]
+            trading_day = _calendar_status(db, current.date())["is_trading_day"]
+            automation = _automation_status(db, current)
+        market = (
+            "NSE open" if trading_day and _live_test_can_start(current)
+            else "NSE closed"
+        )
+        dhan = "Dhan connected" if automation["access_token_valid"] else "Dhan not connected"
+        return (
+            f"{market} · {dhan}",
+            f"Open entries: {open_count} · Today's P&L: {_inr(pnl)}",
+        )
+
+    def menu(self) -> list[dict[str, Any]]:
+        try:
+            lines = list(self._status())
+            with connect_db(self.path) as db:
+                strategy = _read_strategy_settings(db)
+                alerts = _read_integration_settings(db)["desktop_alerts"]
+        except (sqlite3.Error, RequestError, OSError, ValueError):
+            lines, alerts = ["Status unavailable", ""], True
+            strategy = {"auto_generate_session": True, "auto_save_session": False}
+        separator: dict[str, Any] = {"separator": True}
+        return [
+            {"key": "open", "label": f"Open {APP_NAME}", "default": True},
+            {"key": "holdings", "label": "Market & Holdings"},
+            {"key": "report", "label": "Market Report"},
+            separator,
+            *({"key": f"status{i}", "label": text, "enabled": False} for i, text in enumerate(lines) if text),
+            separator,
+            {"key": "alerts", "label": "Desktop alerts", "checked": alerts},
+            {"key": "auto_generate", "label": "Generate session automatically after cutoff",
+             "checked": strategy["auto_generate_session"]},
+            {"key": "auto_save", "label": "Save generated session automatically",
+             "checked": strategy["auto_save_session"], "enabled": strategy["auto_generate_session"]},
+            separator,
+            {"key": "generate_now", "label": "Generate session now"},
+            {"key": "sync_entries", "label": "Sync entries now"},
+            separator,
+            {"key": "autostart", "label": "Start with Windows", "checked": _autostart_enabled(),
+             "enabled": _autostart_command() is not None},
+            {"key": "data_folder", "label": "Open data folder"},
+            separator,
+            {"key": "version", "label": f"{APP_NAME} v{APP_VERSION}", "enabled": False},
+            {"key": "exit", "label": f"Exit {APP_NAME}"},
+        ]
+
+    def _toggle_strategy(self, key: str) -> None:
+        with connect_db(self.path) as db:
+            current = _read_strategy_settings(db)
+            update = {key: not current[key]}
+            if key == "auto_generate_session" and not update[key]:
+                update["auto_save_session"] = False
+            update_strategy_settings(db, update)
+
+    def _background(self, work: Any, title: str) -> None:
+        def run() -> None:
+            try:
+                message = work()
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                message = f"Could not finish: {exc}"
+            _send_desktop_notification(f"{APP_NAME} · {title}", message, f"tray-{title}")
+
+        threading.Thread(target=run, name="tray-action", daemon=True).start()
+
+    def _generate_now(self) -> str:
+        result = create_next_trade_session(self.path)
+        if result.get("already_exists"):
+            return f"The session for {result['session_date']} is already saved."
+        with connect_db(self.path) as db:
+            auto_save = _read_strategy_settings(db)["auto_save_session"]
+        if auto_save:
+            save_next_trade_session(self.path, result["session_date"])
+            return f"Session for {result['session_date']} generated and saved."
+        return f"Session preview for {result['session_date']} is ready. Open Overview to confirm and save."
+
+    def _sync_entries(self) -> str:
+        _market_holdings_payload(self.path, HOLDINGS_MAX_LOOKBACK_DAYS, live_quotes=False)
+        with connect_db(self.path) as db:
+            count = db.execute("SELECT COUNT(*) FROM market_entries").fetchone()[0]
+        return f"Entries synced. {count} saved in the Market Report."
+
+    def invoke(self, key: str) -> None:
+        if key in self.PAGES:
+            webbrowser.open(self.url + self.PAGES[key])
+        elif key == "alerts":
+            with connect_db(self.path) as db:
+                enabled = _read_integration_settings(db)["desktop_alerts"]
+                update_integration_settings(db, {"desktop_alerts": not enabled})
+        elif key == "auto_generate":
+            self._toggle_strategy("auto_generate_session")
+        elif key == "auto_save":
+            self._toggle_strategy("auto_save_session")
+        elif key == "generate_now":
+            self._background(self._generate_now, "Session")
+        elif key == "sync_entries":
+            self._background(self._sync_entries, "Entries")
+        elif key == "autostart":
+            try:
+                _set_autostart(not _autostart_enabled())
+            except (RequestError, OSError) as exc:
+                _send_desktop_notification(APP_NAME, str(exc), "tray-autostart")
+        elif key == "data_folder":
+            os.startfile(str(DB_PATH.parent))  # type: ignore[attr-defined]
+        elif key == "exit":
+            self.shutdown()
+
+
+class _WindowsTray:
+    """Notification-area icon built on ctypes, so no extra package is needed."""
+
+    WM_CLOSE, WM_DESTROY, WM_NULL, WM_USER = 0x0010, 0x0002, 0x0000, 0x0400
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP = 0x0203, 0x0205
+
+    def __init__(self, controller: _TrayController) -> None:
+        self.controller = controller
+        self.hwnd: int | None = None
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="tray-icon", daemon=True)
+
+    def start(self) -> bool:
+        self.thread.start()
+        return self.ready.wait(5) and self.hwnd is not None
+
+    def stop(self) -> None:
+        if self.hwnd:
+            ctypes.WinDLL("user32").PostMessageW(ctypes.c_void_p(self.hwnd), self.WM_CLOSE, 0, 0)
+        self.thread.join(timeout=3)
+
+    def _run(self) -> None:
+        wt = ctypes.wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        lresult = ctypes.c_ssize_t
+        wndproc_type = ctypes.WINFUNCTYPE(lresult, ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
+
+        class WndClass(ctypes.Structure):
+            _fields_ = [
+                ("style", ctypes.c_uint), ("lpfnWndProc", wndproc_type), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", ctypes.c_void_p), ("hIcon", ctypes.c_void_p),
+                ("hCursor", ctypes.c_void_p), ("hbrBackground", ctypes.c_void_p),
+                ("lpszMenuName", ctypes.c_wchar_p), ("lpszClassName", ctypes.c_wchar_p),
+            ]
+
+        class NotifyIconData(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wt.DWORD), ("hWnd", ctypes.c_void_p), ("uID", ctypes.c_uint),
+                ("uFlags", ctypes.c_uint), ("uCallbackMessage", ctypes.c_uint),
+                ("hIcon", ctypes.c_void_p), ("szTip", ctypes.c_wchar * 128),
+                ("dwState", wt.DWORD), ("dwStateMask", wt.DWORD), ("szInfo", ctypes.c_wchar * 256),
+                ("uTimeout", ctypes.c_uint), ("szInfoTitle", ctypes.c_wchar * 64),
+                ("dwInfoFlags", wt.DWORD), ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", ctypes.c_void_p),
+            ]
+
+        user32.DefWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.DefWindowProcW.restype = lresult
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(WndClass)]
+        user32.CreateWindowExW.argtypes = [
+            wt.DWORD, ctypes.c_wchar_p, ctypes.c_wchar_p, wt.DWORD, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        user32.CreateWindowExW.restype = ctypes.c_void_p
+        user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+        user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wt.MSG), ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+        user32.CreatePopupMenu.restype = ctypes.c_void_p
+        user32.AppendMenuW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_wchar_p]
+        user32.SetMenuDefaultItem.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        user32.TrackPopupMenu.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        user32.DestroyMenu.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+        user32.LoadImageW.argtypes = [
+            ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.LoadIconW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.LoadIconW.restype = ctypes.c_void_p
+        user32.RegisterWindowMessageW.argtypes = [ctypes.c_wchar_p]
+        shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(NotifyIconData)]
+        shell32.ExtractIconW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint]
+        shell32.ExtractIconW.restype = ctypes.c_void_p
+        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+        instance = kernel32.GetModuleHandleW(None)
+        icon_file = ASSET_DIR / "assets" / "KryllixTrade.ico"
+        icon = None
+        if icon_file.is_file():
+            icon = user32.LoadImageW(None, str(icon_file), 1, 0, 0, 0x10 | 0x40)
+        if not icon and getattr(sys, "frozen", False):
+            icon = shell32.ExtractIconW(instance, sys.executable, 0)
+            icon = icon if icon and icon != 1 else None
+        if not icon:
+            icon = user32.LoadIconW(None, ctypes.c_void_p(32512))
+        callback_message = self.WM_USER + 20
+        taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+
+        def notify(action: int) -> None:
+            data = NotifyIconData()
+            data.cbSize = ctypes.sizeof(NotifyIconData)
+            data.hWnd = self.hwnd
+            data.uID = 1
+            data.uFlags = 0x1 | 0x2 | 0x4
+            data.uCallbackMessage = callback_message
+            data.hIcon = icon
+            data.szTip = f"{APP_NAME} — running in the background"
+            shell32.Shell_NotifyIconW(action, ctypes.byref(data))
+
+        def show_menu(hwnd: int) -> None:
+            items = self.controller.menu()
+            menu = user32.CreatePopupMenu()
+            keys: dict[int, str] = {}
+            try:
+                for number, item in enumerate(items, start=1):
+                    if item.get("separator"):
+                        user32.AppendMenuW(menu, 0x800, 0, None)
+                        continue
+                    flags = 0x0 | (0x8 if item.get("checked") else 0) | (0 if item.get("enabled", True) else 0x3)
+                    user32.AppendMenuW(menu, flags, number, item["label"].replace("&", "&&"))
+                    keys[number] = item["key"]
+                    if item.get("default"):
+                        user32.SetMenuDefaultItem(menu, number, 0)
+                point = wt.POINT()
+                user32.GetCursorPos(ctypes.byref(point))
+                user32.SetForegroundWindow(hwnd)
+                chosen = user32.TrackPopupMenu(menu, 0x100 | 0x80 | 0x2 | 0x20, point.x, point.y, 0, hwnd, None)
+                user32.PostMessageW(hwnd, self.WM_NULL, 0, 0)
+            finally:
+                user32.DestroyMenu(menu)
+            if chosen in keys:
+                self.controller.invoke(keys[chosen])
+
+        def on_message(hwnd: int, message: int, wparam: int, lparam: int) -> int:
+            try:
+                if message == callback_message:
+                    event = lparam & 0xFFFF
+                    if event == self.WM_LBUTTONDBLCLK:
+                        self.controller.invoke("open")
+                    elif event == self.WM_RBUTTONUP:
+                        show_menu(hwnd)
+                    return 0
+                if message == taskbar_created:
+                    notify(0)
+                    return 0
+                if message == self.WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if message == self.WM_DESTROY:
+                    notify(2)
+                    user32.PostQuitMessage(0)
+                    return 0
+            except Exception as exc:  # a failing menu action must not kill the icon
+                _console_log(f"Tray: {exc}")
+                return 0
+            return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+        procedure = wndproc_type(on_message)
+        window_class = WndClass()
+        window_class.lpfnWndProc = procedure
+        window_class.hInstance = instance
+        window_class.lpszClassName = "KryllixTradeTrayWindow"
+        if not user32.RegisterClassW(ctypes.byref(window_class)):
+            self.ready.set()
+            return
+        self.hwnd = user32.CreateWindowExW(
+            0, "KryllixTradeTrayWindow", APP_NAME, 0, 0, 0, 0, 0, None, None, instance, None
+        )
+        if not self.hwnd:
+            self.ready.set()
+            return
+        notify(0)
+        self.ready.set()
+        message = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(message))
+            user32.DispatchMessageW(ctypes.byref(message))
+        self.hwnd = None
+
+
+def _start_tray(url: str, shutdown: Any) -> _WindowsTray | None:
+    """Shows the notification-area icon on Windows; other systems run without one."""
+    if os.name != "nt":
+        return None
+    try:
+        tray = _WindowsTray(_TrayController(url, shutdown))
+        return tray if tray.start() else None
+    except (OSError, AttributeError, ValueError) as exc:
+        _console_log(f"Tray icon unavailable: {exc}")
+        return None
+
+
 def main() -> int:
     global APP_SHUTDOWN_TOKEN, _APP_MUTEX_HANDLE
     arguments = sys.argv[1:]
+    background = arguments == ["--background"]
+    if background:
+        arguments = []
     if arguments:
         if arguments == ["--shutdown"]:
             try:
@@ -5854,6 +6733,8 @@ def main() -> int:
         return 2
     _APP_MUTEX_HANDLE = _acquire_app_mutex()
     if _APP_MUTEX_HANDLE is None:
+        if background:
+            return 0
         try:
             url = _open_running_app()
         except RequestError as exc:
@@ -5900,13 +6781,19 @@ def main() -> int:
     token_scheduler.start()
     if sys.stdout is not None:
         print(f"{APP_NAME} is running at {url}")
-    threading.Timer(0.7, lambda: webbrowser.open(url)).start()
+    if not background:
+        threading.Timer(0.7, lambda: webbrowser.open(url)).start()
+    tray = _start_tray(
+        url, lambda: threading.Thread(target=server.shutdown, daemon=True).start()
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         if sys.stdout is not None:
             print("\nShutting down Kryllix Trade.")
     finally:
+        if tray is not None:
+            tray.stop()
         stop_scheduler.set()
         server.server_close()
         session_scheduler.join(timeout=3)

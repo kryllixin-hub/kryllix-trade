@@ -813,6 +813,139 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(put["entries"][0]["exit_time"], "2026-11-26T09:31:00+05:30")
         self.assertEqual(selected["charts"]["CALL"]["status"], "not_entered")
 
+    def test_session_scheduler_catches_up_and_auto_saves_only_when_enabled(self) -> None:
+        creds = {"access_token": "t"}
+        # Thursday 11:00, well after yesterday's cutoff and before today's: the app was off.
+        current = datetime(2026, 11, 26, 11, 0, tzinfo=app.IST)
+
+        def run(created: list, saved: list, **settings) -> None:
+            with app.connect_db(self.db_path) as db:
+                app.update_strategy_settings(db, settings)
+
+            def fake_create(path, now=None):
+                created.append(now)
+                app.SESSION_PREVIEWS[app._session_state_key(path, "2026-11-26")] = {"session_date": "2026-11-26"}
+                return {"session_date": "2026-11-26", "data_as_of": "2026-11-25"}
+
+            def fake_save(path, session_date=None):
+                saved.append(session_date)
+                return {"session_date": session_date}
+
+            app.SESSION_LAST_ATTEMPT.clear()
+            with patch.object(app, "_ensure_dhan_credentials", return_value=creds), \
+                    patch.object(app, "_dhan_token_is_valid", return_value=True), \
+                    patch.object(app, "create_next_trade_session", side_effect=fake_create), \
+                    patch.object(app, "save_next_trade_session", side_effect=fake_save):
+                app._session_scheduler_tick(self.db_path, current)
+            app.SESSION_PREVIEWS.clear()
+
+        created, saved = [], []
+        run(created, saved, auto_save_session=False)  # defaults: generate on, save off
+        self.assertEqual((len(created), saved), (1, []))
+
+        created, saved = [], []
+        run(created, saved, auto_save_session=True)
+        self.assertEqual((len(created), saved), (1, ["2026-11-26"]))
+
+        created, saved = [], []
+        run(created, saved, auto_generate_session=False)
+        self.assertEqual((created, saved), ([], []))
+        with app.connect_db(self.db_path) as db:
+            with self.assertRaises(app.RequestError):
+                app.update_strategy_settings(db, {"auto_save_session": "yes"})
+
+    def test_market_entries_tick_settles_once_a_day_outside_market_hours(self) -> None:
+        evening = datetime(2026, 11, 26, 18, 0, tzinfo=app.IST)
+        app.MARKET_ENTRIES_FINALISED.clear()
+        with patch.object(app, "_market_holdings_payload") as payload:
+            app._market_entries_tick(self.db_path, evening)
+            app._market_entries_tick(self.db_path, evening + timedelta(minutes=5))
+            self.assertEqual(payload.call_count, 1)
+            self.assertFalse(payload.call_args.kwargs["live_quotes"])
+            app._market_entries_tick(self.db_path, evening + timedelta(days=1))
+            self.assertEqual(payload.call_count, 2)
+            with app.connect_db(self.db_path) as db:
+                db.execute("INSERT OR REPLACE INTO holidays (holiday_date, description) VALUES ('2026-11-26', 'x')")
+            app._market_entries_tick(self.db_path, datetime(2026, 11, 26, 10, 0, tzinfo=app.IST))
+            self.assertEqual(payload.call_count, 2)  # holiday: no in-hours run
+            app._market_entries_tick(self.db_path, datetime(2026, 11, 25, 10, 0, tzinfo=app.IST))
+            self.assertEqual(payload.call_count, 3)  # trading day, in hours: every minute
+
+    def test_market_report_exports_valid_excel_and_pdf_files(self) -> None:
+        rows = [
+            ("2026-11-26", "PUT", "target", "2026-11-26T09:41:00+05:30", "2026-11-26T13:10:00+05:30", 70.0, 70.0, 4550.0),
+            ("2026-11-26", "CALL", "stop_loss", "2026-11-26T10:05:00+05:30", "2026-11-26T11:00:00+05:30", 210.0, -70.0, -4550.0),
+            ("2026-11-27", "PUT", "open", "2026-11-27T09:41:00+05:30", None, None, 12.5, 812.5),
+        ]
+        now = datetime(2026, 11, 27, 11, 0, tzinfo=app.IST)
+        app._persist_market_entries(self.db_path, [
+            {
+                "session_date": day, "option_type": side, "expiry": "2026-12-01", "strike": 25000,
+                "security_id": "1", "lot_size": 65, "entry": 140, "target": 70, "stop": 210,
+                "main_stop": 210, "trailing_stop": None, "entry_time": entered, "entry_price": 140.0,
+                "outcome": outcome, "exit_time": exited, "exit_price": exit_price, "last_price": 127.5,
+                "pnl_points": points, "pnl": pnl,
+            }
+            for day, side, outcome, entered, exited, exit_price, points, pnl in rows
+        ], now)
+        with app.connect_db(self.db_path) as db:
+            everything = app._report_export_data(db, None, None)
+            stopped = app._report_export_data(db, "2026-11-26", "2026-11-27", "stop_loss")
+            with self.assertRaises(app.RequestError):
+                app._report_export_data(db, None, None, "bogus")
+        self.assertEqual(everything["summary"]["total_pnl"], 812.5)
+        self.assertEqual((stopped["summary"]["entries"], stopped["summary"]["total_pnl"]), (1, -4550.0))
+
+        import zipfile
+        from xml.etree import ElementTree
+
+        workbook = app._build_xlsx(everything)
+        with zipfile.ZipFile(io.BytesIO(workbook)) as archive:
+            self.assertIsNone(archive.testzip())
+            for name in archive.namelist():
+                if name.endswith((".xml", ".rels")):
+                    ElementTree.fromstring(archive.read(name))  # every part is well-formed XML
+            sheet = archive.read("xl/worksheets/sheet1.xml").decode()
+        self.assertIn("SUM(P2:P4)", sheet)
+        self.assertIn("Stop loss", sheet)
+        self.assertEqual(sheet.count("<row "), 5)  # header + 3 entries + total
+
+        document = app._build_pdf(everything)
+        self.assertTrue(document.startswith(b"%PDF-1.4"))
+        self.assertTrue(document.rstrip().endswith(b"%%EOF"))
+        startxref = int(document.rsplit(b"startxref\n", 1)[1].split()[0])
+        self.assertEqual(document[startxref:startxref + 4], b"xref")
+        with app.connect_db(self.db_path) as db:
+            db.execute("DELETE FROM market_entries")
+            self.assertTrue(app._build_pdf(app._report_export_data(db, None, None)).startswith(b"%PDF"))
+            self.assertTrue(app._build_xlsx(app._report_export_data(db, None, None)).startswith(b"PK"))
+
+    def test_tray_menu_reflects_settings_and_actions_change_them(self) -> None:
+        controller = app._TrayController("http://127.0.0.1:1/", shutdown=MagicMock(), path=self.db_path)
+        with patch.object(app, "_autostart_command", return_value=None):
+            menu = {item["key"]: item for item in controller.menu() if "key" in item}
+        self.assertTrue(menu["alerts"]["checked"] and menu["auto_generate"]["checked"])
+        self.assertFalse(menu["auto_save"]["checked"])
+        self.assertFalse(menu["autostart"]["enabled"])  # not an installed build
+        self.assertIn("Open entries: 0", menu["status1"]["label"])
+
+        controller.invoke("alerts")
+        controller.invoke("auto_save")
+        controller.invoke("auto_generate")  # turning generation off also turns auto save off
+        with app.connect_db(self.db_path) as db:
+            self.assertFalse(app._read_integration_settings(db)["desktop_alerts"])
+            strategy = app._read_strategy_settings(db)
+        self.assertEqual((strategy["auto_generate_session"], strategy["auto_save_session"]), (False, False))
+        with patch.object(app, "_autostart_command", return_value=None):
+            off = {item["key"]: item for item in controller.menu() if "key" in item}
+        self.assertFalse(off["auto_save"]["enabled"])
+
+        with patch.object(app.webbrowser, "open") as opened:
+            controller.invoke("report")
+        opened.assert_called_once_with("http://127.0.0.1:1/#report")
+        controller.invoke("exit")
+        controller.shutdown.assert_called_once_with()
+
     def test_backtest_summary_counts_every_entry(self) -> None:
         def entry(pnl: float) -> dict:
             return {"pnl": pnl, "pnl_points": pnl / 10}

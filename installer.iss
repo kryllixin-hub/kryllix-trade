@@ -185,6 +185,8 @@ var
   ResultCode: Integer;
   Parameters: String;
 begin
+  if CurUninstallStep = usPostUninstall then
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'KryllixTrade');
   if CurUninstallStep = usUninstall then
   begin
     Parameters := '';

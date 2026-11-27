@@ -411,12 +411,22 @@ async function refreshIntegrationSettings() {
   setText("#alerts-state-badge", alertsOn ? "On" : "Off");
 }
 
+function syncSessionAutomationToggles() {
+  const settings = state.strategySettings;
+  const generate = document.querySelector("#auto-generate-session");
+  const save = document.querySelector("#auto-save-session");
+  generate.checked = settings.auto_generate_session !== false;
+  save.checked = settings.auto_save_session === true;
+  save.disabled = !generate.checked;
+}
+
 async function refreshStrategySettings() {
   state.strategySettings = await request("/api/strategy-settings");
   document.querySelector("#session-cutoff-time").value =
     state.strategySettings.session_cutoff_time;
   document.querySelector("#entry-start-time").value =
     state.strategySettings.entry_start_time || "09:30";
+  syncSessionAutomationToggles();
 }
 
 /* ───────── Charts ───────── */
@@ -1120,6 +1130,8 @@ function renderReport() {
     button.classList.toggle("active", button.dataset.reportFilter === state.reportFilter));
   setText("#report-count", `${rows.length} entr${rows.length === 1 ? "y" : "ies"}`);
   document.querySelector("#report-export").disabled = !rows.length;
+  document.querySelector("#report-export-xlsx").disabled = !rows.length;
+  document.querySelector("#report-export-pdf").disabled = !rows.length;
   const s = data.summary;
   setText("#report-note", data.last_updated
     ? `Last saved ${stampLabel(data.last_updated)} IST. Use Sync from Dhan to rebuild entries from up to 180 days of history.`
@@ -1164,6 +1176,31 @@ function applyReportRange(range) {
   document.querySelectorAll("[data-report-range]").forEach((button) =>
     button.classList.toggle("active", button.dataset.reportRange === range));
   return refreshReport();
+}
+
+async function downloadReport(format, button) {
+  const query = new URLSearchParams({ format, outcome: state.reportFilter });
+  const from = document.querySelector("#report-from").value;
+  const to = document.querySelector("#report-to").value;
+  if (from) query.set("from", from);
+  if (to) query.set("to", to);
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/market-report/export?${query}`);
+    if (!response.ok) {
+      const failure = await response.json().catch(() => ({}));
+      throw new Error(failure.error || `Export failed (${response.status}).`);
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "")?.[1] || `market-report.${format}`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = !reportRows().length;
+  }
 }
 
 function exportReportCsv() {
@@ -1289,12 +1326,18 @@ function renderAutomation() {
   if (!status.cutoff_reached) {
     indicator.classList.add("waiting");
     title.textContent = `Today's session · ${dateLabel(status.preferred_session_date)}`;
-    detail.textContent = `Before ${status.session_cutoff_time} IST, generated data is assigned to today. Automatic fetch runs after the cutoff.`;
+    detail.textContent = `Before ${status.session_cutoff_time} IST, generated data is assigned to today. ${autoDetail(status)}`;
     return;
   }
   indicator.classList.add("waiting");
   title.textContent = `Next session · ${dateLabel(status.preferred_session_date)}`;
-  detail.textContent = `The app automatically fetches data after ${status.session_cutoff_time} IST while it is running.`;
+  detail.textContent = autoDetail(status);
+}
+
+function autoDetail(status) {
+  if (!status.auto_generate_session) return `Automatic generation is off (Strategy rules → Session cutoff). Use Generate preview after ${status.session_cutoff_time} IST.`;
+  const save = status.auto_save_session ? "saved automatically" : "saved when you confirm";
+  return `Generated automatically after ${status.session_cutoff_time} IST (or as soon as the app is running again if it was off), then ${save}.`;
 }
 
 /* ───────── Boot ───────── */
@@ -1323,7 +1366,10 @@ async function initializeApp() {
       state.home = state.dashboard;
       state.liveTest = await request("/api/live-test").catch(() => null);
       renderHome();
-      navigate("dashboard");
+      // The tray menu opens pages with a #view link.
+      const linked = window.location.hash.slice(1);
+      if (linked && document.querySelector(`#view-${CSS.escape(linked)}`)) showView(linked);
+      else navigate("dashboard");
       pollAlerts().catch(() => {});
       updateTopChips();
     }
@@ -1929,6 +1975,11 @@ document.querySelector("#entry-start-form").addEventListener("submit", async (ev
     button.disabled = false;
   }
 });
+document.querySelector("#auto-generate-session").addEventListener("change", (event) => {
+  const save = document.querySelector("#auto-save-session");
+  save.disabled = !event.currentTarget.checked;
+  if (save.disabled) save.checked = false;
+});
 document.querySelector("#session-cutoff-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -1937,10 +1988,18 @@ document.querySelector("#session-cutoff-form").addEventListener("submit", async 
   try {
     state.strategySettings = await request("/api/strategy-settings", {
       method: "POST",
-      body: JSON.stringify(formValues(form)),
+      body: JSON.stringify({
+        session_cutoff_time: form.elements.session_cutoff_time.value,
+        auto_generate_session: form.elements.auto_generate_session.checked,
+        auto_save_session: form.elements.auto_generate_session.checked && form.elements.auto_save_session.checked,
+      }),
     });
+    syncSessionAutomationToggles();
     await refreshAutomation();
-    notify(`Session cutoff saved: ${state.strategySettings.session_cutoff_time} IST.`);
+    const settings = state.strategySettings;
+    notify(`Session settings saved: cutoff ${settings.session_cutoff_time} IST, ${settings.auto_generate_session
+      ? (settings.auto_save_session ? "generated and saved automatically" : "generated automatically, saved on your confirmation")
+      : "generated manually"}.`);
   } catch (error) {
     notify(error.message, "error");
   } finally {
@@ -2129,6 +2188,8 @@ document.querySelector("#report-filters").addEventListener("click", (event) => {
   renderReport();
 });
 document.querySelector("#report-export").addEventListener("click", exportReportCsv);
+document.querySelector("#report-export-xlsx").addEventListener("click", (event) => downloadReport("xlsx", event.currentTarget));
+document.querySelector("#report-export-pdf").addEventListener("click", (event) => downloadReport("pdf", event.currentTarget));
 document.querySelector("#report-sync").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   button.disabled = true;

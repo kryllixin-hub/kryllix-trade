@@ -237,7 +237,6 @@
             <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-trend-up"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · SAVED ENTRIES</div><h1>Market Report</h1><p>Every entry taken, saved in the local database: completed (target, stop loss, expired) and still open. Entries are saved automatically during market hours, even when this page is closed.</p></div></div>
             <div class="heading-actions">
               <button id="report-sync" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>Sync from Dhan</button>
-              <button id="report-export" class="secondary-button" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>CSV</button>
             </div>
           </div>
           <article class="panel run-bar">
@@ -267,7 +266,13 @@
             <div class="table-wrap"><table><thead><tr><th>Session</th><th class="num">Entries</th><th class="num">Open</th><th class="num">Target</th><th class="num">Stop loss</th><th class="num">Expired</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="report-daily"></tbody></table></div>
           </article>
           <article class="panel table-panel">
-            <div class="panel-heading"><div><div><h2>All entries</h2><p>Open entries show their last saved price; they update while the app is running.</p></div></div></div>
+            <div class="panel-heading"><div><div><h2>All entries</h2><p>Open entries show their last saved price; they update while the app is running. Exports follow the date range and outcome filter above.</p></div></div>
+              <div class="export-actions" role="group" aria-label="Export entries">
+                <button id="report-export" class="secondary-button small" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>CSV</button>
+                <button id="report-export-xlsx" class="secondary-button small" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>Excel</button>
+                <button id="report-export-pdf" class="secondary-button small" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>PDF</button>
+              </div>
+            </div>
             <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Side</th><th>Contract</th><th>Entry time</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop loss</th><th>Type</th><th>Exit time</th><th class="num">Exit / last</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="report-body"></tbody></table></div>
           </article>
           <p class="disclaimer">For research and planning only. One lot per entry, gross before charges; first entry per PUT/CALL per session. No orders are placed.</p>
@@ -310,9 +315,11 @@
               <label for="session-cutoff-time">Daily cutoff time <span>IST</span></label>
               <div class="cutoff-controls">
                 <input id="session-cutoff-time" name="session_cutoff_time" type="time" required>
-                <button class="primary-button" type="submit">Save cutoff</button>
+                <button class="primary-button" type="submit">Save session settings</button>
               </div>
               <p class="form-help">Choose 03:00 AM through 02:00 AM the following day (IST); 02:01–02:59 AM is outside the allowed range. Before the cutoff, the session date is today; at or after it, the next trading day uses the latest completed market data. Sessions are never created for NSE holidays or weekends.</p>
+              <label class="switch-row"><input type="checkbox" id="auto-generate-session" name="auto_generate_session"><span class="switch"></span><span><strong>Generate the session automatically</strong><small>Once the cutoff passes. If the app was off or offline then, it generates as soon as it is running and Dhan is connected.</small></span></label>
+              <label class="switch-row"><input type="checkbox" id="auto-save-session" name="auto_save_session"><span class="switch"></span><span><strong>Save the generated session automatically</strong><small>Off: the preview waits for you to choose Confirm &amp; save in Overview.</small></span></label>
             </form>
           </article>
           <article class="panel">
