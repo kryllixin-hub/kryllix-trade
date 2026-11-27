@@ -38,6 +38,30 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   Backtest and Live Test pages list every entry with its own P&L and a total.
 - The Dashboard lists every strategy with its latest Put-sell and Call-sell
   setups, plus Dhan, session, live-monitor and license status.
+- **Market & Holdings.** Two live TradingView charts (PUT and CALL) for today's
+  session, drawn with entry, target, stop loss (plus MSL/TSL) lines and entry /
+  exit markers; outside market hours they show the latest session. Only the
+  **first entry per PUT/CALL per session** is taken; no re-entry follows an
+  exit. The Holdings table shows the entries taken today, the entries that hit
+  target or stop loss today, and every earlier entry that is still open, with
+  entry, target, stop loss, type (**Open**, **Target**, **Stop loss**, or
+  **Expired** if still open at the contract's expiry), exit or live price,
+  points and one-lot P&L. Click a row to load that session in both charts
+  (an entry carried over several days shows all of its days). An entry still
+  open at the close is checked against later days' 1-minute candles until its
+  target or stop loss is hit (stop first when one candle touches both). During
+  market hours the exact option-chain price (LTP) is folded into the latest
+  candle, so the charts, open P&L and target/stop checks use the live quote.
+  The page refreshes every 30 seconds.
+- **Saved entries and Market Report.** Every first entry is saved in the local
+  SQLite table `market_entries` (one row per session and PUT/CALL) with its
+  levels, entry, outcome, exit and P&L. While the app runs it updates them every
+  minute during market hours, even with the page closed; an entry that has
+  closed is final, an open one keeps following the market. **Market Report**
+  lists all saved entries, completed and open, with a date range, outcome
+  filters, a day-by-day summary, totals and CSV export. **Sync from Dhan**
+  rebuilds entries from up to 180 days of 1-minute history. The table is part of
+  the database backup.
 
 ## Dhan connection and automatic sessions
 

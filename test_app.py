@@ -661,6 +661,158 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(result["status"], "open")
         self.assertEqual(result["pnl"], -100)
 
+    def test_holding_takes_only_the_first_entry_and_carries_over_days(self) -> None:
+        def candle(stamp: str, low: float, high: float, open_: float, close: float) -> dict:
+            return {"time": f"{stamp}+05:30", "open": open_, "high": high, "low": low, "close": close}
+
+        monday, tuesday, wednesday = date(2026, 11, 23), date(2026, 11, 24), date(2026, 11, 25)
+        kwargs = dict(entry=200, target=100, stop=300, lot_size=10, entry_start=datetime_time(9, 30))
+        days = {
+            monday: [
+                candle("2026-11-23T09:31:00", 190, 210, 195, 205),
+                candle("2026-11-23T09:32:00", 90, 205, 205, 95),  # target hit: first entry done
+                candle("2026-11-23T09:33:00", 95, 210, 95, 205),  # would be a re-entry
+            ],
+        }
+        closed = app._simulate_first_entry_holding(days, monday, **kwargs)
+        self.assertEqual(closed["outcome"], "target")
+        self.assertEqual(closed["pnl_points"], 100)
+        self.assertEqual(closed["pnl"], 1000)
+
+        days = {
+            monday: [candle("2026-11-23T09:31:00", 190, 210, 195, 205)],
+            tuesday: [candle("2026-11-24T09:20:00", 150, 260, 205, 240)],
+            wednesday: [candle("2026-11-25T09:20:00", 95, 250, 240, 120)],
+        }
+        carried = app._simulate_first_entry_holding(days, monday, **kwargs, expiry=wednesday)
+        self.assertEqual(carried["outcome"], "target")
+        self.assertEqual(carried["exit_time"], "2026-11-25T09:20:00+05:30")
+
+        still_open = app._simulate_first_entry_holding(
+            {key: days[key] for key in (monday, tuesday)}, monday, **kwargs, expiry=wednesday
+        )
+        self.assertEqual(still_open["outcome"], "open")
+        self.assertEqual(still_open["last_price"], 240)
+        self.assertEqual(still_open["pnl_points"], -40)
+
+        expired = app._simulate_first_entry_holding(
+            {key: days[key] for key in (monday, tuesday)}, monday, **kwargs,
+            expiry=tuesday, expired=True,
+        )
+        self.assertEqual(expired["outcome"], "expired")
+        self.assertEqual(expired["exit_price"], 240)
+
+        stopped = app._simulate_first_entry_holding(
+            {monday: days[monday], tuesday: [candle("2026-11-24T09:20:00", 150, 320, 205, 310)]},
+            monday, **kwargs,
+        )
+        self.assertEqual((stopped["outcome"], stopped["exit_price"], stopped["pnl"]), ("stop_loss", 300, -1000))
+        self.assertIsNone(app._simulate_first_entry_holding({monday: []}, monday, **kwargs))
+
+    def test_market_holdings_payload_lists_open_and_closed_entries_and_charts(self) -> None:
+        today = date(2026, 11, 26)
+        previous = date(2026, 11, 25)
+        older = date(2026, 11, 24)
+        records = [
+            {
+                "session_date": session_day.isoformat(), "option_type": side, "expiry": "2026-12-01",
+                "strike": 25000, "security_id": "1" if side == "PUT" else "2",
+                "entry": 200, "target": 100, "stop": 300, "main_stop": 300, "trailing_stop": None,
+            }
+            for session_day in (older, previous, today) for side in ("PUT", "CALL")
+        ]
+        records.pop(1)  # no CALL setup on the oldest session
+
+        def candle(stamp: str, open_: float, high: float, low: float, close: float) -> dict:
+            time_ = f"{stamp}+05:30"
+            return {
+                "time": time_, "timestamp": int(datetime.fromisoformat(time_).timestamp()),
+                "open": open_, "high": high, "low": low, "close": close,
+            }
+
+        def candles(security_id: str, day: date) -> list[dict]:
+            if security_id == "1":  # PUT: closed on the oldest day, entered yesterday, target today
+                return {
+                    older: [candle("2026-11-24T09:31:00", 200, 205, 95, 100)],
+                    previous: [candle("2026-11-25T09:31:00", 195, 205, 190, 200)],
+                    today: [candle("2026-11-26T09:31:00", 200, 205, 95, 100)],
+                }[day]
+            return {  # CALL: never reaches the entry yesterday, enters today and stays open
+                older: [], previous: [candle("2026-11-25T09:31:00", 150, 160, 140, 150)],
+                today: [candle("2026-11-26T09:31:00", 190, 210, 185, 205)],
+            }[day]
+
+        def fake_candles(api, path, security_id, start, end, today_, current):
+            return {day: candles(security_id, day) for day in (older, previous, today)}
+
+        chain = {"25000.000000": {"pe": {"last_price": 90}, "ce": {"last_price": 215}}}
+        now = datetime(2026, 11, 26, 11, 0, tzinfo=app.IST)
+        with patch.object(app, "_holdings_session_records", return_value=records), \
+                patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "t"}), \
+                patch.object(app, "DhanApi"), \
+                patch.object(app, "_dhan_instrument_lot_sizes", return_value={"1": 25, "2": 25}), \
+                patch.object(app, "_option_chain", return_value=chain), \
+                patch.object(app, "_holdings_candles", side_effect=fake_candles):
+            app.HOLDINGS_LOT_SIZES.clear()
+            result = app._market_holdings_payload(self.db_path, 30, now)
+            selected = app._market_holdings_chart_payload(self.db_path, "2026-11-25", now)
+
+        by_key = {(row["session_date"], row["option_type"]): row for row in result["holdings"]}
+        self.assertEqual(len(result["holdings"]), 3)  # the entry closed on the oldest day is left out
+        self.assertNotIn(("2026-11-24", "PUT"), by_key)
+        self.assertEqual(by_key[("2026-11-25", "PUT")]["outcome"], "target")
+        self.assertEqual(by_key[("2026-11-25", "PUT")]["exit_time"], "2026-11-26T09:31:00+05:30")
+        self.assertEqual(by_key[("2026-11-25", "PUT")]["pnl"], 2500)
+        call = by_key[("2026-11-26", "CALL")]
+        self.assertEqual((call["outcome"], call["last_price"], call["pnl_points"]), ("open", 215, -15))
+        self.assertEqual(result["holdings"][0]["outcome"], "open")
+        self.assertEqual(result["summary"]["taken_today"], 2)
+        self.assertEqual(result["chart_date"], "2026-11-26")
+        self.assertEqual(result["charts"]["CALL"]["status"], "open")
+        self.assertEqual(result["charts"]["CALL"]["candles"][-1]["close"], 215)
+        self.assertEqual(result["charts"]["PUT"]["status"], "target")
+        self.assertEqual(len(result["charts"]["PUT"]["entries"]), 1)
+        json.dumps(result, allow_nan=False)
+
+        with app.connect_db(self.db_path) as db:
+            saved = {
+                (row["session_date"], row["option_type"]): row["outcome"]
+                for row in db.execute("SELECT session_date, option_type, outcome FROM market_entries")
+            }
+            report = app._market_report_payload(db, "2026-11-25", "2026-11-26")
+        self.assertEqual(saved, {
+            ("2026-11-24", "PUT"): "target", ("2026-11-25", "PUT"): "target",
+            ("2026-11-26", "PUT"): "target", ("2026-11-26", "CALL"): "open",
+        })
+        self.assertEqual(report["summary"]["entries"], 3)
+        self.assertEqual((report["summary"]["open"], report["summary"]["targets"]), (1, 2))
+        self.assertEqual(report["summary"]["win_rate"], 100.0)
+        self.assertEqual(report["entries"][0]["outcome"], "open")
+        self.assertEqual([day["session_date"] for day in report["daily"]], ["2026-11-26", "2026-11-25"])
+
+        # A closed entry is final; an open one keeps following the market.
+        later = datetime(2026, 11, 26, 15, 0, tzinfo=app.IST)
+        rows = [
+            {**row, "outcome": "stop_loss", "pnl": -1.0}
+            for row in result["holdings"]
+            if row["option_type"] == "CALL" or row["session_date"] == "2026-11-25"
+        ]
+        app._persist_market_entries(self.db_path, rows, later)
+        with app.connect_db(self.db_path) as db:
+            final = {
+                (row["session_date"], row["option_type"]): row["outcome"]
+                for row in db.execute("SELECT session_date, option_type, outcome FROM market_entries")
+            }
+        self.assertEqual(final[("2026-11-26", "CALL")], "stop_loss")
+        self.assertEqual(final[("2026-11-25", "PUT")], "target")
+
+        put = selected["charts"]["PUT"]
+        self.assertEqual(selected["chart_date"], "2026-11-25")
+        self.assertEqual(put["status"], "target")
+        self.assertEqual(sorted({item["time"][:10] for item in put["candles"]}), ["2026-11-25", "2026-11-26"])
+        self.assertEqual(put["entries"][0]["exit_time"], "2026-11-26T09:31:00+05:30")
+        self.assertEqual(selected["charts"]["CALL"]["status"], "not_entered")
+
     def test_backtest_summary_counts_every_entry(self) -> None:
         def entry(pnl: float) -> dict:
             return {"pnl": pnl, "pnl_points": pnl / 10}

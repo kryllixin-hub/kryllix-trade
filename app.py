@@ -740,6 +740,30 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 volume INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (test_id, security_id, timestamp)
             );
+            CREATE TABLE IF NOT EXISTS market_entries (
+                session_date TEXT NOT NULL,
+                option_type TEXT NOT NULL CHECK (option_type IN ('PUT', 'CALL')),
+                expiry TEXT NOT NULL,
+                strike REAL NOT NULL,
+                security_id TEXT NOT NULL,
+                lot_size INTEGER NOT NULL,
+                entry_level REAL NOT NULL,
+                target REAL NOT NULL,
+                stop REAL NOT NULL,
+                main_stop REAL,
+                trailing_stop REAL,
+                entry_time TEXT NOT NULL,
+                entry_price REAL NOT NULL,
+                outcome TEXT NOT NULL CHECK (outcome IN ('open', 'target', 'stop_loss', 'expired')),
+                exit_time TEXT,
+                exit_price REAL,
+                last_price REAL,
+                pnl_points REAL NOT NULL,
+                pnl REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, option_type)
+            );
             """
         )
         for key, value in DEFAULT_SETTINGS.items():
@@ -2846,6 +2870,588 @@ def _backtest_availability(db: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+HOLDINGS_DEFAULT_LOOKBACK_DAYS = 30
+HOLDINGS_MAX_LOOKBACK_DAYS = 180
+HOLDINGS_LOCK = threading.Lock()
+# Completed days never change, so their candles and the contract lot sizes are kept in memory.
+HOLDINGS_CANDLES: dict[tuple[str, str, date], list[dict[str, Any]]] = {}
+HOLDINGS_LOT_SIZES: dict[str, int] = {}
+HOLDINGS_OUTCOMES = {"Target": "target", "Stop loss": "stop_loss", "Expired": "expired"}
+
+
+def _simulate_first_entry_holding(
+    days: dict[date, list[dict[str, Any]]],
+    session_day: date,
+    *,
+    entry: float,
+    target: float,
+    stop: float,
+    lot_size: int,
+    entry_start: datetime_time | None = None,
+    expiry: date | None = None,
+    expired: bool = False,
+) -> dict[str, Any] | None:
+    """Follow only the first entry of a session until it hits target or stop loss.
+
+    The entry uses the same rules as the backtest, but a session never takes a second
+    entry. A position still open at the close stays a holding and is checked against
+    the following days' candles (up to the contract expiry) for its target or stop
+    loss. `expired` closes a position that is still open after the expiry session.
+    """
+    first_day = _simulate_short_option_intraday(
+        days.get(session_day, []),
+        entry=entry,
+        target=target,
+        stop=stop,
+        lot_size=lot_size,
+        session_over=False,
+        entry_start=entry_start,
+    )["entries"]
+    if not first_day:
+        return None
+    holding = dict(first_day[0])
+    later_days = sorted(
+        day for day in days if day > session_day and (expiry is None or day <= expiry)
+    )
+    if holding["status"] == "open":
+        for day in later_days:
+            for candle in days[day]:
+                if candle["high"] >= stop:
+                    _close_entry(holding, candle["time"], stop, "Stop loss")
+                elif candle["low"] <= target:
+                    _close_entry(holding, candle["time"], target, "Target")
+                else:
+                    continue
+                break
+            if holding["status"] == "closed":
+                break
+    followed = [session_day, *later_days]
+    last_candle = next(
+        (days[day][-1] for day in reversed(followed) if days.get(day)), None
+    )
+    last_price = last_candle["close"] if last_candle else None
+    if holding["status"] == "open" and last_candle is not None:
+        if expired:
+            _close_entry(holding, last_candle["time"], last_candle["close"], "Expired")
+        else:
+            holding["pnl_points"] = holding["entry_price"] - last_price
+            holding["pnl"] = holding["pnl_points"] * lot_size
+    holding["outcome"] = HOLDINGS_OUTCOMES.get(holding["exit_reason"], "open")
+    holding["last_price"] = last_price
+    return holding
+
+
+def _holdings_session_records(
+    db: sqlite3.Connection,
+    start: date,
+    today: date,
+    path: Path,
+    only_day: date | None = None,
+) -> list[dict[str, Any]]:
+    first, last = (only_day, only_day) if only_day else (start, today)
+    dates = {
+        row["session_date"]
+        for row in db.execute(
+            """
+            SELECT session_date FROM trade_sessions
+            WHERE status = 'complete' AND session_date BETWEEN ? AND ?
+            """,
+            (first.isoformat(), last.isoformat()),
+        )
+    }
+    preview = _get_session_preview(path, today.isoformat())
+    if preview is not None and first <= today <= last:
+        dates.add(today.isoformat())
+    records: list[dict[str, Any]] = []
+    for session_date in sorted(dates):
+        dashboard = _build_dashboard(
+            db,
+            date.fromisoformat(session_date),
+            preview=preview if session_date == today.isoformat() else None,
+        )
+        for option_type in ("PUT", "CALL"):
+            recommendation = dashboard["recommendations"][option_type]
+            if recommendation is None or not recommendation.get("security_id"):
+                continue
+            levels = recommendation["levels"]
+            records.append(
+                {
+                    "session_date": session_date,
+                    "option_type": option_type,
+                    "expiry": recommendation["expiry"],
+                    "strike": recommendation["strike"],
+                    "security_id": str(recommendation["security_id"]),
+                    "entry": levels["entry"],
+                    "target": levels["target"],
+                    "stop": levels["stop_loss"],
+                    "main_stop": levels["main_stop"],
+                    "trailing_stop": levels["trailing_stop"],
+                }
+            )
+    return records
+
+
+def _holdings_candles(
+    api: DhanApi,
+    path: Path,
+    security_id: str,
+    start: date,
+    end: date,
+    today: date,
+    current: datetime,
+) -> dict[date, list[dict[str, Any]]]:
+    data_dir = str(path.expanduser().resolve())
+    span = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
+    missing = [
+        day for day in span
+        if day >= today or (data_dir, security_id, day) not in HOLDINGS_CANDLES
+    ]
+    fetched: dict[date, list[dict[str, Any]]] = {}
+    if missing:
+        last_missing = max(missing)
+        fetched = _dhan_intraday_option_bars(
+            api,
+            security_id,
+            min(missing),
+            last_missing,
+            end_time=current if last_missing == today else None,
+        )
+        if fetched:
+            for day in missing:
+                if day < today:
+                    HOLDINGS_CANDLES[(data_dir, security_id, day)] = fetched.get(day, [])
+    return {
+        day: (
+            fetched.get(day, []) if day >= today
+            else HOLDINGS_CANDLES.get((data_dir, security_id, day), fetched.get(day, []))
+        )
+        for day in span
+    }
+
+
+def _holdings_market_data(
+    path: Path,
+    credentials: dict[str, str] | None,
+    records: list[dict[str, Any]],
+    current: datetime,
+) -> tuple[DhanApi | None, dict[str, dict[date, list[dict[str, Any]]]], dict[str, int], list[str]]:
+    warnings: list[str] = []
+    days_by_security: dict[str, dict[date, list[dict[str, Any]]]] = {}
+    lot_sizes: dict[str, int] = {}
+    if not records:
+        return None, days_by_security, lot_sizes, warnings
+    if credentials is None:
+        raise RequestError("Authorize Dhan before loading market data and holdings.")
+    today = current.date()
+    api = DhanApi(credentials)
+    security_ids = sorted({record["security_id"] for record in records})
+    unknown = {item for item in security_ids if item not in HOLDINGS_LOT_SIZES}
+    if unknown:
+        HOLDINGS_LOT_SIZES.update(_dhan_instrument_lot_sizes(unknown))
+    lot_sizes = {item: HOLDINGS_LOT_SIZES[item] for item in security_ids}
+    for index, security_id in enumerate(security_ids):
+        owned = [item for item in records if item["security_id"] == security_id]
+        first_day = min(date.fromisoformat(item["session_date"]) for item in owned)
+        last_day = min(today, max(date.fromisoformat(item["expiry"]) for item in owned))
+        if index:
+            time.sleep(0.21)
+        try:
+            days_by_security[security_id] = _holdings_candles(
+                api, path, security_id, first_day, max(first_day, last_day), today, current
+            )
+        except DhanApiError as exc:
+            warnings.append(f"{security_id}: {exc}")
+    return api, days_by_security, lot_sizes, warnings
+
+
+def _holdings_live_prices(
+    api: DhanApi, records: list[dict[str, Any]], warnings: list[str]
+) -> dict[str, float]:
+    """Latest option-chain price (LTP) per contract, one chain request per expiry."""
+    by_expiry: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        by_expiry.setdefault(record["expiry"], []).append(record)
+    prices: dict[str, float] = {}
+    for index, (expiry, items) in enumerate(sorted(by_expiry.items())):
+        if index:
+            time.sleep(3.05)
+        try:
+            chain = _option_chain(
+                api, int(DEFAULT_SETTINGS["underlying_security_id"]), date.fromisoformat(expiry)
+            )
+        except DhanApiError as exc:
+            warnings.append(f"Live quotes for expiry {expiry}: {exc}")
+            continue
+        for item in items:
+            try:
+                prices[item["security_id"]] = _live_quote(chain, item)
+            except DhanApiError as exc:
+                warnings.append(str(exc))
+    return prices
+
+
+def _evaluate_holdings(
+    records: list[dict[str, Any]],
+    days_by_security: dict[str, dict[date, list[dict[str, Any]]]],
+    lot_sizes: dict[str, int],
+    entry_start: datetime_time,
+    current: datetime,
+) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
+    today = current.date()
+    market_closed_today = current.time() >= datetime_time(15, 30)
+    results: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    for record in records:
+        days = days_by_security.get(record["security_id"])
+        if days is None:
+            continue
+        expiry = date.fromisoformat(record["expiry"])
+        results.append(
+            (
+                record,
+                _simulate_first_entry_holding(
+                    days,
+                    date.fromisoformat(record["session_date"]),
+                    entry=record["entry"],
+                    target=record["target"],
+                    stop=record["stop"],
+                    lot_size=lot_sizes[record["security_id"]],
+                    entry_start=entry_start,
+                    expiry=expiry,
+                    expired=expiry < today or (expiry == today and market_closed_today),
+                ),
+            )
+        )
+    return results
+
+
+def _resolve_holdings(
+    path: Path,
+    credentials: dict[str, str] | None,
+    records: list[dict[str, Any]],
+    entry_start: datetime_time,
+    current: datetime,
+    live_quotes: bool = True,
+) -> dict[str, Any]:
+    """Replays every record on 1-minute candles, folding in the live option-chain price.
+
+    Today's last candle is updated with the exact live price, so open entries are marked
+    to the real quote and a target or stop loss touched right now is not missed.
+    """
+    today = current.date()
+    api, days_by_security, lot_sizes, warnings = _holdings_market_data(
+        path, credentials, records, current
+    )
+    results = _evaluate_holdings(records, days_by_security, lot_sizes, entry_start, current)
+    live_prices: dict[str, float] = {}
+    if api is not None and live_quotes and _live_test_can_start(current):
+        needed = [
+            record for record, holding in results
+            if record["session_date"] == today.isoformat()
+            or (holding is not None and holding["outcome"] == "open")
+        ]
+        live_prices = _holdings_live_prices(api, needed, warnings)
+        for security_id, price in live_prices.items():
+            days = days_by_security[security_id]
+            if days.get(today):
+                days[today] = _with_live_quote(days[today], price, current)
+        if live_prices:
+            results = _evaluate_holdings(records, days_by_security, lot_sizes, entry_start, current)
+    return {
+        "results": results,
+        "days": days_by_security,
+        "lot_sizes": lot_sizes,
+        "live_prices": live_prices,
+        "warnings": warnings,
+    }
+
+
+def _holding_row(
+    record: dict[str, Any], holding: dict[str, Any], current: datetime
+) -> dict[str, Any]:
+    return {
+        **record,
+        **{
+            key: holding[key]
+            for key in (
+                "entry_time", "entry_price", "exit_time", "exit_price",
+                "exit_reason", "outcome", "last_price", "lot_size",
+            )
+        },
+        "pnl_points": round(holding["pnl_points"], 2),
+        "pnl": round(holding["pnl"], 2),
+        "days_held": (
+            datetime.fromisoformat(holding["exit_time"] or current.isoformat()).date()
+            - datetime.fromisoformat(holding["entry_time"]).date()
+        ).days,
+    }
+
+
+def _holding_chart_leg(
+    record: dict[str, Any],
+    holding: dict[str, Any] | None,
+    days: dict[date, list[dict[str, Any]]],
+    lot_size: int,
+    current: datetime,
+) -> dict[str, Any]:
+    """Chart data for one setup; a carried-over entry shows every day up to its exit."""
+    today = current.date()
+    session_day = date.fromisoformat(record["session_date"])
+    last_day = session_day
+    if holding is not None:
+        last_day = (
+            datetime.fromisoformat(holding["exit_time"]).date()
+            if holding["exit_time"]
+            else max((day for day in days if days[day]), default=session_day)
+        )
+    candles = [
+        candle
+        for day in sorted(days)
+        if session_day <= day <= max(last_day, session_day)
+        for candle in days[day]
+    ]
+    waiting = session_day == today and current.time() < datetime_time(15, 30)
+    last_price = (
+        holding["last_price"] if holding else (candles[-1]["close"] if candles else None)
+    )
+    return {
+        **record,
+        "lot_size": lot_size,
+        "status": holding["outcome"] if holding else ("waiting" if waiting else "not_entered"),
+        "entries": [{**holding, "sequence": 1}] if holding else [],
+        "entry_count": 1 if holding else 0,
+        "last_price": last_price,
+        "pnl_points": round(holding["pnl_points"], 2) if holding else 0.0,
+        "pnl": round(holding["pnl"], 2) if holding else 0.0,
+        "candles": candles,
+    }
+
+
+def _session_chart_legs(
+    resolved: dict[str, Any], session_date: str | None, current: datetime
+) -> dict[str, dict[str, Any] | None]:
+    charts: dict[str, dict[str, Any] | None] = {"PUT": None, "CALL": None}
+    for record, holding in resolved["results"]:
+        if record["session_date"] == session_date:
+            charts[record["option_type"]] = _holding_chart_leg(
+                record,
+                holding,
+                resolved["days"][record["security_id"]],
+                resolved["lot_sizes"][record["security_id"]],
+                current,
+            )
+    return charts
+
+
+def _market_holdings_chart_payload(
+    path: Path = DB_PATH, session_date: str = "", now: datetime | None = None
+) -> dict[str, Any]:
+    """PUT and CALL charts for any one session, for a clicked holdings row."""
+    current = (now or datetime.now(IST)).astimezone(IST)
+    session_day = _parse_iso_date(session_date, "Session date")
+    if session_day > current.date():
+        raise RequestError("Choose today's or an earlier session.")
+    with HOLDINGS_LOCK:
+        with connect_db(path) as db:
+            entry_start = _parse_entry_start(_read_strategy_settings(db)["entry_start_time"])
+            records = _holdings_session_records(
+                db, session_day, current.date(), path, only_day=session_day
+            )
+            credentials = _ensure_dhan_credentials(db) if records else None
+        if not records:
+            raise RequestError(f"No saved or previewed session exists for {session_day.isoformat()}.")
+        resolved = _resolve_holdings(path, credentials, records, entry_start, current)
+    return {
+        "generated_at": current.isoformat(timespec="seconds"),
+        "today": current.date().isoformat(),
+        "market_open": _live_test_can_start(current),
+        "chart_date": session_day.isoformat(),
+        "charts": _session_chart_legs(resolved, session_day.isoformat(), current),
+        "warnings": resolved["warnings"],
+    }
+
+
+def _market_holdings_payload(
+    path: Path = DB_PATH,
+    lookback_days: int = HOLDINGS_DEFAULT_LOOKBACK_DAYS,
+    now: datetime | None = None,
+    *,
+    live_quotes: bool = True,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Today's live PUT/CALL charts and the holdings: open entries plus today's activity.
+
+    Earlier sessions are replayed only to find entries that are still open or that hit
+    their target or stop loss today.
+    """
+    current = (now or datetime.now(IST)).astimezone(IST)
+    today = current.date()
+    lookback_days = max(1, min(int(lookback_days), HOLDINGS_MAX_LOOKBACK_DAYS))
+    with HOLDINGS_LOCK:
+        with connect_db(path) as db:
+            entry_start = _parse_entry_start(_read_strategy_settings(db)["entry_start_time"])
+            records = _holdings_session_records(
+                db, today - timedelta(days=lookback_days), today, path
+            )
+            credentials = _ensure_dhan_credentials(db) if records else None
+        resolved = _resolve_holdings(
+            path, credentials, records, entry_start, current, live_quotes
+        )
+
+    all_rows = [
+        _holding_row(record, holding, current)
+        for record, holding in resolved["results"]
+        if holding is not None
+    ]
+    if persist and all_rows:
+        _persist_market_entries(path, all_rows, current)
+    holdings: list[dict[str, Any]] = []
+    for row in all_rows:
+        exit_day = row["exit_time"][:10] if row["exit_time"] else None
+        if (
+            row["outcome"] == "open"
+            or row["entry_time"][:10] == today.isoformat()
+            or exit_day == today.isoformat()
+        ):
+            holdings.append(row)
+    open_rows = [row for row in holdings if row["outcome"] == "open"]
+    closed_rows = [row for row in holdings if row["outcome"] != "open"]
+    open_rows.sort(key=lambda row: (row["entry_time"], row["option_type"]), reverse=True)
+    closed_rows.sort(key=lambda row: (row["exit_time"] or "", row["option_type"]), reverse=True)
+    holdings = [*open_rows, *closed_rows]
+
+    chart_date = max((record["session_date"] for record in records), default=None)
+    summary = {
+        "open": len(open_rows),
+        "closed": len(closed_rows),
+        "taken_today": sum(row["entry_time"][:10] == today.isoformat() for row in holdings),
+        "targets": sum(row["outcome"] == "target" for row in closed_rows),
+        "stop_losses": sum(row["outcome"] == "stop_loss" for row in closed_rows),
+        "expired": sum(row["outcome"] == "expired" for row in closed_rows),
+        "open_pnl": round(sum(row["pnl"] for row in open_rows), 2),
+        "realized_pnl": round(sum(row["pnl"] for row in closed_rows), 2),
+        "total_pnl": round(sum(row["pnl"] for row in holdings), 2),
+        "total_points": round(sum(row["pnl_points"] for row in holdings), 2),
+    }
+    return {
+        "generated_at": current.isoformat(timespec="seconds"),
+        "today": today.isoformat(),
+        "market_open": _live_test_can_start(current),
+        "lookback_days": lookback_days,
+        "entry_start_time": entry_start.strftime("%H:%M"),
+        "chart_date": chart_date,
+        "charts": _session_chart_legs(resolved, chart_date, current),
+        "holdings": holdings,
+        "summary": summary,
+        "warnings": resolved["warnings"],
+        "has_sessions": bool(records),
+    }
+
+
+def _persist_market_entries(
+    path: Path, rows: list[dict[str, Any]], current: datetime
+) -> None:
+    """Saves every taken entry; an entry that has closed is final and is never rewritten."""
+    stamp = current.isoformat(timespec="seconds")
+    with connect_db(path) as db:
+        db.executemany(
+            """
+            INSERT INTO market_entries
+                (session_date, option_type, expiry, strike, security_id, lot_size,
+                 entry_level, target, stop, main_stop, trailing_stop, entry_time,
+                 entry_price, outcome, exit_time, exit_price, last_price, pnl_points,
+                 pnl, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_date, option_type) DO UPDATE SET
+                outcome = excluded.outcome, exit_time = excluded.exit_time,
+                exit_price = excluded.exit_price, last_price = excluded.last_price,
+                pnl_points = excluded.pnl_points, pnl = excluded.pnl,
+                updated_at = excluded.updated_at
+            WHERE market_entries.outcome = 'open'
+            """,
+            [
+                (
+                    row["session_date"], row["option_type"], row["expiry"], row["strike"],
+                    row["security_id"], row["lot_size"], row["entry"], row["target"],
+                    row["stop"], row["main_stop"], row["trailing_stop"], row["entry_time"],
+                    row["entry_price"], row["outcome"], row["exit_time"], row["exit_price"],
+                    row["last_price"], row["pnl_points"], row["pnl"], stamp, stamp,
+                )
+                for row in rows
+            ],
+        )
+
+
+def _market_entries_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
+    """Keeps the saved entries current during market hours, even with no page open."""
+    current = (now or datetime.now(IST)).astimezone(IST)
+    if not datetime_time(9, 15) <= current.time() < datetime_time(15, 45):
+        return
+    with connect_db(path) as db:
+        if not _calendar_status(db, current.date())["is_trading_day"]:
+            return
+    _market_holdings_payload(
+        path, HOLDINGS_DEFAULT_LOOKBACK_DAYS, current, live_quotes=False
+    )
+
+
+def _market_report_payload(
+    db: sqlite3.Connection, from_date: str | None = None, to_date: str | None = None
+) -> dict[str, Any]:
+    """Every saved entry (closed and still open) between two session dates."""
+    start = _parse_iso_date(from_date, "From date").isoformat() if from_date else "0000-01-01"
+    end = _parse_iso_date(to_date, "To date").isoformat() if to_date else "9999-12-31"
+    rows = [
+        dict(row)
+        for row in db.execute(
+            """
+            SELECT session_date, option_type, expiry, strike, security_id, lot_size,
+                   entry_level AS entry, target, stop, main_stop, trailing_stop,
+                   entry_time, entry_price, outcome, exit_time, exit_price, last_price,
+                   pnl_points, pnl, updated_at
+            FROM market_entries WHERE session_date BETWEEN ? AND ?
+            ORDER BY entry_time DESC, option_type
+            """,
+            (start, end),
+        )
+    ]
+    for row in rows:
+        finish = row["exit_time"] or row["updated_at"]
+        row["days_held"] = max(
+            0, (datetime.fromisoformat(finish).date() - datetime.fromisoformat(row["entry_time"]).date()).days
+        )
+    closed = [row for row in rows if row["outcome"] != "open"]
+    wins = [row for row in closed if row["pnl"] > 0]
+    by_day: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        day = by_day.setdefault(
+            row["session_date"],
+            {"session_date": row["session_date"], "entries": 0, "open": 0, "targets": 0,
+             "stop_losses": 0, "expired": 0, "pnl_points": 0.0, "pnl": 0.0},
+        )
+        day["entries"] += 1
+        day[{"open": "open", "target": "targets", "stop_loss": "stop_losses", "expired": "expired"}[row["outcome"]]] += 1
+        day["pnl_points"] = round(day["pnl_points"] + row["pnl_points"], 2)
+        day["pnl"] = round(day["pnl"] + row["pnl"], 2)
+    return {
+        "entries": rows,
+        "daily": sorted(by_day.values(), key=lambda item: item["session_date"], reverse=True),
+        "summary": {
+            "entries": len(rows),
+            "open": len(rows) - len(closed),
+            "closed": len(closed),
+            "targets": sum(row["outcome"] == "target" for row in rows),
+            "stop_losses": sum(row["outcome"] == "stop_loss" for row in rows),
+            "expired": sum(row["outcome"] == "expired" for row in rows),
+            "win_rate": round(len(wins) / len(closed) * 100, 1) if closed else None,
+            "open_pnl": round(sum(row["pnl"] for row in rows if row["outcome"] == "open"), 2),
+            "realized_pnl": round(sum(row["pnl"] for row in closed), 2),
+            "total_pnl": round(sum(row["pnl"] for row in rows), 2),
+            "total_points": round(sum(row["pnl_points"] for row in rows), 2),
+        },
+        "last_updated": max((row["updated_at"] for row in rows), default=None),
+    }
+
+
 TOAST_APP_ID = "KryllixTrade.App"
 ALERT_FRESH_SECONDS = 600
 ALERT_KIND_LABELS = {
@@ -3123,6 +3729,7 @@ def _live_monitor_tick(path: Path = DB_PATH, now: datetime | None = None) -> Non
 
 def _live_monitor(stop_event: threading.Event) -> None:
     last_logged = ""
+    entries_logged = ""
     while not stop_event.is_set():
         if _refresh_license_status()["active"]:
             try:
@@ -3139,6 +3746,15 @@ def _live_monitor(stop_event: threading.Event) -> None:
                     if message != last_logged:
                         last_logged = message
                         _console_log(f"Live monitor: {message}")
+            try:
+                _market_entries_tick()
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                message = f"Saving entries: {exc}"
+                if message != entries_logged:
+                    entries_logged = message
+                    _console_log(message)
+            else:
+                entries_logged = ""
         stop_event.wait(60)
 
 
@@ -4395,6 +5011,52 @@ class AppHandler(BaseHTTPRequestHandler):
             except sqlite3.Error as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
             return
+        if parsed.path == "/api/market-report":
+            try:
+                query = parse_qs(parsed.query)
+                with connect_db() as db:
+                    self._send_json(
+                        HTTPStatus.OK,
+                        _market_report_payload(
+                            db,
+                            (query.get("from") or [None])[0],
+                            (query.get("to") or [None])[0],
+                        ),
+                    )
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+            return
+        if parsed.path in ("/api/market-holdings", "/api/market-holdings/chart"):
+            try:
+                query = parse_qs(parsed.query)
+                if parsed.path.endswith("/chart"):
+                    session_dates = query.get("session_date", [])
+                    if not session_dates:
+                        raise RequestError("Choose a session to chart.")
+                    self._send_json(
+                        HTTPStatus.OK, _market_holdings_chart_payload(DB_PATH, session_dates[0])
+                    )
+                    return
+                days = query.get("days", [])
+                lookback = (
+                    int(days[0]) if days and days[0].isdigit()
+                    else HOLDINGS_DEFAULT_LOOKBACK_DAYS
+                )
+                self._send_json(HTTPStatus.OK, _market_holdings_payload(DB_PATH, lookback))
+            except DhanApiError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+            except (OSError, ValueError) as exc:
+                self._send_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": f"External data request failed: {exc}"},
+                )
+            return
         if parsed.path == "/api/alerts":
             try:
                 with connect_db() as db:
@@ -4581,6 +5243,12 @@ class AppHandler(BaseHTTPRequestHandler):
                         "are allowed for this app (Windows: Focus assist / Do not disturb; "
                         "macOS: System Settings → Notifications → Script Editor)."
                     )
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+            if path == "/api/market-report/sync":
+                _market_holdings_payload(
+                    DB_PATH, HOLDINGS_MAX_LOOKBACK_DAYS, live_quotes=False
+                )
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
             if path == "/api/live-test":

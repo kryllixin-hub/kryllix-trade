@@ -12,6 +12,12 @@ const state = {
   tradeFilter: "all",
   liveTest: null,
   liveChartType: "PUT",
+  holdings: null,
+  holdingsFilter: "all",
+  holdingsSelected: null,
+  holdingsLoading: false,
+  report: null,
+  reportFilter: "all",
   generating: false,
   alerts: [],
   alertsLoaded: false,
@@ -33,6 +39,8 @@ const STRATEGIES = [
     description: "Sells weekly NIFTY puts and calls from the two-day high and low, filtered by premium and open interest.",
     views: [
       ["overview", "Overview", "layers"],
+      ["holdings", "Market & Holdings", "chart"],
+      ["report", "Market Report", "trend-up"],
       ["sessions", "Session history", "history"],
       ["market", "Market data", "database"],
       ["chain", "Option chain", "grid"],
@@ -180,6 +188,14 @@ function showView(view) {
   if (view === "dashboard") {
     refreshAutomation().catch(() => {});
     refreshHome().catch((error) => notify(error.message, "error"));
+  }
+  if (view === "report") {
+    const first = !state.report;
+    (first ? applyReportRange("30") : refreshReport()).catch((error) => notify(error.message, "error"));
+  }
+  if (view === "holdings") {
+    refreshHoldings();
+    refitCharts();
   }
   if (view === "backtest") {
     loadBacktestAvailability().catch((error) => notify(error.message, "error"));
@@ -417,6 +433,8 @@ function chart(name) {
       equity: ["#backtest-chart", KryllixCharts.PnlChart],
       live: ["#live-test-candle-chart", KryllixCharts.TradeChart],
       livePnl: ["#live-test-chart", KryllixCharts.PnlChart],
+      holdingsPUT: ["#holdings-put-chart", KryllixCharts.TradeChart],
+      holdingsCALL: ["#holdings-call-chart", KryllixCharts.TradeChart],
     };
     const [selector, ChartClass] = hosts[name];
     state.charts[name] = new ChartClass(document.querySelector(selector));
@@ -830,6 +848,337 @@ function renderLiveTest(test) {
 
 async function refreshLiveTest() {
   renderLiveTest(await request("/api/live-test"));
+}
+
+/* ───────── Market & Holdings ───────── */
+
+const HOLDING_TYPES = {
+  open: ["Open", "open"],
+  target: ["Target", "win"],
+  stop_loss: ["Stop loss", "loss"],
+  expired: ["Expired", "idle"],
+};
+
+function holdingTone(row) {
+  const [, tone] = HOLDING_TYPES[row.outcome || row.status] || ["", "idle"];
+  return tone === "idle" ? (row.pnl > 0 ? "win" : row.pnl < 0 ? "loss" : "idle") : tone;
+}
+
+function stampLabel(value) {
+  return value ? `${dateLabel(value, SHORT_DATE)} ${clockTime(value).slice(0, 5)}` : "—";
+}
+
+function renderHoldingsChart(side, leg, data) {
+  const key = side.toLowerCase();
+  const reason = data.has_sessions === false
+    ? "No session for today yet. Generate or save it from Overview."
+    : `No qualifying ${side} setup for ${dateLabel(data.chart_date)}.`;
+  if (!leg) {
+    setText(`#holdings-${key}-title`, side);
+    setText(`#holdings-${key}-subtitle`, reason);
+    setText(`#holdings-${key}-status`, "No setup");
+    document.querySelector(`#holdings-${key}-status`).className = "outcome-badge idle";
+    document.querySelector(`#holdings-${key}-details`).replaceChildren();
+    if (chartsAvailable()) chart(`holdings${side}`).setTrade([], null, { title: "", emptyMessage: reason });
+    return;
+  }
+  const isToday = data.chart_date === data.today;
+  const selected = Boolean(state.holdingsSelected?.data);
+  const live = isToday && data.market_open;
+  const status = leg.status === "waiting" ? ["Waiting for entry", "idle"]
+    : leg.status === "not_entered" ? ["Entry not reached", "idle"]
+      : [HOLDING_TYPES[leg.status]?.[0] || leg.status, holdingTone({ ...leg, outcome: leg.status })];
+  const span = new Set((leg.candles || []).map((candle) => candle.time.slice(0, 10))).size;
+  setText(`#holdings-${key}-title`, contractLabel(leg));
+  setText(`#holdings-${key}-subtitle`, `Session ${dateLabel(data.chart_date)}${live ? " · live" : selected ? " · selected" : " · latest session"} · 1-minute candles${span > 1 ? ` across ${span} days` : ""}${live ? ", refreshed every 30 seconds" : ""}`);
+  setText(`#holdings-${key}-status`, status[0]);
+  document.querySelector(`#holdings-${key}-status`).className = `outcome-badge ${status[1]}`;
+  const taken = entriesOf(leg)[0];
+  const closedAt = taken?.status === "closed" ? taken : null;
+  const chips = [
+    ["Entry", amount(leg.entry)],
+    ["Target", amount(leg.target)],
+    ["Stop loss", amount(leg.stop)],
+    ["Entry taken", taken ? stampLabel(taken.entry_time) : "—"],
+    ...(closedAt ? [["Closed", `${closedAt.exit_reason} ${amount(closedAt.exit_price)} · ${stampLabel(closedAt.exit_time)}`]] : []),
+    [live ? "Live price (LTP)" : "Last close", amount(leg.last_price)],
+    ["Points", `${leg.pnl_points > 0 ? "+" : ""}${amount(leg.pnl_points)}`],
+    ["Gross P&L", `<b class="${pnlClass(leg.pnl)}">${money(leg.pnl)}</b>`, true],
+  ];
+  setHtml(`#holdings-${key}-details`, chips.map(([label, value, raw]) =>
+    `<div class="chip"><span>${h(label)}</span><strong>${raw ? value : h(value)}</strong></div>`).join(""));
+  if (chartsAvailable()) {
+    chart(`holdings${side}`).setTrade(leg.candles || [], leg, {
+      key: `holdings|${data.chart_date}|${side}`,
+      title: contractLabel(leg),
+      emptyMessage: "No 1-minute candles are available for this contract yet.",
+    });
+  }
+}
+
+function holdingRow(row) {
+  const open = row.outcome === "open";
+  const [typeLabel] = HOLDING_TYPES[row.outcome] || [row.outcome];
+  const tone = holdingTone(row);
+  const exit = open
+    ? `${amount(row.last_price)} <small>mark</small>`
+    : amount(row.exit_price);
+  const chosen = state.holdingsSelected;
+  const isChosen = chosen?.session_date === row.session_date && chosen.option_type === row.option_type;
+  return `<tr class="holding-row${isChosen ? " selected" : ""}" tabindex="0" data-holding-session="${h(row.session_date)}" data-holding-side="${h(row.option_type)}" title="Show this session in the charts">
+    <td>${h(dateLabel(row.session_date, SHORT_DATE))}</td>
+    <td>${legPill(row.option_type)}</td>
+    <td>${h(contractLabel(row))}</td>
+    <td class="num">${amount(row.entry_price)}<small class="sub">${h(stampLabel(row.entry_time))}</small></td>
+    <td class="num">${amount(row.target)}</td>
+    <td class="num">${amount(row.stop)}</td>
+    <td><i class="tone ${tone}">${h(typeLabel)}</i><small class="sub">${open ? `${row.days_held} day${row.days_held === 1 ? "" : "s"} held` : h(stampLabel(row.exit_time))}</small></td>
+    <td class="num">${exit}</td>
+    <td class="num ${pnlClass(row.pnl_points)}">${row.pnl_points > 0 ? "+" : ""}${amount(row.pnl_points)}</td>
+    <td class="num ${pnlClass(row.pnl)}">${money(row.pnl)}</td>
+  </tr>`;
+}
+
+function renderHoldingsTable() {
+  const data = state.holdings;
+  if (!data) return;
+  const rows = data.holdings.filter((row) => state.holdingsFilter === "all" || row.outcome === state.holdingsFilter);
+  document.querySelectorAll("[data-holdings-filter]").forEach((button) =>
+    button.classList.toggle("active", button.dataset.holdingsFilter === state.holdingsFilter));
+  setText("#holdings-count", `${rows.length} entr${rows.length === 1 ? "y" : "ies"}`);
+  const points = rows.reduce((sum, row) => sum + row.pnl_points, 0);
+  const pnl = rows.reduce((sum, row) => sum + row.pnl, 0);
+  setHtml("#holdings-body", rows.length
+    ? rows.map(holdingRow).join("") + `<tr class="total"><td colspan="8">Total · ${rows.length} entr${rows.length === 1 ? "y" : "ies"}</td>
+        <td class="num ${pnlClass(points)}">${points > 0 ? "+" : ""}${amount(points)}</td>
+        <td class="num ${pnlClass(pnl)}">${money(pnl)}</td></tr>`
+    : `<tr><td colspan="10"><p class="empty-state compact">${data.has_sessions
+      ? "No entries taken or closed today, and none open."
+      : "No saved or previewed session for today yet."}</p></td></tr>`);
+}
+
+function holdingsChartData() {
+  return state.holdingsSelected?.data || state.holdings;
+}
+
+function setHoldingsLoading(text) {
+  document.querySelectorAll(".holdings-charts .panel").forEach((panel) => panel.classList.toggle("is-loading", Boolean(text)));
+  if (!text) return;
+  for (const side of ["PUT", "CALL"]) {
+    const key = side.toLowerCase();
+    setText(`#holdings-${key}-subtitle`, text);
+    setText(`#holdings-${key}-status`, "Loading…");
+    document.querySelector(`#holdings-${key}-status`).className = "outcome-badge idle";
+    if (chartsAvailable()) chart(`holdings${side}`).showMessage(text, "loading");
+  }
+}
+
+function renderHoldingsCharts() {
+  const chosen = state.holdingsSelected;
+  document.querySelector("#holdings-selection").hidden = !chosen;
+  if (chosen && !chosen.data) {
+    setText("#holdings-selection-text", `Loading the ${dateLabel(chosen.session_date)} session…`);
+    setHoldingsLoading(`Loading ${dateLabel(chosen.session_date)} session…`);
+    return;
+  }
+  const data = holdingsChartData();
+  if (!data) return;
+  setHoldingsLoading(null);
+  if (chosen) {
+    setText("#holdings-selection-text", `Showing the ${dateLabel(chosen.session_date)} session (selected ${chosen.option_type} entry). Both charts follow that session.`);
+  }
+  renderHoldingsChart("PUT", data.charts.PUT, data);
+  renderHoldingsChart("CALL", data.charts.CALL, data);
+}
+
+function renderHoldings(data) {
+  state.holdings = data;
+  const live = data.market_open && data.chart_date === data.today;
+  document.querySelector("#holdings-state").className = `live-state ${live ? "running" : ""}`;
+  setText("#holdings-status", live ? `Live · ${clockTime(data.generated_at)} IST` : "Market closed");
+  const warning = document.querySelector("#holdings-warning");
+  const warnings = [...(data.warnings || []), ...(state.holdingsSelected?.data?.warnings || [])];
+  warning.hidden = !warnings.length;
+  warning.textContent = warnings.length ? `Some data could not load: ${[...new Set(warnings)].join("; ")}` : "";
+  const s = data.summary;
+  setHtml("#holdings-metrics", [
+    kpi("Open holdings", integer(s.open), `Marked to live price · ${money(s.open_pnl)}`, ""),
+    kpi("Taken today", integer(s.taken_today), "First entry per PUT / CALL"),
+    kpi("Closed today", integer(s.closed), `${s.targets} target · ${s.stop_losses} stop loss${s.expired ? ` · ${s.expired} expired` : ""}`),
+    kpi("Realised P&L", money(s.realized_pnl), "Closed today, one lot each", pnlClass(s.realized_pnl)),
+    kpi("Total P&L", money(s.total_pnl), `${s.total_points > 0 ? "+" : ""}${amount(s.total_points)} points · gross before costs`, pnlClass(s.total_pnl)),
+  ].join(""));
+  renderHoldingsCharts();
+  renderHoldingsTable();
+}
+
+async function selectHolding(sessionDate, side) {
+  const chosen = { session_date: sessionDate, option_type: side, data: null };
+  state.holdingsSelected = chosen;
+  renderHoldingsCharts();
+  renderHoldingsTable();
+  document.querySelector(".holdings-charts").scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    const data = await request(`/api/market-holdings/chart?session_date=${encodeURIComponent(sessionDate)}`);
+    if (state.holdingsSelected !== chosen) return;
+    chosen.data = data;
+    renderHoldingsCharts();
+    renderHoldings(state.holdings);
+  } catch (error) {
+    if (state.holdingsSelected === chosen) {
+      state.holdingsSelected = null;
+      renderHoldingsCharts();
+      renderHoldingsTable();
+    }
+    notify(error.message, "error");
+  }
+}
+
+function clearHoldingSelection() {
+  state.holdingsSelected = null;
+  renderHoldingsCharts();
+  renderHoldingsTable();
+}
+
+async function refreshHoldingSelection() {
+  const chosen = state.holdingsSelected;
+  if (!chosen?.data || !state.holdings?.market_open) return;
+  const stillMoving = chosen.session_date === state.holdings.today
+    || state.holdings.holdings.some((row) => row.session_date === chosen.session_date && row.outcome === "open");
+  if (!stillMoving) return;
+  const data = await request(`/api/market-holdings/chart?session_date=${encodeURIComponent(chosen.session_date)}`);
+  if (state.holdingsSelected !== chosen) return;
+  chosen.data = data;
+  renderHoldingsCharts();
+}
+
+async function refreshHoldings(quiet = false) {
+  if (state.holdingsLoading) return;
+  state.holdingsLoading = true;
+  const button = document.querySelector("#holdings-refresh");
+  button.disabled = true;
+  if (!state.holdings) setHoldingsLoading("Loading live charts…");
+  try {
+    renderHoldings(await request("/api/market-holdings"));
+    await refreshHoldingSelection();
+  } catch (error) {
+    setText("#holdings-status", "Unavailable");
+    document.querySelector("#holdings-state").className = "live-state";
+    if (!state.holdings) {
+      setHoldingsLoading(null);
+      if (chartsAvailable()) {
+        ["PUT", "CALL"].forEach((side) => chart(`holdings${side}`).showMessage(h(error.message), "error"));
+      }
+      const warning = document.querySelector("#holdings-warning");
+      warning.hidden = false;
+      warning.textContent = error.message;
+    }
+    if (!quiet) notify(error.message, "error");
+  } finally {
+    state.holdingsLoading = false;
+    button.disabled = false;
+  }
+}
+
+/* ───────── Market report ───────── */
+
+function reportRange(range) {
+  const to = todayString();
+  if (range === "all") return { from: "", to: "" };
+  const start = new Date();
+  start.setDate(start.getDate() - (Number(range) - 1));
+  return { from: isoDate(start), to };
+}
+
+function reportRows() {
+  return (state.report?.entries || []).filter((row) => state.reportFilter === "all" || row.outcome === state.reportFilter);
+}
+
+function reportRow(row) {
+  const open = row.outcome === "open";
+  const [typeLabel] = HOLDING_TYPES[row.outcome] || [row.outcome];
+  return `<tr>
+    <td>${legPill(row.option_type)}</td>
+    <td>${h(contractLabel(row))}</td>
+    <td>${h(stampLabel(row.entry_time))}</td>
+    <td class="num">${amount(row.entry_price)}</td>
+    <td class="num">${amount(row.target)}</td>
+    <td class="num">${amount(row.stop)}</td>
+    <td><i class="tone ${holdingTone(row)}">${h(typeLabel)}</i>${open ? `<small class="sub">${row.days_held} day${row.days_held === 1 ? "" : "s"} held</small>` : ""}</td>
+    <td>${open ? "—" : h(stampLabel(row.exit_time))}</td>
+    <td class="num">${open ? `${amount(row.last_price)} <small>last</small>` : amount(row.exit_price)}</td>
+    <td class="num ${pnlClass(row.pnl_points)}">${row.pnl_points > 0 ? "+" : ""}${amount(row.pnl_points)}</td>
+    <td class="num ${pnlClass(row.pnl)}">${money(row.pnl)}</td>
+  </tr>`;
+}
+
+function renderReport() {
+  const data = state.report;
+  if (!data) return;
+  const rows = reportRows();
+  document.querySelectorAll("[data-report-filter]").forEach((button) =>
+    button.classList.toggle("active", button.dataset.reportFilter === state.reportFilter));
+  setText("#report-count", `${rows.length} entr${rows.length === 1 ? "y" : "ies"}`);
+  document.querySelector("#report-export").disabled = !rows.length;
+  const s = data.summary;
+  setText("#report-note", data.last_updated
+    ? `Last saved ${stampLabel(data.last_updated)} IST. Use Sync from Dhan to rebuild entries from up to 180 days of history.`
+    : "No entries saved yet. Entries are saved automatically once a PUT or CALL setup is entered; use Sync from Dhan to rebuild them from past sessions.");
+  setHtml("#report-metrics", [
+    kpi("Entries", integer(s.entries), `${s.open} open · ${s.closed} closed`),
+    kpi("Win rate", s.win_rate == null ? "—" : `${s.win_rate}%`, `${s.targets} target · ${s.stop_losses} stop loss${s.expired ? ` · ${s.expired} expired` : ""}`),
+    kpi("Realised P&L", money(s.realized_pnl), "Closed entries, one lot each", pnlClass(s.realized_pnl)),
+    kpi("Open P&L", money(s.open_pnl), "At the last saved price", pnlClass(s.open_pnl)),
+    kpi("Total P&L", money(s.total_pnl), `${s.total_points > 0 ? "+" : ""}${amount(s.total_points)} points · gross before costs`, pnlClass(s.total_pnl)),
+  ].join(""));
+  setHtml("#report-daily", data.daily.length
+    ? data.daily.map((day) => `<tr>
+        <td>${h(dateLabel(day.session_date))}</td><td class="num">${integer(day.entries)}</td><td class="num">${integer(day.open)}</td>
+        <td class="num">${integer(day.targets)}</td><td class="num">${integer(day.stop_losses)}</td><td class="num">${integer(day.expired)}</td>
+        <td class="num ${pnlClass(day.pnl_points)}">${day.pnl_points > 0 ? "+" : ""}${amount(day.pnl_points)}</td>
+        <td class="num ${pnlClass(day.pnl)}">${money(day.pnl)}</td></tr>`).join("")
+    : '<tr><td colspan="8"><p class="empty-state compact">No saved entries in this date range.</p></td></tr>');
+  const points = rows.reduce((sum, row) => sum + row.pnl_points, 0);
+  const pnl = rows.reduce((sum, row) => sum + row.pnl, 0);
+  setHtml("#report-body", rows.length
+    ? rows.map(reportRow).join("") + `<tr class="total">    <td colspan="9">Total · ${rows.length} entr${rows.length === 1 ? "y" : "ies"}</td>
+        <td class="num ${pnlClass(points)}">${points > 0 ? "+" : ""}${amount(points)}</td>
+        <td class="num ${pnlClass(pnl)}">${money(pnl)}</td></tr>`
+        : '<tr><td colspan="11"><p class="empty-state compact">No entries match these filters.</p></td></tr>');
+}
+
+async function refreshReport() {
+  const from = document.querySelector("#report-from").value;
+  const to = document.querySelector("#report-to").value;
+  const query = new URLSearchParams();
+  if (from) query.set("from", from);
+  if (to) query.set("to", to);
+  state.report = await request(`/api/market-report?${query}`);
+  renderReport();
+}
+
+function applyReportRange(range) {
+  const { from, to } = reportRange(range);
+  document.querySelector("#report-from").value = from;
+  document.querySelector("#report-to").value = to;
+  document.querySelectorAll("[data-report-range]").forEach((button) =>
+    button.classList.toggle("active", button.dataset.reportRange === range));
+  return refreshReport();
+}
+
+function exportReportCsv() {
+  const rows = reportRows();
+  if (!rows.length) return;
+  const header = ["Session", "Side", "Expiry", "Strike", "Entry time", "Entry price", "Target", "Stop loss", "Type", "Exit time", "Exit price", "Last price", "Points", "P&L (INR)", "Lot size"];
+  const csv = [header, ...rows.map((row) => [
+    row.session_date, row.option_type, row.expiry, row.strike, row.entry_time, row.entry_price, row.target, row.stop,
+    row.outcome, row.exit_time || "", row.exit_price ?? "", row.last_price ?? "", row.pnl_points, row.pnl, row.lot_size,
+  ])].map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  link.download = `market-report-${todayString()}.csv`;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 /* ───────── Automation banner ───────── */
@@ -1750,6 +2099,62 @@ window.setInterval(() => {
   }
 }, 15000);
 window.setInterval(updateTopChips, 15000);
+window.setInterval(() => {
+  if (state.holdings?.market_open && !document.hidden
+    && document.querySelector("#view-holdings").classList.contains("active")) {
+    refreshHoldings(true);
+  }
+}, 30000);
+document.querySelector("#holdings-refresh").addEventListener("click", () => refreshHoldings());
+document.querySelector("#holdings-filters").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-holdings-filter]");
+  if (!button) return;
+  state.holdingsFilter = button.dataset.holdingsFilter;
+  renderHoldingsTable();
+});
+document.querySelector("#holdings-selection-clear").addEventListener("click", clearHoldingSelection);
+document.querySelector("#report-form").addEventListener("submit", (event) => event.preventDefault());
+document.querySelectorAll("#report-from, #report-to").forEach((input) => input.addEventListener("change", () => {
+  document.querySelectorAll("[data-report-range]").forEach((button) => button.classList.remove("active"));
+  refreshReport().catch((error) => notify(error.message, "error"));
+}));
+document.querySelector("#report-ranges").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-report-range]");
+  if (button) applyReportRange(button.dataset.reportRange).catch((error) => notify(error.message, "error"));
+});
+document.querySelector("#report-filters").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-report-filter]");
+  if (!button) return;
+  state.reportFilter = button.dataset.reportFilter;
+  renderReport();
+});
+document.querySelector("#report-export").addEventListener("click", exportReportCsv);
+document.querySelector("#report-sync").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  setText("#report-note", "Rebuilding entries from Dhan 1-minute history… this can take a minute.");
+  try {
+    await request("/api/market-report/sync", { method: "POST", body: "{}" });
+    await refreshReport();
+    notify("Entries synced from Dhan.");
+  } catch (error) {
+    notify(error.message, "error");
+    renderReport();
+  } finally {
+    button.disabled = false;
+  }
+});
+function openHoldingRow(event) {
+  const row = event.target.closest("[data-holding-session]");
+  if (row) selectHolding(row.dataset.holdingSession, row.dataset.holdingSide);
+}
+document.querySelector("#holdings-body").addEventListener("click", openHoldingRow);
+document.querySelector("#holdings-body").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    openHoldingRow(event);
+  }
+});
 window.setInterval(() => {
   if (state.license?.active && !document.hidden) pollAlerts().catch(() => {});
 }, 20000);
