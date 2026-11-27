@@ -600,6 +600,7 @@ body.app-loading .sidebar, body.app-loading .main-area { visibility: hidden; }
 .holdings-table tr.total td { border-top: 1px solid var(--border-strong); background: var(--surface-2); font-weight: 650; }
 .holdings-table small.sub { display: block; color: var(--text-3); font-size: 10px; font-weight: 400; }
 .holdings-table small { color: var(--text-3); font-size: 10px; }
+mark.stop-adjusted { padding: 1px 6px; border: 1px solid var(--warn-border); border-radius: 4px; background: var(--warn-bg); color: var(--warn); font-weight: 650; }
 .export-actions { display: flex; gap: 6px; }
 .outcome-badge.idle { color: var(--text-2); background: var(--surface-3); }
 #view-holdings .kpi-strip { margin-bottom: 14px; }

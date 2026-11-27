@@ -301,10 +301,12 @@
     drawLevels() {
       this.clearLevels();
       if (!this.showLevels || !this.trade) return;
+      const adjusted = Array.isArray(this.trade.stop_adjustments) && this.trade.stop_adjustments.length > 0;
       const levels = [
         ["ENTRY", this.trade.entry, "#2962ff"],
         ["TARGET", this.trade.target, "#089981"],
-        ["STOP LOSS", this.trade.stop, "#f23645"],
+        ...(adjusted ? [["OLD STOP", this.trade.planned_stop, "#787b86"]] : []),
+        [adjusted ? "NEW STOP LOSS" : "STOP LOSS", this.trade.stop, "#f23645"],
         ["MSL", this.trade.main_stop, "#ff9800"],
         ["TSL", this.trade.trailing_stop, "#9c27b0"],
       ];
@@ -312,7 +314,7 @@
         const level = Number(value);
         if (value == null || !Number.isFinite(level)) continue;
         this.priceLines.push(this.series.createPriceLine({
-          price: level, color, lineWidth: 1, lineStyle: LWC.LineStyle.Dashed,
+          price: level, color, lineWidth: title === "NEW STOP LOSS" ? 2 : 1, lineStyle: LWC.LineStyle.Dashed,
           axisLabelVisible: true, title,
         }));
       }

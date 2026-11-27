@@ -63,6 +63,9 @@ STRATEGY_NAME = "NIFTY 2-Day Premium"
 DEFAULT_SESSION_CUTOFF = "15:45"
 DEFAULT_SESSION_CUTOFF_TIME = datetime_time.fromisoformat(DEFAULT_SESSION_CUTOFF)
 DEFAULT_ENTRY_START = "09:30"
+HOLDINGS_GAP_STOP_PCT = 10
+GAP_WINDOW_START = datetime_time(9, 15)
+GAP_WINDOW_END = datetime_time(9, 30)
 APP_MUTEX_NAME = r"Local\KryllixTradeRunning"
 MAX_BACKUP_BYTES = 100_000_000
 HOLIDAY_SYNC_INTERVAL = timedelta(hours=24)
@@ -89,6 +92,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "target_pct": 75,
     "main_stop_pct": 75,
     "trailing_stop_pct": 10,
+    "holdings_gap_stop_pct": HOLDINGS_GAP_STOP_PCT,
     "underlying_security_id": 13,
 }
 
@@ -764,10 +768,13 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 pnl REAL NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
+                active_stop REAL,
                 PRIMARY KEY (session_date, option_type)
             );
             """
         )
+        if "active_stop" not in {row["name"] for row in db.execute("PRAGMA table_info(market_entries)")}:
+            db.execute("ALTER TABLE market_entries ADD COLUMN active_stop REAL")
         for key, value in DEFAULT_SETTINGS.items():
             db.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -2906,6 +2913,10 @@ def _simulate_first_entry_holding(
     entry. A position still open at the close stays a holding and is checked against
     the following days' candles (up to the contract expiry) for its target or stop
     loss. `expired` closes a position that is still open after the expiry session.
+
+    When a following day opens above the stop loss, the stop is not applied to the
+    9:15-9:30 candles. The highest price in that window plus HOLDINGS_GAP_STOP_PCT percent
+    becomes the new stop loss from 9:30 onwards (and for the days after).
     """
     first_day = _simulate_short_option_intraday(
         days.get(session_day, []),
@@ -2922,11 +2933,32 @@ def _simulate_first_entry_holding(
     later_days = sorted(
         day for day in days if day > session_day and (expiry is None or day <= expiry)
     )
+    active_stop = stop
+    adjustments: list[dict[str, Any]] = []
     if holding["status"] == "open":
         for day in later_days:
+            gap_open = _gap_up_open(days[day], active_stop)
+            window_high = gap_open
             for candle in days[day]:
-                if candle["high"] >= stop:
-                    _close_entry(holding, candle["time"], stop, "Stop loss")
+                if window_high is not None:
+                    if GAP_WINDOW_START <= datetime.fromisoformat(candle["time"]).time() < GAP_WINDOW_END:
+                        window_high = max(window_high, candle["high"])
+                        if candle["low"] <= target:
+                            _close_entry(holding, candle["time"], target, "Target")
+                            break
+                        continue
+                    new_stop = round(window_high * (1 + HOLDINGS_GAP_STOP_PCT / 100), 2)
+                    adjustments.append({
+                        "date": day.isoformat(),
+                        "previous_stop": active_stop,
+                        "open": gap_open,
+                        "window_high": window_high,
+                        "stop": new_stop,
+                    })
+                    active_stop = new_stop
+                    window_high = None
+                if candle["high"] >= active_stop:
+                    _close_entry(holding, candle["time"], active_stop, "Stop loss")
                 elif candle["low"] <= target:
                     _close_entry(holding, candle["time"], target, "Target")
                 else:
@@ -2947,7 +2979,20 @@ def _simulate_first_entry_holding(
             holding["pnl"] = holding["pnl_points"] * lot_size
     holding["outcome"] = HOLDINGS_OUTCOMES.get(holding["exit_reason"], "open")
     holding["last_price"] = last_price
+    holding["active_stop"] = active_stop
+    holding["stop_adjustments"] = adjustments
     return holding
+
+
+def _gap_up_open(candles: list[dict[str, Any]], stop: float) -> float | None:
+    """The opening price of a day that opens inside the 9:15 window above the stop loss."""
+    if not candles:
+        return None
+    first = candles[0]
+    opened_at = datetime.fromisoformat(first["time"]).time()
+    if GAP_WINDOW_START <= opened_at < GAP_WINDOW_END and first["open"] > stop:
+        return first["open"]
+    return None
 
 
 def _holdings_session_records(
@@ -3183,9 +3228,12 @@ def _holding_row(
             key: holding[key]
             for key in (
                 "entry_time", "entry_price", "exit_time", "exit_price",
-                "exit_reason", "outcome", "last_price", "lot_size",
+                "exit_reason", "outcome", "last_price", "lot_size", "stop_adjustments",
             )
         },
+        "stop": holding["active_stop"],
+        "planned_stop": record["stop"],
+        "stop_adjusted": holding["active_stop"] != record["stop"],
         "pnl_points": round(holding["pnl_points"], 2),
         "pnl": round(holding["pnl"], 2),
         "days_held": (
@@ -3225,6 +3273,9 @@ def _holding_chart_leg(
     return {
         **record,
         "lot_size": lot_size,
+        "stop": holding["active_stop"] if holding else record["stop"],
+        "planned_stop": record["stop"],
+        "stop_adjustments": holding["stop_adjustments"] if holding else [],
         "status": holding["outcome"] if holding else ("waiting" if waiting else "not_entered"),
         "entries": [{**holding, "sequence": 1}] if holding else [],
         "entry_count": 1 if holding else 0,
@@ -3368,22 +3419,22 @@ def _persist_market_entries(
                 (session_date, option_type, expiry, strike, security_id, lot_size,
                  entry_level, target, stop, main_stop, trailing_stop, entry_time,
                  entry_price, outcome, exit_time, exit_price, last_price, pnl_points,
-                 pnl, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 pnl, created_at, updated_at, active_stop)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_date, option_type) DO UPDATE SET
                 outcome = excluded.outcome, exit_time = excluded.exit_time,
                 exit_price = excluded.exit_price, last_price = excluded.last_price,
                 pnl_points = excluded.pnl_points, pnl = excluded.pnl,
-                updated_at = excluded.updated_at
+                active_stop = excluded.active_stop, updated_at = excluded.updated_at
             WHERE market_entries.outcome = 'open'
             """,
             [
                 (
                     row["session_date"], row["option_type"], row["expiry"], row["strike"],
                     row["security_id"], row["lot_size"], row["entry"], row["target"],
-                    row["stop"], row["main_stop"], row["trailing_stop"], row["entry_time"],
+                    row.get("planned_stop", row["stop"]), row["main_stop"], row["trailing_stop"], row["entry_time"],
                     row["entry_price"], row["outcome"], row["exit_time"], row["exit_price"],
-                    row["last_price"], row["pnl_points"], row["pnl"], stamp, stamp,
+                    row["last_price"], row["pnl_points"], row["pnl"], stamp, stamp, row["stop"],
                 )
                 for row in rows
             ],
@@ -3428,7 +3479,8 @@ def _market_report_payload(
         for row in db.execute(
             """
             SELECT session_date, option_type, expiry, strike, security_id, lot_size,
-                   entry_level AS entry, target, stop, main_stop, trailing_stop,
+                   entry_level AS entry, target, COALESCE(active_stop, stop) AS stop,
+                   stop AS planned_stop, main_stop, trailing_stop,
                    entry_time, entry_price, outcome, exit_time, exit_price, last_price,
                    pnl_points, pnl, updated_at
             FROM market_entries WHERE session_date BETWEEN ? AND ?
@@ -3438,6 +3490,7 @@ def _market_report_payload(
         )
     ]
     for row in rows:
+        row["stop_adjusted"] = row["stop"] != row["planned_stop"]
         finish = row["exit_time"] or row["updated_at"]
         row["days_held"] = max(
             0, (datetime.fromisoformat(finish).date() - datetime.fromisoformat(row["entry_time"]).date()).days

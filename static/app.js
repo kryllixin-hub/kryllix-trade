@@ -908,7 +908,7 @@ function renderHoldingsChart(side, leg, data) {
   const chips = [
     ["Entry", amount(leg.entry)],
     ["Target", amount(leg.target)],
-    ["Stop loss", amount(leg.stop)],
+    ["Stop loss", leg.stop_adjustments?.length ? `<mark class="stop-adjusted">${h(amount(leg.stop))}</mark> <small>was <s>${h(amount(leg.planned_stop))}</s></small>` : amount(leg.stop), Boolean(leg.stop_adjustments?.length)],
     ["Entry taken", taken ? stampLabel(taken.entry_time) : "—"],
     ...(closedAt ? [["Closed", `${closedAt.exit_reason} ${amount(closedAt.exit_price)} · ${stampLabel(closedAt.exit_time)}`]] : []),
     [live ? "Live price (LTP)" : "Last close", amount(leg.last_price)],
@@ -926,6 +926,15 @@ function renderHoldingsChart(side, leg, data) {
   }
 }
 
+function stopLevel(row) {
+  if (!row.stop_adjusted) return amount(row.stop);
+  const last = row.stop_adjustments?.at(-1);
+  const detail = last
+    ? `Gap-up on ${dateLabel(last.date, SHORT_DATE)}: opened ${amount(last.open)}, 09:15–09:30 high ${amount(last.window_high)}`
+    : "Raised after a gap-up open";
+  return `<mark class="stop-adjusted" title="${h(`${detail}. Original stop loss ${amount(row.planned_stop)}`)}">${amount(row.stop)}</mark><small class="sub">was <s>${amount(row.planned_stop)}</s></small>`;
+}
+
 function holdingRow(row) {
   const open = row.outcome === "open";
   const [typeLabel] = HOLDING_TYPES[row.outcome] || [row.outcome];
@@ -941,7 +950,7 @@ function holdingRow(row) {
     <td>${h(contractLabel(row))}</td>
     <td class="num">${amount(row.entry_price)}<small class="sub">${h(stampLabel(row.entry_time))}</small></td>
     <td class="num">${amount(row.target)}</td>
-    <td class="num">${amount(row.stop)}</td>
+    <td class="num">${stopLevel(row)}</td>
     <td><i class="tone ${tone}">${h(typeLabel)}</i><small class="sub">${open ? `${row.days_held} day${row.days_held === 1 ? "" : "s"} held` : h(stampLabel(row.exit_time))}</small></td>
     <td class="num">${exit}</td>
     <td class="num ${pnlClass(row.pnl_points)}">${row.pnl_points > 0 ? "+" : ""}${amount(row.pnl_points)}</td>
@@ -1113,7 +1122,7 @@ function reportRow(row) {
     <td>${h(stampLabel(row.entry_time))}</td>
     <td class="num">${amount(row.entry_price)}</td>
     <td class="num">${amount(row.target)}</td>
-    <td class="num">${amount(row.stop)}</td>
+    <td class="num">${stopLevel(row)}</td>
     <td><i class="tone ${holdingTone(row)}">${h(typeLabel)}</i>${open ? `<small class="sub">${row.days_held} day${row.days_held === 1 ? "" : "s"} held</small>` : ""}</td>
     <td>${open ? "—" : h(stampLabel(row.exit_time))}</td>
     <td class="num">${open ? `${amount(row.last_price)} <small>last</small>` : amount(row.exit_price)}</td>
@@ -1639,6 +1648,7 @@ function renderSettings(settings) {
     ["Target reduction", `${settings.target_pct}%`],
     ["Main stop increase", `${settings.main_stop_pct}%`],
     ["Trailing stop increase", `${settings.trailing_stop_pct}%`],
+    ["Holdings gap-up stop loss", `${settings.holdings_gap_stop_pct}%`],
   ];
   document.querySelector("#playbook-summary").innerHTML = rows
     .map(([label, value]) => `<div><span>${h(label)}</span><strong>${h(value)}</strong></div>`)

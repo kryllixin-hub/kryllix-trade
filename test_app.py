@@ -709,6 +709,59 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual((stopped["outcome"], stopped["exit_price"], stopped["pnl"]), ("stop_loss", 300, -1000))
         self.assertIsNone(app._simulate_first_entry_holding({monday: []}, monday, **kwargs))
 
+    def test_holding_gap_up_open_uses_opening_window_high_plus_percent_as_new_stop(self) -> None:
+        def candle(stamp: str, open_: float, high: float, low: float, close: float) -> dict:
+            return {"time": f"{stamp}+05:30", "open": open_, "high": high, "low": low, "close": close}
+
+        entry_day, gap_day, next_day = date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)
+        kwargs = dict(
+            entry=209.9, target=52.45, stop=367.3, lot_size=65, entry_start=datetime_time(9, 30)
+        )
+        base = {entry_day: [candle("2026-11-26T09:31:00", 205, 210, 200, 205)]}
+
+        days = {
+            **base,
+            gap_day: [
+                candle("2026-11-27T09:15:00", 400, 410, 395, 405),
+                candle("2026-11-27T09:20:00", 405, 450, 400, 440),  # window high, above old stop
+                candle("2026-11-27T09:29:00", 440, 445, 430, 435),
+                candle("2026-11-27T09:30:00", 435, 480, 430, 470),  # below the new stop 495
+                candle("2026-11-27T09:31:00", 470, 496, 460, 490),  # new stop hit
+            ],
+        }
+        stopped = app._simulate_first_entry_holding(days, entry_day, **kwargs)
+        self.assertEqual((stopped["outcome"], stopped["exit_price"]), ("stop_loss", 495))
+        self.assertEqual(stopped["exit_time"], "2026-11-27T09:31:00+05:30")
+        self.assertEqual(stopped["active_stop"], 495)
+        self.assertEqual(
+            stopped["stop_adjustments"],
+            [{"date": "2026-11-27", "previous_stop": 367.3, "open": 400, "window_high": 450, "stop": 495.0}],
+        )
+
+        carried = app._simulate_first_entry_holding(
+            {**base, gap_day: days[gap_day][:4], next_day: [candle("2026-11-30T09:15:00", 300, 310, 290, 300)]},
+            entry_day, **kwargs,
+        )
+        self.assertEqual(carried["outcome"], "open")
+        self.assertEqual(carried["active_stop"], 495)
+
+        no_gap = app._simulate_first_entry_holding(
+            {**base, gap_day: [candle("2026-11-27T09:15:00", 300, 380, 290, 370)]},
+            entry_day, **kwargs,
+        )
+        self.assertEqual((no_gap["outcome"], no_gap["exit_price"], no_gap["stop_adjustments"]), ("stop_loss", 367.3, []))
+
+        forming = app._simulate_first_entry_holding(
+            {**base, gap_day: days[gap_day][:2]}, entry_day, **kwargs
+        )
+        self.assertEqual((forming["outcome"], forming["active_stop"]), ("open", 367.3))
+
+    def test_holdings_gap_stop_percent_is_a_fixed_calculation_rule(self) -> None:
+        self.assertEqual(app.DEFAULT_SETTINGS["holdings_gap_stop_pct"], 10)
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(app._read_settings(db)["holdings_gap_stop_pct"], 10)
+            self.assertNotIn("holdings_gap_stop_pct", app._read_strategy_settings(db))
+
     def test_market_holdings_payload_lists_open_and_closed_entries_and_charts(self) -> None:
         today = date(2026, 11, 26)
         previous = date(2026, 11, 25)
