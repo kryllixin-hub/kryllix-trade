@@ -184,7 +184,7 @@
 
         <section class="view" id="view-holdings">
           <div class="page-heading">
-            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-chart"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · LIVE</div><h1>Market &amp; Holdings</h1><p>Live charts of today's PUT and CALL setups with entry, target and stop loss, and the entries taken or closed today plus any still open. Only the first entry per PUT/CALL per session is taken. Click a holding to see its session. No orders are placed.</p></div></div>
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-chart"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · LIVE</div><h1>Market &amp; Holdings</h1><p>Live charts of today's PUT and CALL setups with entry, target and stop loss, and the entries taken or closed today plus any still open. Only the first entry per PUT/CALL per session is taken. Click a holding to see its session. Orders are sent to Dhan only if you turn on the order switches in Strategy rules.</p></div></div>
             <div class="heading-actions">
               <span class="live-state" id="holdings-state"><i></i><span id="holdings-status">Loading…</span></span>
               <button id="holdings-refresh" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
@@ -275,7 +275,7 @@
             </div>
             <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Side</th><th>Contract</th><th>Entry time</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop loss</th><th>Type</th><th>Exit time</th><th class="num">Exit / last</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="report-body"></tbody></table></div>
           </article>
-          <p class="disclaimer">For research and planning only. One lot per entry, gross before charges; first entry per PUT/CALL per session. No orders are placed.</p>
+          <p class="disclaimer">For research and planning only. One lot per entry, gross before charges; first entry per PUT/CALL per session. Orders are sent to Dhan only if you turn on the order switches in Strategy rules.</p>
         </section>
 
         <section class="view" id="view-market">
@@ -332,6 +332,12 @@
               </div>
               <p class="form-help">Default 09:30. Choose a time from 09:15 to 15:29. Entries require price to cross the entry level after this time; if price is already above the level, no entry is assumed until it crosses back through. The setting applies to the Backtest, the Live test, and desktop alerts.</p>
             </form>
+            <div class="order-automation">
+              <label class="switch-row is-locked"><input type="checkbox" id="make-entry-toggle" disabled><span class="switch"></span><span><strong>Make Entry</strong><small>Disabled (off). Will call the Dhan API at the entry start time to place each saved setup as a SELL super order. This switch cannot be changed yet.</small></span></label>
+              <label class="switch-row is-locked"><input type="checkbox" id="gap-actions-toggle" disabled><span class="switch"></span><span><strong>Set Holding Gap-up and Gap-down</strong><small>Disabled (off). Will call the Dhan API to modify a holding's stop loss after a gap-up and its target after a gap-down. This switch cannot be changed yet.</small></span></label>
+              <div class="panel-heading compact"><div><div><h2>Dhan API calls</h2><p>Every order call with its status and the Dhan order ID, which is the reference for updating or modifying it later.</p></div></div></div>
+              <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Time</th><th>Action</th><th>Contract</th><th>Status</th><th>Order ID</th><th>Details</th></tr></thead><tbody id="dhan-calls-body"></tbody></table></div>
+            </div>
           </article>
           <article class="panel">
             <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-check"/></svg></span><div><h2>Calculation rules</h2><p>These values come from the strategy workbook.</p></div></div></div>

@@ -36,6 +36,23 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   entry triggers. Open entries are closed at the session close (backtest) or
   marked to the live quote (live test). P&L is per lot, gross of fees; the
   Backtest and Live Test pages list every entry with its own P&L and a total.
+- **Dhan order automation (disabled).** Under **Strategy rules → Entry
+  start time** two switches, **Make Entry** and **Set Holding Gap-up and
+  Gap-down**, are shown locked off: they cannot be turned on from the page or
+  the API (`ORDER_AUTOMATION_AVAILABLE = False` in `app.py`), and nothing is
+  sent to Dhan. The notes below describe the behaviour built behind them.
+  **Make Entry:** from the entry start time, each saved setup is placed once as
+  a SELL LIMIT super order (`POST /v2/super/orders`: entry, target, stop loss,
+  one lot, product type MARGIN, NSE_FNO) — only while the live price is below
+  the entry level. **Set Holding Gap-up and Gap-down:** modifies the order made
+  by Make Entry (`PUT /v2/super/orders/{orderId}`): the STOP_LOSS_LEG to the
+  new gap-up stop, or the TARGET_LEG to the market open after a gap-down.
+  Every call is listed under **Dhan API calls** with its status (Successful /
+  Failed), the Dhan order ID (the reference to update or modify it later) and
+  the message, and is stored in `dhan_api_calls` / `dhan_orders`. An entry is
+  never retried automatically; a failed modification is retried up to 3 times.
+  Dhan order APIs need a Trading API plan and, for your account, a whitelisted
+  static IP.
 - The Dashboard lists every strategy with its latest Put-sell and Call-sell
   setups, plus Dhan, session, live-monitor and license status.
 - **Market & Holdings.** Two live TradingView charts (PUT and CALL) for today's
@@ -53,6 +70,12 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   market hours the exact option-chain price (LTP) is folded into the latest
   candle, so the charts, open P&L and target/stop checks use the live quote.
   The page refreshes every 30 seconds.
+- **Holdings gap-down target (Market Exit).** If a later day opens at or below
+  a holding's target, the holding exits at that market open instead of waiting
+  for the target level. Example: target 52.45, open 40 → exit at 40. It is
+  listed as **Holdings gap-down target: Market Exit** under **Strategy rules →
+  Calculation rules**, counted as a target exit, and labelled **Market exit** in
+  the Holdings table, chart chips and Market Report.
 - **Holdings gap-up stop loss.** If a later day opens above a holding's stop
   loss, the stop is not applied from 09:15 to 09:30. The highest price in that
   window plus a fixed 10% (listed as **Holdings gap-up stop loss** under
@@ -85,8 +108,8 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   generated session automatically**; **Generate session now**, **Sync entries
   now**, **Start with Windows** (installed build only; starts hidden in the tray
   with `--background`, so the background jobs and catch-up run after every
-  login), **Open data folder** and **Exit**. Exit stops the app and its
-  background jobs. The uninstaller removes the Start-with-Windows entry. macOS
+  login), and **Quit and Exit**. Quit and Exit stops the app, the web server and
+  all background jobs completely. The uninstaller removes the Start-with-Windows entry. macOS
   and Linux run without a tray icon.
 
 ## Dhan connection and automatic sessions
@@ -332,7 +355,8 @@ aggregates that exact date's high/low. It will not substitute another date.
 Option OI and current premium come from Dhan's option chain. Daily option
 candles provide the two-session premium range; if a day is missing, the app
 aggregates that exact contract's 1-minute candles for the missing date. The app
-does not submit orders or provide financial advice. Dates from the shared
+does not submit orders unless you turn on the Dhan order switches in Strategy
+rules, and gives no financial advice. Dates from the shared
 holiday source are used to choose trading sessions and expiries; refresh the
 calendar regularly.
 

@@ -756,6 +756,156 @@ class StrategyTests(unittest.TestCase):
         )
         self.assertEqual((forming["outcome"], forming["active_stop"]), ("open", 367.3))
 
+    def test_holding_gap_down_open_exits_at_the_market_open(self) -> None:
+        def candle(stamp: str, open_: float, high: float, low: float, close: float) -> dict:
+            return {"time": f"{stamp}+05:30", "open": open_, "high": high, "low": low, "close": close}
+
+        entry_day, gap_day = date(2026, 11, 26), date(2026, 11, 27)
+        kwargs = dict(
+            entry=209.9, target=52.45, stop=367.3, lot_size=65, entry_start=datetime_time(9, 30)
+        )
+        base = {entry_day: [candle("2026-11-26T09:31:00", 205, 210, 200, 205)]}
+
+        gapped = app._simulate_first_entry_holding(
+            {**base, gap_day: [
+                candle("2026-11-27T09:15:00", 40, 45, 35, 42),
+                candle("2026-11-27T09:16:00", 42, 400, 41, 390),
+            ]},
+            entry_day, **kwargs,
+        )
+        self.assertEqual((gapped["outcome"], gapped["exit_reason"]), ("target", "Market exit"))
+        self.assertEqual((gapped["exit_price"], gapped["exit_time"]), (40, "2026-11-27T09:15:00+05:30"))
+        self.assertAlmostEqual(gapped["pnl_points"], 169.9)
+
+        normal = app._simulate_first_entry_holding(
+            {**base, gap_day: [
+                candle("2026-11-27T09:15:00", 60, 70, 50, 55),
+            ]},
+            entry_day, **kwargs,
+        )
+        self.assertEqual((normal["exit_reason"], normal["exit_price"]), ("Target", 52.45))
+
+    def test_dhan_order_switches_default_off_and_do_nothing(self) -> None:
+        now = datetime(2026, 11, 27, 9, 45, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            strategy = app._read_strategy_settings(db)
+            self.assertFalse(strategy["make_entry_enabled"])
+            self.assertFalse(strategy["holding_gap_actions_enabled"])
+            for key in ("make_entry_enabled", "holding_gap_actions_enabled"):
+                with self.assertRaisesRegex(app.RequestError, "disabled"):
+                    app.update_strategy_settings(db, {key: True})
+            # Even a stored "on" value is ignored while the feature is locked.
+            db.execute(
+                "INSERT INTO strategy_settings (strategy_id, key, value) VALUES (?, 'make_entry_enabled', 'true')",
+                (app.STRATEGY_ID,),
+            )
+            self.assertFalse(app._read_strategy_settings(db)["make_entry_enabled"])
+        with patch.object(app, "_ensure_dhan_credentials") as credentials, \
+                patch.object(app, "DhanApi") as api:
+            app._dhan_orders_tick(self.db_path, now)
+        credentials.assert_not_called()
+        api.assert_not_called()
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(app._dhan_calls_payload(db)["calls"], [])
+
+    def test_make_entry_places_one_super_order_and_logs_status_and_reference(self) -> None:
+        now = datetime(2026, 11, 27, 9, 45, tzinfo=app.IST)
+        record = {
+            "session_date": "2026-11-27", "option_type": "PUT", "expiry": "2026-12-01",
+            "strike": 25000, "security_id": "777", "entry": 209.9, "target": 52.45,
+            "stop": 367.3, "main_stop": 367.3, "trailing_stop": None,
+        }
+        with app.connect_db(self.db_path) as db, patch.object(app, "ORDER_AUTOMATION_AVAILABLE", True):
+            app.update_strategy_settings(db, {"make_entry_enabled": True})
+            db.execute(
+                "INSERT INTO trade_sessions (session_date, data_as_of, created_at, status) "
+                "VALUES ('2026-11-27', '2026-11-26', '2026-11-26T16:00:00', 'complete')"
+            )
+        api = MagicMock(client_id="1000")
+        api.post.return_value = {"orderId": "112111182198", "orderStatus": "PENDING"}
+        app.HOLDINGS_LOT_SIZES["777"] = 65
+        patches = (
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "t"}),
+            patch.object(app, "DhanApi", return_value=api),
+            patch.object(app, "_holdings_session_records", return_value=[record]),
+            patch.object(app, "_calendar_status", return_value={"is_trading_day": True}),
+            patch.object(app, "ORDER_AUTOMATION_AVAILABLE", True),
+        )
+        with patches[0], patches[1], patches[2], patches[3], patches[4]:
+            with patch.object(app, "_holdings_live_prices", return_value={"777": 250.0}):
+                app._dhan_orders_tick(self.db_path, now)  # price above the entry level
+            api.post.assert_not_called()
+            with patch.object(app, "_holdings_live_prices", return_value={"777": 180.0}):
+                app._dhan_orders_tick(self.db_path, now)
+                app._dhan_orders_tick(self.db_path, now)  # never placed twice
+        api.post.assert_called_once()
+        endpoint, payload = api.post.call_args.args
+        self.assertEqual(endpoint, "/super/orders")
+        self.assertEqual(
+            (payload["transactionType"], payload["quantity"], payload["price"],
+             payload["targetPrice"], payload["stopLossPrice"], payload["securityId"]),
+            ("SELL", 65, 209.9, 52.45, 367.3, "777"),
+        )
+        with app.connect_db(self.db_path) as db:
+            call = app._dhan_calls_payload(db)["calls"][0]
+            order = db.execute("SELECT order_id FROM dhan_orders").fetchone()
+        self.assertEqual((call["status"], call["order_id"], call["action"]), ("success", "112111182198", "entry"))
+        self.assertEqual(order["order_id"], "112111182198")
+
+    def test_failed_entry_call_is_logged_and_not_retried(self) -> None:
+        now = datetime(2026, 11, 27, 9, 45, tzinfo=app.IST)
+        record = {
+            "session_date": "2026-11-27", "option_type": "CALL", "expiry": "2026-12-01",
+            "strike": 26000, "security_id": "888", "entry": 100, "target": 25,
+            "stop": 175, "main_stop": 175, "trailing_stop": None,
+        }
+        api = MagicMock(client_id="1000")
+        api.post.side_effect = app.DhanApiError("DH-905: Invalid IP")
+        self.assertFalse(app._send_dhan_order_call(
+            self.db_path, api, call_key="entry:2026-11-27:CALL", action="entry", record=record,
+            method="POST", endpoint="/super/orders", payload={}, current=now,
+        ))
+        with app.connect_db(self.db_path) as db:
+            call = app._dhan_calls_payload(db)["calls"][0]
+            self.assertEqual(app._dhan_call_counts(db, "entry:2026-11-27:CALL"), (0, 1))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM dhan_orders").fetchone()[0], 0)
+        self.assertEqual(call["status"], "failed")
+        self.assertIn("Invalid IP", call["message"])
+
+    def test_gap_actions_modify_the_stop_and_target_legs_of_the_entry_order(self) -> None:
+        now = datetime(2026, 11, 27, 9, 45, tzinfo=app.IST)
+        base = {
+            "session_date": "2026-11-26", "expiry": "2026-12-01", "strike": 25000,
+            "stop_adjustments": [], "market_exit": False, "exit_time": None, "exit_price": None,
+        }
+        stop_row = {
+            **base, "option_type": "PUT", "security_id": "1", "outcome": "open",
+            "stop_adjustments": [{"date": "2026-11-27", "stop": 495.0}],
+        }
+        exit_row = {
+            **base, "option_type": "CALL", "security_id": "2", "outcome": "target",
+            "market_exit": True, "exit_time": "2026-11-27T09:15:00+05:30", "exit_price": 40.0,
+        }
+        with app.connect_db(self.db_path) as db:
+            db.executemany(
+                "INSERT INTO dhan_orders VALUES ('2026-11-26', ?, ?, ?, '2026-11-26T09:45:00')",
+                [("PUT", "1", "900"), ("CALL", "2", "901")],
+            )
+        api = MagicMock(client_id="1000")
+        api.put.return_value = {"orderId": "900", "orderStatus": "PENDING"}
+        with patch.object(app, "_market_holdings_payload", return_value={"holdings": [stop_row, exit_row]}):
+            app._apply_holding_gap_actions(self.db_path, api, now)
+            app._apply_holding_gap_actions(self.db_path, api, now)  # already done: no repeat
+        self.assertEqual(api.put.call_count, 2)
+        (stop_path, stop_payload), (target_path, target_payload) = [c.args for c in api.put.call_args_list]
+        self.assertEqual(stop_path, "/super/orders/900")
+        self.assertEqual((stop_payload["legName"], stop_payload["stopLossPrice"]), ("STOP_LOSS_LEG", 495.0))
+        self.assertEqual(target_path, "/super/orders/901")
+        self.assertEqual((target_payload["legName"], target_payload["targetPrice"]), ("TARGET_LEG", 40.0))
+        with app.connect_db(self.db_path) as db:
+            actions = sorted(call["action"] for call in app._dhan_calls_payload(db)["calls"])
+        self.assertEqual(actions, ["gap_stop", "gap_target"])
+
     def test_holdings_gap_stop_percent_is_a_fixed_calculation_rule(self) -> None:
         self.assertEqual(app.DEFAULT_SETTINGS["holdings_gap_stop_pct"], 10)
         with app.connect_db(self.db_path) as db:
@@ -977,6 +1127,8 @@ class StrategyTests(unittest.TestCase):
         controller = app._TrayController("http://127.0.0.1:1/", shutdown=MagicMock(), path=self.db_path)
         with patch.object(app, "_autostart_command", return_value=None):
             menu = {item["key"]: item for item in controller.menu() if "key" in item}
+        self.assertNotIn("data_folder", menu)
+        self.assertEqual(menu["exit"]["label"], "Quit and Exit")
         self.assertTrue(menu["alerts"]["checked"] and menu["auto_generate"]["checked"])
         self.assertFalse(menu["auto_save"]["checked"])
         self.assertFalse(menu["autostart"]["enabled"])  # not an installed build

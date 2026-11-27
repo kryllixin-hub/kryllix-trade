@@ -64,6 +64,13 @@ DEFAULT_SESSION_CUTOFF = "15:45"
 DEFAULT_SESSION_CUTOFF_TIME = datetime_time.fromisoformat(DEFAULT_SESSION_CUTOFF)
 DEFAULT_ENTRY_START = "09:30"
 HOLDINGS_GAP_STOP_PCT = 10
+MARKET_EXIT_REASON = "Market exit"
+# Dhan order switches are locked off; set to True only to release the feature.
+ORDER_AUTOMATION_AVAILABLE = False
+DHAN_ORDER_SEGMENT = "NSE_FNO"
+DHAN_ORDER_PRODUCT_TYPE = "MARGIN"
+DHAN_MAX_MODIFY_ATTEMPTS = 3
+OPTION_TICK_SIZE = 0.05
 GAP_WINDOW_START = datetime_time(9, 15)
 GAP_WINDOW_END = datetime_time(9, 30)
 APP_MUTEX_NAME = r"Local\KryllixTradeRunning"
@@ -771,6 +778,31 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 active_stop REAL,
                 PRIMARY KEY (session_date, option_type)
             );
+            CREATE TABLE IF NOT EXISTS dhan_api_calls (
+                call_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                call_key TEXT NOT NULL,
+                action TEXT NOT NULL CHECK (action IN ('entry', 'gap_stop', 'gap_target')),
+                session_date TEXT NOT NULL,
+                option_type TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                contract TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+                order_id TEXT,
+                order_status TEXT,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_dhan_api_calls_key ON dhan_api_calls (call_key);
+            CREATE TABLE IF NOT EXISTS dhan_orders (
+                session_date TEXT NOT NULL,
+                option_type TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, option_type)
+            );
             """
         )
         if "active_stop" not in {row["name"] for row in db.execute("PRAGMA table_info(market_entries)")}:
@@ -855,6 +887,11 @@ def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, Any]:
     return {
         "session_cutoff_time": cutoff.strftime("%H:%M"),
         "entry_start_time": entry_start.strftime("%H:%M"),
+        "make_entry_enabled": ORDER_AUTOMATION_AVAILABLE and stored.get("make_entry_enabled", False) is True,
+        "holding_gap_actions_enabled": (
+            ORDER_AUTOMATION_AVAILABLE and stored.get("holding_gap_actions_enabled", False) is True
+        ),
+        "order_automation_available": ORDER_AUTOMATION_AVAILABLE,
         "auto_generate_session": stored.get("auto_generate_session", True) is not False,
         "auto_save_session": stored.get("auto_save_session", False) is True,
     }
@@ -872,10 +909,16 @@ def update_strategy_settings(
         updates["entry_start_time"] = _parse_entry_start(
             payload["entry_start_time"]
         ).strftime("%H:%M")
-    for key in ("auto_generate_session", "auto_save_session"):
+    for key in ("make_entry_enabled", "holding_gap_actions_enabled"):
+        if key in payload and not ORDER_AUTOMATION_AVAILABLE:
+            raise RequestError("Dhan order automation is disabled and cannot be turned on.")
+    for key in (
+        "auto_generate_session", "auto_save_session",
+        "make_entry_enabled", "holding_gap_actions_enabled",
+    ):
         if key in payload:
             if not isinstance(payload[key], bool):
-                raise RequestError("Automatic session settings must be on or off.")
+                raise RequestError("Strategy switches must be on or off.")
             updates[key] = payload[key]
     if not updates:
         raise RequestError("Choose a strategy setting to save.")
@@ -1440,6 +1483,17 @@ class DhanApi:
         return _request_dhan_json(
             f"{DHAN_API}{path}",
             method="POST",
+            payload=payload,
+            headers={
+                "access-token": self.access_token,
+                "client-id": self.client_id,
+            },
+        )
+
+    def put(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return _request_dhan_json(
+            f"{DHAN_API}{path}",
+            method="PUT",
             payload=payload,
             headers={
                 "access-token": self.access_token,
@@ -2892,7 +2946,9 @@ HOLDINGS_LOCK = threading.Lock()
 # Completed days never change, so their candles and the contract lot sizes are kept in memory.
 HOLDINGS_CANDLES: dict[tuple[str, str, date], list[dict[str, Any]]] = {}
 HOLDINGS_LOT_SIZES: dict[str, int] = {}
-HOLDINGS_OUTCOMES = {"Target": "target", "Stop loss": "stop_loss", "Expired": "expired"}
+HOLDINGS_OUTCOMES = {
+    "Target": "target", MARKET_EXIT_REASON: "target", "Stop loss": "stop_loss", "Expired": "expired",
+}
 
 
 def _simulate_first_entry_holding(
@@ -2913,6 +2969,9 @@ def _simulate_first_entry_holding(
     entry. A position still open at the close stays a holding and is checked against
     the following days' candles (up to the contract expiry) for its target or stop
     loss. `expired` closes a position that is still open after the expiry session.
+
+    When a following day opens at or below the target, the holding exits at that open
+    ("Market exit") instead of waiting for the target level.
 
     When a following day opens above the stop loss, the stop is not applied to the
     9:15-9:30 candles. The highest price in that window plus HOLDINGS_GAP_STOP_PCT percent
@@ -2937,7 +2996,11 @@ def _simulate_first_entry_holding(
     adjustments: list[dict[str, Any]] = []
     if holding["status"] == "open":
         for day in later_days:
-            gap_open = _gap_up_open(days[day], active_stop)
+            opening = _opening_candle(days[day])
+            if opening is not None and opening["open"] <= target:
+                _close_entry(holding, opening["time"], opening["open"], MARKET_EXIT_REASON)
+                break
+            gap_open = opening["open"] if opening is not None and opening["open"] > active_stop else None
             window_high = gap_open
             for candle in days[day]:
                 if window_high is not None:
@@ -2984,15 +3047,12 @@ def _simulate_first_entry_holding(
     return holding
 
 
-def _gap_up_open(candles: list[dict[str, Any]], stop: float) -> float | None:
-    """The opening price of a day that opens inside the 9:15 window above the stop loss."""
+def _opening_candle(candles: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The day's first candle, when it is the market open inside the 9:15-9:30 window."""
     if not candles:
         return None
-    first = candles[0]
-    opened_at = datetime.fromisoformat(first["time"]).time()
-    if GAP_WINDOW_START <= opened_at < GAP_WINDOW_END and first["open"] > stop:
-        return first["open"]
-    return None
+    opened_at = datetime.fromisoformat(candles[0]["time"]).time()
+    return candles[0] if GAP_WINDOW_START <= opened_at < GAP_WINDOW_END else None
 
 
 def _holdings_session_records(
@@ -3234,6 +3294,7 @@ def _holding_row(
         "stop": holding["active_stop"],
         "planned_stop": record["stop"],
         "stop_adjusted": holding["active_stop"] != record["stop"],
+        "market_exit": holding["exit_reason"] == MARKET_EXIT_REASON,
         "pnl_points": round(holding["pnl_points"], 2),
         "pnl": round(holding["pnl"], 2),
         "days_held": (
@@ -3444,6 +3505,221 @@ def _persist_market_entries(
 MARKET_ENTRIES_FINALISED: dict[str, str] = {}
 
 
+def _tick_price(value: float) -> float:
+    return round(round(value / OPTION_TICK_SIZE) * OPTION_TICK_SIZE, 2)
+
+
+DHAN_ACTION_LABELS = {
+    "entry": "Make entry",
+    "gap_stop": "Gap-up stop loss",
+    "gap_target": "Gap-down market exit",
+}
+
+
+def _dhan_call_counts(db: sqlite3.Connection, call_key: str) -> tuple[int, int]:
+    row = db.execute(
+        """
+        SELECT COALESCE(SUM(status = 'success'), 0) AS ok,
+               COALESCE(SUM(status = 'failed'), 0) AS failed
+        FROM dhan_api_calls WHERE call_key = ?
+        """,
+        (call_key,),
+    ).fetchone()
+    return row["ok"], row["failed"]
+
+
+def _send_dhan_order_call(
+    path: Path,
+    api: DhanApi,
+    *,
+    call_key: str,
+    action: str,
+    record: dict[str, Any],
+    method: str,
+    endpoint: str,
+    payload: dict[str, Any],
+    current: datetime,
+    known_order_id: str = "",
+) -> bool:
+    """One Dhan order call, always logged with its status and order reference ID."""
+    order_id, order_status = known_order_id, ""
+    try:
+        response = api.post(endpoint, payload) if method == "POST" else api.put(endpoint, payload)
+        order_id = str(response.get("orderId") or known_order_id)
+        order_status = str(response.get("orderStatus") or "")
+        if not order_id:
+            raise DhanApiError("Dhan accepted the call but returned no order ID.")
+        status = "success"
+        message = f"{DHAN_ACTION_LABELS[action]} sent to Dhan" + (
+            f" ({order_status})." if order_status else "."
+        )
+    except (DhanApiError, OSError, ValueError) as exc:
+        status, message = "failed", str(exc)[:400]
+    with connect_db(path) as db:
+        db.execute(
+            """
+            INSERT INTO dhan_api_calls
+                (call_key, action, session_date, option_type, security_id, contract,
+                 endpoint, request_json, status, order_id, order_status, message, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                call_key, action, record["session_date"], record["option_type"],
+                record["security_id"], _contract_label(record), f"{method} {endpoint}",
+                json.dumps(payload), status, order_id or None, order_status or None,
+                message, current.isoformat(timespec="seconds"),
+            ),
+        )
+        if status == "success" and action == "entry":
+            db.execute(
+                """
+                INSERT OR REPLACE INTO dhan_orders
+                    (session_date, option_type, security_id, order_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    record["session_date"], record["option_type"], record["security_id"],
+                    order_id, current.isoformat(timespec="seconds"),
+                ),
+            )
+    _console_log(f"Dhan {DHAN_ACTION_LABELS[action]} {record['option_type']}: {status} - {message}")
+    return status == "success"
+
+
+def _place_entry_orders(
+    path: Path, api: DhanApi, current: datetime
+) -> None:
+    """Places each saved setup's entry once, as a Dhan super order (entry, target, stop loss).
+
+    The order is a SELL LIMIT at the entry level, so it only fills when price rises to the
+    level. It is skipped while price is already at or above the level, matching the strategy
+    rule that price must be below the level before an entry can trigger.
+    """
+    today = current.date().isoformat()
+    with connect_db(path) as db:
+        if db.execute(
+            "SELECT 1 FROM trade_sessions WHERE session_date = ? AND status = 'complete'",
+            (today,),
+        ).fetchone() is None:
+            return
+        records = [
+            record
+            for record in _holdings_session_records(
+                db, current.date(), current.date(), path, only_day=current.date()
+            )
+            if _dhan_call_counts(db, f"entry:{today}:{record['option_type']}") == (0, 0)
+        ]
+    if not records:
+        return
+    warnings: list[str] = []
+    prices = _holdings_live_prices(api, records, warnings)
+    unknown = {item["security_id"] for item in records if item["security_id"] not in HOLDINGS_LOT_SIZES}
+    if unknown:
+        HOLDINGS_LOT_SIZES.update(_dhan_instrument_lot_sizes(unknown))
+    for record in records:
+        price = prices.get(record["security_id"])
+        lot_size = HOLDINGS_LOT_SIZES.get(record["security_id"])
+        if price is None or lot_size is None or price >= record["entry"]:
+            continue
+        payload = {
+            "dhanClientId": api.client_id,
+            "correlationId": f"kt-{today}-{record['option_type']}",
+            "transactionType": "SELL",
+            "exchangeSegment": DHAN_ORDER_SEGMENT,
+            "productType": DHAN_ORDER_PRODUCT_TYPE,
+            "orderType": "LIMIT",
+            "securityId": record["security_id"],
+            "quantity": lot_size,
+            "price": _tick_price(record["entry"]),
+            "targetPrice": _tick_price(record["target"]),
+            "stopLossPrice": _tick_price(record["stop"]),
+            "trailingJump": 0,
+        }
+        _send_dhan_order_call(
+            path, api,
+            call_key=f"entry:{today}:{record['option_type']}", action="entry", record=record,
+            method="POST", endpoint="/super/orders", payload=payload, current=current,
+        )
+
+
+def _apply_holding_gap_actions(path: Path, api: DhanApi, current: datetime) -> None:
+    """Pushes today's gap-up stop loss and gap-down market exit to the holdings' Dhan orders."""
+    today = current.date().isoformat()
+    with connect_db(path) as db:
+        orders = {
+            (row["session_date"], row["option_type"]): row["order_id"]
+            for row in db.execute("SELECT session_date, option_type, order_id FROM dhan_orders")
+        }
+    if not orders:
+        return
+    holdings = _market_holdings_payload(
+        path, HOLDINGS_DEFAULT_LOOKBACK_DAYS, current, live_quotes=False, persist=False
+    )["holdings"]
+    for row in holdings:
+        order_id = orders.get((row["session_date"], row["option_type"]))
+        if order_id is None:
+            continue
+        actions: list[tuple[str, float, dict[str, Any]]] = []
+        raised = [item for item in row["stop_adjustments"] if item["date"] == today]
+        if row["outcome"] == "open" and raised:
+            stop = _tick_price(raised[-1]["stop"])
+            actions.append(("gap_stop", stop, {"legName": "STOP_LOSS_LEG", "stopLossPrice": stop, "trailingJump": 0}))
+        if row["market_exit"] and (row["exit_time"] or "")[:10] == today:
+            price = _tick_price(row["exit_price"])
+            actions.append(("gap_target", price, {"legName": "TARGET_LEG", "targetPrice": price}))
+        for action, value, leg in actions:
+            call_key = f"{action}:{row['session_date']}:{row['option_type']}:{today}:{value:.2f}"
+            with connect_db(path) as db:
+                done, failed = _dhan_call_counts(db, call_key)
+            if done or failed >= DHAN_MAX_MODIFY_ATTEMPTS:
+                continue
+            _send_dhan_order_call(
+                path, api,
+                call_key=call_key, action=action, record=row, method="PUT",
+                endpoint=f"/super/orders/{order_id}",
+                payload={"dhanClientId": api.client_id, "orderId": order_id, **leg},
+                current=current, known_order_id=order_id,
+            )
+
+
+def _dhan_orders_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
+    """Background Dhan order automation. Does nothing unless a switch is turned on."""
+    current = (now or datetime.now(IST)).astimezone(IST)
+    with connect_db(path) as db:
+        strategy = _read_strategy_settings(db)
+        make_entry = strategy["make_entry_enabled"]
+        gap_actions = strategy["holding_gap_actions_enabled"]
+        if not (make_entry or gap_actions):
+            return
+        if not _calendar_status(db, current.date())["is_trading_day"]:
+            return
+        credentials = _ensure_dhan_credentials(db)
+    if credentials is None or not _live_test_can_start(current):
+        return
+    api = DhanApi(credentials)
+    if make_entry and current.time() >= _parse_entry_start(strategy["entry_start_time"]):
+        _place_entry_orders(path, api, current)
+    if gap_actions:
+        _apply_holding_gap_actions(path, api, current)
+
+
+def _dhan_calls_payload(db: sqlite3.Connection, limit: int = 50) -> dict[str, Any]:
+    calls = []
+    for row in db.execute(
+        """
+        SELECT call_id, action, session_date, option_type, contract, endpoint, request_json,
+               status, order_id, order_status, message, created_at
+        FROM dhan_api_calls ORDER BY call_id DESC LIMIT ?
+        """,
+        (limit,),
+    ):
+        item = dict(row)
+        item["request"] = json.loads(item.pop("request_json"))
+        item["action_label"] = DHAN_ACTION_LABELS[item["action"]]
+        calls.append(item)
+    return {"calls": calls}
+
+
 def _market_entries_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
     """Background trigger check: saves entry, target and stop-loss outcomes to the database.
 
@@ -3491,6 +3767,11 @@ def _market_report_payload(
     ]
     for row in rows:
         row["stop_adjusted"] = row["stop"] != row["planned_stop"]
+        row["market_exit"] = (
+            row["outcome"] == "target"
+            and row["exit_price"] is not None
+            and row["exit_price"] < row["target"]
+        )
         finish = row["exit_time"] or row["updated_at"]
         row["days_held"] = max(
             0, (datetime.fromisoformat(finish).date() - datetime.fromisoformat(row["entry_time"]).date()).days
@@ -3532,6 +3813,10 @@ REPORT_OUTCOME_LABELS = {
     "open": "Open", "target": "Target", "stop_loss": "Stop loss", "expired": "Expired",
 }
 REPORT_FILTERS = {"all", *REPORT_OUTCOME_LABELS}
+
+
+def _report_outcome_label(row: dict[str, Any]) -> str:
+    return MARKET_EXIT_REASON if row.get("market_exit") else REPORT_OUTCOME_LABELS[row["outcome"]]
 
 
 def _report_export_data(
@@ -3666,7 +3951,7 @@ def _build_xlsx(data: dict[str, Any]) -> bytes:
             row["session_date"], row["option_type"], _report_contract(row), row["expiry"],
             row["strike"], row["lot_size"], _report_stamp(row["entry_time"], iso=True),
             row["entry_price"], row["target"], row["stop"],
-            REPORT_OUTCOME_LABELS[row["outcome"]], _report_stamp(row["exit_time"], iso=True),
+            _report_outcome_label(row), _report_stamp(row["exit_time"], iso=True),
             row["exit_price"], row["last_price"], row["pnl_points"], row["pnl"], row["days_held"],
         ]
         for row in data["entries"]
@@ -3941,7 +4226,7 @@ def _build_pdf(data: dict[str, Any]) -> bytes:
                 datetime.fromisoformat(row["session_date"]).strftime("%d %b %y"),
                 row["option_type"], _report_contract(row), _report_stamp(row["entry_time"]),
                 number(row["entry_price"]), number(row["target"]), number(row["stop"]),
-                REPORT_OUTCOME_LABELS[outcome], "—" if open_entry else _report_stamp(row["exit_time"]),
+                _report_outcome_label(row), "—" if open_entry else _report_stamp(row["exit_time"]),
                 number(row["last_price"] if open_entry else row["exit_price"]),
                 f"{row['pnl_points']:+,.2f}", number(row["pnl"]),
             ],
@@ -4276,6 +4561,7 @@ def _live_monitor_tick(path: Path = DB_PATH, now: datetime | None = None) -> Non
 def _live_monitor(stop_event: threading.Event) -> None:
     last_logged = ""
     entries_logged = ""
+    orders_logged = ""
     while not stop_event.is_set():
         if _refresh_license_status()["active"]:
             try:
@@ -4301,6 +4587,15 @@ def _live_monitor(stop_event: threading.Event) -> None:
                     _console_log(message)
             else:
                 entries_logged = ""
+            try:
+                _dhan_orders_tick()
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                message = f"Dhan orders: {exc}"
+                if message != orders_logged:
+                    orders_logged = message
+                    _console_log(message)
+            else:
+                orders_logged = ""
         stop_event.wait(60)
 
 
@@ -5627,6 +5922,13 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"error": f"External data request failed: {exc}"},
                 )
             return
+        if parsed.path == "/api/dhan-orders":
+            try:
+                with connect_db() as db:
+                    self._send_json(HTTPStatus.OK, _dhan_calls_payload(db, 50))
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+            return
         if parsed.path == "/api/alerts":
             try:
                 with connect_db() as db:
@@ -6507,10 +6809,9 @@ class _TrayController:
             separator,
             {"key": "autostart", "label": "Start with Windows", "checked": _autostart_enabled(),
              "enabled": _autostart_command() is not None},
-            {"key": "data_folder", "label": "Open data folder"},
             separator,
             {"key": "version", "label": f"{APP_NAME} v{APP_VERSION}", "enabled": False},
-            {"key": "exit", "label": f"Exit {APP_NAME}"},
+            {"key": "exit", "label": "Quit and Exit"},
         ]
 
     def _toggle_strategy(self, key: str) -> None:
@@ -6568,8 +6869,6 @@ class _TrayController:
                 _set_autostart(not _autostart_enabled())
             except (RequestError, OSError) as exc:
                 _send_desktop_notification(APP_NAME, str(exc), "tray-autostart")
-        elif key == "data_folder":
-            os.startfile(str(DB_PATH.parent))  # type: ignore[attr-defined]
         elif key == "exit":
             self.shutdown()
 

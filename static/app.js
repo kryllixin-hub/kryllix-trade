@@ -197,6 +197,7 @@ function showView(view) {
     refreshHoldings();
     refitCharts();
   }
+  if (view === "rules") refreshDhanCalls();
   if (view === "backtest") {
     loadBacktestAvailability().catch((error) => notify(error.message, "error"));
     refreshLiveTest().catch((error) => notify(error.message, "error"));
@@ -426,7 +427,34 @@ async function refreshStrategySettings() {
     state.strategySettings.session_cutoff_time;
   document.querySelector("#entry-start-time").value =
     state.strategySettings.entry_start_time || "09:30";
+  document.querySelector("#make-entry-toggle").checked = state.strategySettings.make_entry_enabled === true;
+  document.querySelector("#gap-actions-toggle").checked = state.strategySettings.holding_gap_actions_enabled === true;
+  for (const id of ["#make-entry-toggle", "#gap-actions-toggle"]) {
+    document.querySelector(id).disabled = state.strategySettings.order_automation_available !== true;
+  }
   syncSessionAutomationToggles();
+}
+
+const DHAN_STATUS = { success: ["Successful", "win"], failed: ["Failed", "loss"] };
+
+function dhanCallRow(call) {
+  const [label, tone] = DHAN_STATUS[call.status] || [call.status, "idle"];
+  const request = JSON.stringify(call.request, null, 1);
+  return `<tr title="${h(`${call.endpoint}\n${request}`)}">
+    <td>${h(stampLabel(call.created_at))}</td>
+    <td>${h(call.action_label)}<small class="sub">${h(dateLabel(call.session_date, SHORT_DATE))}</small></td>
+    <td>${h(call.contract)}</td>
+    <td><span class="outcome-badge ${tone}">${h(label)}</span></td>
+    <td>${call.order_id ? `<code>${h(call.order_id)}</code>${call.order_status ? `<small class="sub">${h(call.order_status)}</small>` : ""}` : "—"}</td>
+    <td class="wrap-cell">${h(call.message)}</td>
+  </tr>`;
+}
+
+async function refreshDhanCalls() {
+  const { calls } = await request("/api/dhan-orders");
+  setHtml("#dhan-calls-body", calls.length
+    ? calls.map(dhanCallRow).join("")
+    : '<tr><td colspan="6"><p class="empty-state compact">No Dhan order calls yet. Both switches are off unless you turn them on.</p></td></tr>');
 }
 
 /* ───────── Charts ───────── */
@@ -937,7 +965,7 @@ function stopLevel(row) {
 
 function holdingRow(row) {
   const open = row.outcome === "open";
-  const [typeLabel] = HOLDING_TYPES[row.outcome] || [row.outcome];
+  const typeLabel = row.market_exit ? "Market exit" : (HOLDING_TYPES[row.outcome] || [row.outcome])[0];
   const tone = holdingTone(row);
   const exit = open
     ? `${amount(row.last_price)} <small>mark</small>`
@@ -1115,7 +1143,7 @@ function reportRows() {
 
 function reportRow(row) {
   const open = row.outcome === "open";
-  const [typeLabel] = HOLDING_TYPES[row.outcome] || [row.outcome];
+  const typeLabel = row.market_exit ? "Market exit" : (HOLDING_TYPES[row.outcome] || [row.outcome])[0];
   return `<tr>
     <td>${legPill(row.option_type)}</td>
     <td>${h(contractLabel(row))}</td>
@@ -1649,6 +1677,7 @@ function renderSettings(settings) {
     ["Main stop increase", `${settings.main_stop_pct}%`],
     ["Trailing stop increase", `${settings.trailing_stop_pct}%`],
     ["Holdings gap-up stop loss", `${settings.holdings_gap_stop_pct}%`],
+    ["Holdings gap-down target", "Market Exit"],
   ];
   document.querySelector("#playbook-summary").innerHTML = rows
     .map(([label, value]) => `<div><span>${h(label)}</span><strong>${h(value)}</strong></div>`)
@@ -1967,6 +1996,11 @@ document.querySelector("#holiday-source-form").addEventListener("submit", async 
     notify("Holiday data source saved. Refresh now to fetch its calendar.");
   } catch (error) { notify(error.message, "error"); }
 });
+window.setInterval(() => {
+  if (!document.hidden && document.querySelector("#view-rules").classList.contains("active")) {
+    refreshDhanCalls().catch(() => {});
+  }
+}, 15000);
 document.querySelector("#entry-start-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
