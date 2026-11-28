@@ -205,11 +205,14 @@ code. Market bars and option quotes come from Dhan.
 ## Required app license
 
 Kryllix Trade requires an active license. In your private Google Sheet, use the
-headers `Name`, `Email`, `License`, `StartDate`, `EndDate`, and `Status`
-(`ACTIVE` or `INACTIVE`). Add the `Status` column if it is not present.
+headers `Name`, `Email`, `License`, `StartDate`, `EndDate`, `Status`, and
+`MachineID` (`ACTIVE` or `INACTIVE` in the `Status` column). Add the `Status`
+and `MachineID` columns if they are not present. The app fills in `MachineID`
+when a license is first activated.
 
-1. Paste `static\license-service.gs` into the Sheet's Apps Script editor.
-2. Deploy it as a Web App that executes as you, with access set to anyone.
+1. Paste the updated `static\license-service.gs` into the Sheet's Apps Script
+   editor.
+2. Deploy a new Web App version that executes as you, with access set to anyone.
    Keep the Sheet itself private; the Web App returns only validation results.
 3. In **Settings & data → App license**, enter the matching email and license
    key. The deployed Apps Script URL is configured with the app.
@@ -218,10 +221,14 @@ StartDate and EndDate can be actual Google Sheets dates or text in `YYYY-MM-DD`
 format. The script also accepts slash-separated dates using the Sheet locale.
 
 The app rechecks the license with Google while running and provides no offline
-access when validation cannot be reached. **Remove license** clears the saved
-key from this device; set the Sheet's `Status` to `INACTIVE` to deactivate it
-centrally. License data, like Dhan credentials, is machine-bound and excluded
-from backups. Activate again after restoring to another device.
+access when validation cannot be reached. A license can be active on one
+machine at a time. Activating it on another machine transfers it there; the
+previous machine is locked the next time it checks the license (within about
+one minute while the app is running), with a message that the license was used
+on another machine. **Remove license** clears the saved key from this device;
+set the Sheet's `Status` to `INACTIVE` to deactivate it centrally. License data,
+like Dhan credentials, is machine-bound and excluded from backups. Activate
+again after restoring to another device.
 The Settings screen shows the license expiry date and the number of calendar
 days remaining, based on the app's India time zone.
 

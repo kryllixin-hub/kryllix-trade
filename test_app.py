@@ -143,6 +143,32 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(app._license_days_remaining("2026-11-18", today), -1)
         self.assertIsNone(app._license_days_remaining("", today))
 
+    def test_license_validation_sends_machine_id_and_activation_mode(self) -> None:
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(
+            {"active": True, "message": "License active."}
+        ).encode("utf-8")
+        machine_id = "b" * 32
+
+        with patch.object(app.urllib.request, "urlopen", return_value=response) as urlopen:
+            app._request_license_validation(
+                app.LICENSE_SERVICE_URL,
+                "trader@example.com",
+                "test-license",
+                machine_id,
+            )
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(
+            json.loads(request.data),
+            {
+                "email": "trader@example.com",
+                "license": "test-license",
+                "machine_id": machine_id,
+                "activate": False,
+            },
+        )
+
     def test_license_activation_uses_configured_service_url(self) -> None:
         with (
             patch.object(
@@ -162,11 +188,53 @@ class StrategyTests(unittest.TestCase):
                 self.db_path,
             )
 
-        validate.assert_called_once_with(
-            app.LICENSE_SERVICE_URL, "trader@example.com", "test-license"
+        validate.assert_called_once()
+        call_args = validate.call_args
+        self.assertEqual(
+            call_args.args[:3],
+            (app.LICENSE_SERVICE_URL, "trader@example.com", "test-license"),
         )
+        self.assertRegex(call_args.args[3], r"^[a-f0-9]{32}$")
+        self.assertEqual(call_args.kwargs, {"activate": True})
         self.assertTrue(status["active"])
         self.assertEqual(status["service_url"], app.LICENSE_SERVICE_URL)
+
+    def test_license_recheck_detects_transfer_without_reclaiming_license(self) -> None:
+        machine_id = "a" * 32
+        with (
+            patch.object(app, "_dpapi_transform", side_effect=lambda data, *, protect: data),
+            patch.object(
+                app,
+                "_request_license_validation",
+                return_value={
+                    "active": False,
+                    "message": "This license has been used on another machine.",
+                    "end_date": "2027-12-31",
+                    "name": "Test",
+                },
+            ) as validate,
+        ):
+            with app.connect_db(self.db_path) as db:
+                app._save_license_credentials(
+                    db,
+                    {
+                        "email": "trader@example.com",
+                        "license_key": "test-license",
+                        "machine_id": machine_id,
+                    },
+                )
+            status = app._refresh_license_status(self.db_path, force=True)
+
+        validate.assert_called_once_with(
+            app.LICENSE_SERVICE_URL,
+            "trader@example.com",
+            "test-license",
+            machine_id,
+        )
+        self.assertFalse(status["active"])
+        self.assertEqual(
+            status["message"], "This license has been used on another machine."
+        )
 
     def test_protected_api_is_denied_without_active_license(self) -> None:
         app._set_license_state(active=False, message="Activation required.")

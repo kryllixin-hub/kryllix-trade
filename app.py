@@ -85,7 +85,7 @@ DHAN_TOKEN_CHECK_SECONDS = 60
 DHAN_INSTRUMENT_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 MAX_INSTRUMENT_MASTER_BYTES = 100_000_000
 LICENSE_SERVICE_URL = (
-    "https://script.google.com/macros/s/AKfycbyB_X9dZcZFIqMj0iwQVxIEj6SP72SH2LR8pBPqh78-rDyV_6CsBIurixVGaJg9vdcq/exec"
+    "https://script.google.com/macros/s/AKfycbyLgVS4lAQhB9zhjXKNzvYeyjRgnAukC7QLCgP7ar8pFRS5ri2FYDxJnoDjMLsFjm-V/exec"
 )
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TH32CS_SNAPPROCESS = 0x00000002
@@ -373,7 +373,14 @@ def _load_license_credentials(db: sqlite3.Connection) -> dict[str, str] | None:
     license_key = credentials.get("license_key")
     if not isinstance(email, str) or not isinstance(license_key, str):
         raise RequestError("The saved license data is invalid. Activate it again.")
-    return {"email": email, "license_key": license_key}
+    machine_id = credentials.get("machine_id")
+    if not isinstance(machine_id, str) or not re.fullmatch(r"[a-f0-9]{32}", machine_id):
+        machine_id = uuid.uuid4().hex
+        credentials["machine_id"] = machine_id
+        _save_license_credentials(
+            db, {"email": email, "license_key": license_key, "machine_id": machine_id}
+        )
+    return {"email": email, "license_key": license_key, "machine_id": machine_id}
 
 
 def _save_license_credentials(
@@ -398,12 +405,22 @@ def _save_license_credentials(
 
 
 def _request_license_validation(
-    service_url: str, email: str, license_key: str
+    service_url: str,
+    email: str,
+    license_key: str,
+    machine_id: str,
+    *,
+    activate: bool = False,
 ) -> dict[str, Any]:
     request = urllib.request.Request(
         service_url,
         data=json.dumps(
-            {"email": email, "license": license_key},
+            {
+                "email": email,
+                "license": license_key,
+                "machine_id": machine_id,
+                "activate": activate,
+            },
             separators=(",", ":"),
         ).encode("utf-8"),
         headers={
@@ -526,6 +543,7 @@ def _refresh_license_status(
             _validate_license_service_url(service_url),
             credentials["email"],
             credentials["license_key"],
+            credentials["machine_id"],
         )
         if not result["active"]:
             return _set_license_state(
@@ -567,6 +585,13 @@ def activate_license(
         or re.search(r"[\x00-\x20\x7f]", license_key)
     ):
         raise RequestError("Enter a valid license key.")
+    with connect_db(path) as db:
+        existing_credentials = _load_license_credentials(db)
+    machine_id = (
+        existing_credentials["machine_id"]
+        if existing_credentials is not None
+        else uuid.uuid4().hex
+    )
     _set_license_state(
         active=False,
         message="Checking license with Google…",
@@ -574,7 +599,9 @@ def activate_license(
         service_url=service_url,
     )
     try:
-        result = _request_license_validation(service_url, email, license_key)
+        result = _request_license_validation(
+            service_url, email, license_key, machine_id, activate=True
+        )
     except RequestError as exc:
         _set_license_state(
             active=False,
@@ -595,7 +622,12 @@ def activate_license(
         raise RequestError(result["message"] or "This license is inactive or outside its valid dates.")
     with connect_db(path) as db:
         _save_license_credentials(
-            db, {"email": email, "license_key": license_key}
+            db,
+            {
+                "email": email,
+                "license_key": license_key,
+                "machine_id": machine_id,
+            },
         )
     return _set_license_state(
         active=True,

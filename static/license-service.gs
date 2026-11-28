@@ -1,10 +1,17 @@
 function doPost(event) {
+  const lock = LockService.getScriptLock();
   try {
+    lock.waitLock(10000);
     const request = JSON.parse(event.postData.contents);
     const email = String(request.email || "").trim().toLowerCase();
     const license = String(request.license || "").trim().toLowerCase();
+    const machineId = String(request.machine_id || "").trim().toLowerCase();
+    const activate = request.activate === true;
     if (!email || !license) {
       return response({ active: false, message: "Enter the license email and key." });
+    }
+    if (!/^[a-f0-9]{32}$/.test(machineId)) {
+      return response({ active: false, message: "Update the app to enable machine-bound licensing." });
     }
 
     const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
@@ -22,15 +29,16 @@ function doPost(event) {
       startDate: headers.indexOf("startdate"),
       endDate: headers.indexOf("enddate"),
       status: headers.indexOf("status"),
+      machineId: headers.indexOf("machineid"),
     };
     if (Object.values(columns).some((column) => column < 0)) {
       return response({
         active: false,
-        message: "Add the Name, Email, License, StartDate, EndDate, and Status headers.",
+        message: "Add the Name, Email, License, StartDate, EndDate, Status, and MachineID headers.",
       });
     }
 
-    const matches = values.slice(1).filter((row) =>
+    const matches = values.slice(1).map((row, index) => ({ row, index })).filter(({ row }) =>
       String(row[columns.email]).trim().toLowerCase() === email
       && String(row[columns.license]).trim().toLowerCase() === license
     );
@@ -38,7 +46,7 @@ function doPost(event) {
       return response({ active: false, message: "License or email was not found." });
     }
 
-    const row = matches[0];
+    const { row, index } = matches[0];
     if (String(row[columns.status]).trim().toUpperCase() !== "ACTIVE") {
       return response({ active: false, message: "This license has been deactivated." });
     }
@@ -61,14 +69,29 @@ function doPost(event) {
       return response({ active: false, message: `This license expired on ${endDate}.` });
     }
 
+    const assignedMachineId = String(row[columns.machineId] || "").trim().toLowerCase();
+    if (assignedMachineId && assignedMachineId !== machineId && !activate) {
+      return response({
+        active: false,
+        message: "This license has been used on another machine. Activate it here to transfer the license.",
+      });
+    }
+    if (assignedMachineId !== machineId) {
+      sheet.getRange(index + 2, columns.machineId + 1).setValue(machineId);
+    }
+
     return response({
       active: true,
-      message: "License active.",
+      message: assignedMachineId && assignedMachineId !== machineId
+        ? "License activated on this machine. The previous machine will be deactivated."
+        : "License active.",
       name: String(row[columns.name] || "").trim(),
       endDate: endDate,
     });
   } catch (error) {
     return response({ active: false, message: "License verification failed." });
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
   }
 }
 
