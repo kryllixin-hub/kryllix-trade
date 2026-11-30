@@ -1133,6 +1133,10 @@ class StrategyTests(unittest.TestCase):
                 "_build_dashboard",
                 return_value={
                     "recommendations": {"PUT": None, "CALL": recommendation},
+                    "gap_scenarios": {
+                        "PUT": {"status": "no_normal_setup"},
+                        "CALL": {"status": "not_triggered"},
+                    },
                     "settings": {"trailing_stop_pct": 10},
                 },
             ):
@@ -1228,6 +1232,10 @@ class StrategyTests(unittest.TestCase):
                 "_build_dashboard",
                 return_value={
                     "recommendations": {"PUT": recommendation, "CALL": None},
+                    "gap_scenarios": {
+                        "PUT": {"status": "not_triggered"},
+                        "CALL": {"status": "no_normal_setup"},
+                    },
                     "settings": {"trailing_stop_pct": 10},
                 },
             ):
@@ -2016,6 +2024,22 @@ class StrategyTests(unittest.TestCase):
 
     def test_live_monitor_starts_todays_test_once_and_then_refreshes_it(self) -> None:
         now = datetime(2026, 11, 26, 10, 0, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """
+                INSERT INTO trade_sessions
+                    (session_date, data_as_of, created_at, status, expiries_json)
+                VALUES ('2026-11-26', '2026-11-25', '2026-11-25T16:00:00+05:30',
+                        'complete', '[]')
+                """
+            )
+            app._ensure_gap_scenario_rows(db, "2026-11-26", now)
+            db.execute(
+                """
+                UPDATE session_gap_scenarios SET status = 'not_triggered'
+                WHERE session_date = '2026-11-26'
+                """
+            )
         with patch.object(app, "_start_live_test") as start, patch.object(app, "_refresh_live_test") as refresh:
             app._live_monitor_tick(self.db_path, now)
             start.assert_called_once()
@@ -2034,6 +2058,250 @@ class StrategyTests(unittest.TestCase):
             start.reset_mock()
             app._live_monitor_tick(self.db_path, now)
             start.assert_not_called()
+
+    def test_live_monitor_waits_for_both_gap_scenarios(self) -> None:
+        now = datetime(2026, 11, 26, 10, 0, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """
+                INSERT INTO trade_sessions
+                    (session_date, data_as_of, created_at, status, expiries_json)
+                VALUES ('2026-11-26', '2026-11-25', '2026-11-25T16:00:00+05:30',
+                        'complete', '[]')
+                """
+            )
+            app._ensure_gap_scenario_rows(db, "2026-11-26", now)
+
+        with patch.object(app, "_start_live_test") as start:
+            app._live_monitor_tick(self.db_path, now)
+            start.assert_not_called()
+            with app.connect_db(self.db_path) as db:
+                db.execute(
+                    """
+                    UPDATE session_gap_scenarios SET status = 'not_triggered'
+                    WHERE session_date = '2026-11-26'
+                    """
+                )
+            app._live_monitor_tick(self.db_path, now)
+            start.assert_called_once()
+
+    def test_first_15m_extremes_and_floored_gap_trigger(self) -> None:
+        candles = [
+            {
+                "time": datetime(2026, 11, 18, 9, minute, tzinfo=app.IST).isoformat(),
+                "high": high,
+                "low": low,
+            }
+            for minute, high, low in (
+                (14, 999, 1),
+                (15, 110, 96),
+                (29, 120, 97),
+                (30, 999, 1),
+            )
+        ]
+
+        self.assertEqual(
+            app._first_15m_extremes(candles),
+            {"high": 120, "low": 96, "candles": 2},
+        )
+        self.assertTrue(app._gap_window_is_complete(candles))
+        self.assertEqual(app._gap_trigger(216.95, 216), (216, False))
+        self.assertEqual(app._gap_trigger(216.95, 215.99), (216, True))
+        self.assertEqual(app._gap_trigger(197.15, 196.99), (197, True))
+
+    def test_gap_setup_uses_first_15m_levels_oi_and_earliest_expiry(self) -> None:
+        settings = {
+            "strike_step": 50,
+            "premium_pct": 0.85,
+            "min_open_interest": 32000,
+            "entry_discount_pct": 10,
+            "target_pct": 75,
+            "main_stop_pct": 75,
+            "trailing_stop_pct": 10,
+        }
+        reference = {"put_base": 25550, "call_base": 25100}
+        quotes = [
+            {
+                "expiry": "2026-12-08",
+                "strike": 25550,
+                "security_id": "first-expiry",
+                "open_interest": 50000,
+                "low_15m": 241.05,
+                "high_15m": 423.95,
+            },
+            {
+                "expiry": "2026-12-08",
+                "strike": 25500,
+                "security_id": "below-oi",
+                "open_interest": 31999,
+                "low_15m": 241,
+                "high_15m": 500,
+            },
+            {
+                "expiry": "2026-12-15",
+                "strike": 25550,
+                "security_id": "later-expiry",
+                "open_interest": 50000,
+                "low_15m": 218,
+                "high_15m": 500,
+            },
+        ]
+
+        recommendation, _ = app._calculate_gap_setup(
+            "PUT",
+            reference,
+            ["2026-12-08", "2026-12-15"],
+            quotes,
+            settings,
+        )
+
+        self.assertEqual(recommendation["security_id"], "first-expiry")
+        self.assertAlmostEqual(recommendation["levels"]["entry"], 216.945)
+        self.assertAlmostEqual(recommendation["levels"]["target"], 54.23625)
+        self.assertAlmostEqual(recommendation["levels"]["main_stop"], 379.65375)
+        self.assertAlmostEqual(recommendation["levels"]["trailing_stop"], 466.345)
+        self.assertAlmostEqual(recommendation["levels"]["stop_loss"], 379.65375)
+        no_match, _ = app._calculate_gap_setup(
+            "PUT",
+            reference,
+            ["2026-12-08"],
+            [{**quotes[0], "low_15m": 217.175}],
+            settings,
+        )
+        self.assertIsNone(no_match)
+
+    def test_backtest_replays_gap_trigger_and_selects_only_triggered_side(self) -> None:
+        session_day = date(2026, 11, 18)
+        settings = {
+            "underlying_security_id": 13,
+            "buffer_pct": 0,
+            "strike_step": 50,
+            "premium_pct": 0.85,
+            "min_open_interest": 32000,
+            "entry_discount_pct": 10,
+            "target_pct": 75,
+            "main_stop_pct": 75,
+            "trailing_stop_pct": 10,
+        }
+
+        def recommendation(
+            side: str, security_id: str, strike: int, entry: float
+        ) -> dict:
+            main_stop = entry * 1.75
+            trailing_stop = 500.0
+            return {
+                "option_type": side,
+                "expiry": "2026-12-08",
+                "strike": strike,
+                "security_id": security_id,
+                "levels": {
+                    "entry": entry,
+                    "target": entry * 0.25,
+                    "main_stop": main_stop,
+                    "trailing_stop": trailing_stop,
+                    "stop_loss": min(main_stop, trailing_stop),
+                },
+            }
+
+        normal_recommendations = {
+            "PUT": recommendation("PUT", "normal-put", 25650, 216.95),
+            "CALL": recommendation("CALL", "normal-call", 24950, 197.15),
+        }
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """
+                INSERT INTO trade_sessions
+                    (session_date, data_as_of, created_at, status, expiries_json)
+                VALUES ('2026-11-18', '2026-11-17', '2026-11-18T16:00:00+05:30',
+                        'complete', '["2026-12-08"]')
+                """
+            )
+            db.executemany(
+                """
+                INSERT INTO session_option_quotes
+                    (session_date, expiry, option_type, strike, security_id,
+                     last_price, high_2d, low_2d, open_interest, updated_at)
+                VALUES ('2026-11-18', '2026-12-08', ?, ?, ?, 250, 400, 200,
+                        50000, '2026-11-18T16:00:00+05:30')
+                """,
+                [
+                    ("PUT", 25650, "normal-put"),
+                    ("CALL", 24950, "normal-call"),
+                    ("PUT", 25600, "gap-put"),
+                ],
+            )
+
+        def fake_dashboard(db, selected_date):
+            scenarios = app._read_gap_scenarios(db, selected_date.isoformat())
+            source = {
+                "recommendations": normal_recommendations,
+                "gap_scenarios": scenarios,
+            }
+            return {
+                **source,
+                "active_recommendations": {
+                    side: app._execution_recommendation(source, side)
+                    for side in ("PUT", "CALL")
+                },
+                "expiries": ["2026-12-08"],
+            }
+
+        def candle(minute: int, high: float, low: float) -> dict:
+            return {
+                "time": datetime(
+                    2026, 11, 18, 9, minute, tzinfo=app.IST
+                ).isoformat(),
+                "high": high,
+                "low": low,
+            }
+
+        bars_by_security = {
+            "13": [candle(15, 25560, 24980), candle(29, 25500, 25000)],
+            "normal-put": [candle(15, 242, 215.99), candle(29, 230, 216)],
+            "normal-call": [candle(15, 220, 197), candle(29, 215, 198)],
+            "gap-put": [candle(15, 423.95, 241.05), candle(29, 400, 242)],
+        }
+
+        def fake_intraday(
+            _api, security_id, start, end, **kwargs
+        ):
+            self.assertEqual(start, session_day)
+            self.assertEqual(end, session_day)
+            self.assertEqual(kwargs["end_time"].time(), datetime_time(9, 30))
+            return {session_day: bars_by_security[str(security_id)]}
+
+        real_datetime = app.datetime
+
+        class FixedAfterClose(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 11, 18, 16, 0, tzinfo=app.IST)
+
+        with (
+            patch.object(app, "_read_settings", return_value=settings),
+            patch.object(app, "_build_dashboard", side_effect=fake_dashboard),
+            patch.object(app, "_dhan_intraday_bars", side_effect=fake_intraday),
+            patch.object(app.time, "sleep"),
+            patch.object(app, "datetime", FixedAfterClose),
+        ):
+            app._replay_backtest_gap_scenarios(
+                self.db_path, MagicMock(), session_day, session_day
+            )
+            with app.connect_db(self.db_path) as db:
+                scenarios = app._read_gap_scenarios(db, session_day.isoformat())
+                records = app._prepare_backtest_records(
+                    db, session_day, session_day
+                )
+
+        self.assertEqual(scenarios["PUT"]["status"], "triggered")
+        self.assertEqual(
+            scenarios["PUT"]["recommendation"]["security_id"], "gap-put"
+        )
+        self.assertEqual(scenarios["CALL"]["status"], "not_triggered")
+        self.assertEqual(
+            {record["option_type"]: record["security_id"] for record in records},
+            {"PUT": "gap-put", "CALL": "normal-call"},
+        )
 
     def test_dhan_intraday_option_bars_parse_one_minute_candles(self) -> None:
         api = MagicMock()
@@ -2281,6 +2549,7 @@ class StrategyTests(unittest.TestCase):
             patch.object(app, "_load_dhan_credentials", return_value={"client_id": "test"}),
             patch.object(app, "DhanApi"),
             patch.object(app, "_load_profile"),
+            patch.object(app, "_replay_backtest_gap_scenarios"),
             patch.object(app, "_dhan_instrument_lot_sizes", return_value={"put-id": 50, "call-id": 50}),
             patch.object(app, "_dhan_intraday_option_bars", return_value={}),
         ):
@@ -3470,6 +3739,55 @@ class StrategyTests(unittest.TestCase):
         self.assertFalse(payload["can_start"])
         self.assertFalse(payload["market_open"])
         self.assertEqual(payload["today"], "2026-11-19")
+
+    def test_live_test_waits_until_gap_check_is_complete(self) -> None:
+        day = date(2026, 11, 19)
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """
+                INSERT INTO trade_sessions
+                    (session_date, data_as_of, created_at, status, expiries_json)
+                VALUES ('2026-11-19', '2026-11-18', '2026-11-18T16:00:00+05:30',
+                        'complete', '[]')
+                """
+            )
+            app._ensure_gap_scenario_rows(
+                db, day.isoformat(), datetime(2026, 11, 19, 9, 15, tzinfo=app.IST)
+            )
+
+        real_datetime = app.datetime
+
+        class BeforeWindowEnd(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 11, 19, 9, 29, tzinfo=app.IST)
+
+        with app.connect_db(self.db_path) as db, patch.object(
+            app, "datetime", BeforeWindowEnd
+        ):
+            payload = app._live_test_payload(db)
+        self.assertFalse(payload["can_start"])
+        self.assertEqual(payload["gap_check_status"], "waiting")
+
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """
+                UPDATE session_gap_scenarios SET status = 'not_triggered'
+                WHERE session_date = '2026-11-19'
+                """
+            )
+
+        class AfterWindowEnd(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 11, 19, 9, 31, tzinfo=app.IST)
+
+        with app.connect_db(self.db_path) as db, patch.object(
+            app, "datetime", AfterWindowEnd
+        ):
+            payload = app._live_test_payload(db)
+        self.assertTrue(payload["can_start"])
+        self.assertEqual(payload["gap_check_status"], "ready")
 
     def test_automatic_dhan_session_fetches_bars_chain_and_option_history(self) -> None:
         def epoch(day: int, minute: int = 0) -> int:

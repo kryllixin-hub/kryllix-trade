@@ -187,6 +187,10 @@
             <article class="metric-card accent-card"><div class="metric-label">Put sell strike <span class="metric-symbol">P</span></div><strong id="metric-put">—</strong><small>Buffered and rounded up to strike step</small></article>
             <article class="metric-card"><div class="metric-label">Call sell strike <span class="metric-symbol">C</span></div><strong id="metric-call">—</strong><small>Buffered and rounded down to strike step</small></article>
           </div>
+          <article class="panel gap-reference-panel">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>Gap-in scenario · 09:15–09:30</h2><p>Normal two-day values remain above; this separate reference is used only when a side triggers.</p></div></div></div>
+            <div class="reference-list" data-gap-reference></div>
+          </article>
 
           <div class="section-heading setup-heading">
             <div><div class="eyebrow">RULE 04 · PREMIUM + OPEN INTEREST</div><h2>Potential setups</h2></div>
@@ -305,6 +309,10 @@
             <article class="panel">
               <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-info"/></svg></span><div><h2>Reference levels</h2><p>Calculated from your two latest sessions.</p></div></div></div>
               <div class="reference-list" id="reference-levels"></div>
+            </article>
+            <article class="panel">
+              <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>Gap-in references</h2><p>NIFTY 09:15–09:30 high/low, kept separate from normal values.</p></div></div></div>
+              <div class="reference-list" data-gap-reference></div>
             </article>
           </div>
           <article class="panel table-panel">
@@ -484,6 +492,7 @@
               <a href="#docs-parameters">Parameters &amp; examples</a>
               <a href="#docs-references">NIFTY references</a>
               <a href="#docs-selection">Option selection</a>
+              <a href="#docs-gap">Gap regeneration</a>
               <a href="#docs-levels">Trade levels</a>
               <a href="#docs-simulation">Backtest &amp; Live Test</a>
               <a href="#docs-holdings">Carried holdings</a>
@@ -560,6 +569,21 @@
               <li>The premium comparison is strict: a low exactly equal to the threshold does not qualify. OI equal to the minimum does qualify.</li>
             </ol>
             <p><strong>Selection example:</strong> for a 25,000 strike with a 0.85% threshold, the minimum is 212.50. A two-session low of 230 passes the premium check; a low of 212.50 does not. The quote still needs OI of at least 32,000 and must be in the earliest expiry with a qualifying quote.</p>
+          </article>
+
+          <article class="panel docs-panel" id="docs-gap">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>First-15-minute gap regeneration</h2><p>The normal two-day setup is preserved for comparison; only a triggered side receives a separate gap setup.</p></div></div></div>
+            <ol class="rule-list">
+              <li>After the 09:15–09:30 IST window has completed, inspect the originally selected PUT and CALL contracts independently. For each side, compare its lowest option premium in that window with the whole-rupee floor of the normal entry. For example, 216.95 floors to 216; a low strictly below 216 triggers regeneration. A low equal to 216 does not.</li>
+              <li>If a side does not trigger, its normal two-day recommendation stays active. If only PUT triggers, only PUT is regenerated; CALL remains normal, and vice versa.</li>
+              <li>For a triggered side, calculate the alternative strike reference from NIFTY's 09:15–09:30 high (PUT) or low (CALL), apply the configured buffer, round up/down to the strike step, and build ten candidate strikes.</li>
+              <li>For the live session, each candidate uses its own 09:15–09:30 option candles and fresh option-chain OI. A quote qualifies when its 15-minute low is strictly above <code>strike × premium_pct / 100</code> and OI meets the configured minimum. Choose the earliest expiry with a qualifying quote, then the qualifying quote with the smallest premium excess.</li>
+              <li>For the selected gap quote, entry is its 15-minute low discounted by the configured entry percentage. Target and MSL use the same configured level formulas as the normal setup. TSL uses the selected contract's 15-minute high increased by the trailing-stop percentage; stop loss is the minimum of MSL and available TSL.</li>
+              <li>The Dashboard and Overview show the normal setup and separate gap result. Market Data shows both reference sets; Option chain shows the normal and gap ladders. When triggered, Holdings, Market Report, Backtest and Live Test use the gap-generated setup.</li>
+              <li>If the trigger fires but no gap quote has enough 15-minute data and qualifying OI/premium, that side is disabled for Holdings and tests; the app does not fall back silently to the normal entry. Live Test waits until both 09:15–09:30 checks are complete.</li>
+            </ol>
+            <p><strong>Example trigger:</strong> a normal PUT entry of 216.95 has a floor of 216. If its contract's 15-minute low is 215.80, PUT regenerates using the NIFTY and option 15-minute inputs. If the CALL's 15-minute low is not below its own floored normal entry, CALL remains unchanged.</p>
+            <p>Backtest replays the trigger independently for every historical session. For older sessions without a saved result, it fetches that date's NIFTY and exact-option 09:15–09:30 candles and uses the session's saved option-chain OI and contract IDs; a triggered side uses the same candidate and level formulas. If required NIFTY or original-contract candles are missing, the backtest reports the error and does not fall back to normal values. If no saved-chain candidate qualifies, only that side is disabled for that date.</p>
           </article>
 
           <article class="panel docs-panel" id="docs-levels">
@@ -640,7 +664,7 @@
             <h3 class="docs-subheading">Implementation map</h3>
             <p>These are the main code paths behind the documented behavior. The functions are in <code>src/app.py</code> unless noted:</p>
             <ul class="rule-list">
-              <li><code>_build_dashboard</code>, <code>_strike_step_round</code> and <code>next_expiries</code> build NIFTY references, candidate strikes, selection and planned levels.</li>
+              <li><code>_build_dashboard</code>, <code>_strike_step_round</code> and <code>next_expiries</code> build normal NIFTY references, candidate strikes, selection and planned levels; <code>_refresh_gap_scenarios</code> and <code>_replay_backtest_gap_scenarios</code> evaluate the 15-minute live and historical alternatives.</li>
               <li><code>_simulate_short_option_intraday</code> handles candle-based entries, re-entries, exits and per-entry P&amp;L; <code>_summarize_backtest</code> builds backtest totals and the equity curve.</li>
               <li><code>_simulate_first_entry_holding</code> follows carried positions and applies TSL and gap rules; <code>_evaluate_holdings</code> determines the data-through date.</li>
               <li><code>_persist_market_entries</code> saves holding values and dated TSL history. <code>_load_market_entry_tsl_history</code> returns that history to Holdings and Market Report.</li>

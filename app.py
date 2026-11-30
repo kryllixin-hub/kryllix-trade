@@ -721,6 +721,17 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (session_date, expiry, option_type, strike)
             );
+            CREATE TABLE IF NOT EXISTS session_gap_scenarios (
+                session_date TEXT NOT NULL REFERENCES trade_sessions(session_date) ON DELETE CASCADE,
+                option_type TEXT NOT NULL CHECK (option_type IN ('PUT', 'CALL')),
+                status TEXT NOT NULL CHECK (
+                    status IN ('pending', 'not_triggered', 'triggered', 'unavailable', 'failed', 'no_normal_setup')
+                ),
+                result_json TEXT NOT NULL DEFAULT '{}',
+                error_message TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, option_type)
+            );
             CREATE TABLE IF NOT EXISTS backtest_runs (
                 run_id TEXT PRIMARY KEY,
                 status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'failed')),
@@ -2111,6 +2122,10 @@ def save_next_trade_session(
                 ],
             )
             db.execute(
+                "DELETE FROM session_gap_scenarios WHERE session_date = ?",
+                (preview["session_date"],),
+            )
+            db.execute(
                 "DELETE FROM session_option_quotes WHERE session_date = ?",
                 (preview["session_date"],),
             )
@@ -2136,6 +2151,9 @@ def save_next_trade_session(
                     )
                     for quote in preview["quotes"]
                 ],
+            )
+            _ensure_gap_scenario_rows(
+                db, preview["session_date"], datetime.now(IST)
             )
         key = _session_state_key(path, session_date)
         with SESSION_PREVIEW_LOCK:
@@ -2459,6 +2477,30 @@ def _build_dashboard(
         reverse=True,
     )
 
+    gap_scenarios = _read_gap_scenarios(db, selected_date.isoformat())
+    for option_type in ("PUT", "CALL"):
+        gap_scenarios.setdefault(
+            option_type,
+            {
+                "status": "not_recorded",
+                "recommendation": None,
+                "error_message": "",
+                "updated_at": "",
+            },
+        )
+    gap_market = next(
+        (
+            scenario.get("reference")
+            for scenario in gap_scenarios.values()
+            if scenario.get("reference")
+        ),
+        None,
+    )
+    dashboard_data = {
+        "recommendations": recommendations,
+        "gap_scenarios": gap_scenarios,
+    }
+
     return {
         "settings": settings,
         "strategy_settings": _read_strategy_settings(db),
@@ -2467,6 +2509,12 @@ def _build_dashboard(
         "expiries": [expiry.isoformat() for expiry in expiries],
         "strikes": strikes,
         "recommendations": recommendations,
+        "gap_scenarios": gap_scenarios,
+        "gap_market": gap_market,
+        "active_recommendations": {
+            option_type: _execution_recommendation(dashboard_data, option_type)
+            for option_type in ("PUT", "CALL")
+        },
         "trade_session": dict(session) if session else None,
         "calendar": _calendar_status(db, selected_date),
         "session_history": session_history,
@@ -2491,6 +2539,27 @@ def _dhan_intraday_option_bars(
     *,
     end_time: datetime | None = None,
 ) -> dict[date, list[dict[str, Any]]]:
+    return _dhan_intraday_bars(
+        api,
+        security_id,
+        start,
+        end,
+        exchange_segment="NSE_FNO",
+        instrument="OPTIDX",
+        end_time=end_time,
+    )
+
+
+def _dhan_intraday_bars(
+    api: DhanApi,
+    security_id: str,
+    start: date,
+    end: date,
+    *,
+    exchange_segment: str,
+    instrument: str,
+    end_time: datetime | None = None,
+) -> dict[date, list[dict[str, Any]]]:
     candles: dict[date, list[dict[str, Any]]] = {}
     chunk_start = start
     while chunk_start <= end:
@@ -2504,8 +2573,8 @@ def _dhan_intraday_option_bars(
             "/charts/intraday",
             {
                 "securityId": security_id,
-                "exchangeSegment": "NSE_FNO",
-                "instrument": "OPTIDX",
+                "exchangeSegment": exchange_segment,
+                "instrument": instrument,
                 "interval": 1,
                 "oi": False,
                 "fromDate": f"{chunk_start.isoformat()} 09:15:00",
@@ -2567,6 +2636,814 @@ def _dhan_intraday_option_bars(
     for day_candles in candles.values():
         day_candles.sort(key=lambda candle: candle["timestamp"])
     return candles
+
+
+GAP_SCENARIO_LOCK = threading.Lock()
+GAP_SCENARIO_RETRY_SECONDS = 60
+GAP_SCENARIO_FINAL_STATUSES = {
+    "not_triggered", "triggered", "unavailable", "no_normal_setup"
+}
+
+
+def _first_15m_extremes(candles: list[dict[str, Any]]) -> dict[str, Any] | None:
+    window = [
+        candle
+        for candle in candles
+        if datetime_time(9, 15)
+        <= datetime.fromisoformat(candle["time"]).astimezone(IST).time()
+        < datetime_time(9, 30)
+    ]
+    if not window:
+        return None
+    return {
+        "high": max(candle["high"] for candle in window),
+        "low": min(candle["low"] for candle in window),
+        "candles": len(window),
+    }
+
+
+def _gap_window_is_complete(candles: list[dict[str, Any]]) -> bool:
+    window_times = [
+        datetime.fromisoformat(candle["time"]).astimezone(IST).time()
+        for candle in candles
+        if datetime_time(9, 15)
+        <= datetime.fromisoformat(candle["time"]).astimezone(IST).time()
+        < datetime_time(9, 30)
+    ]
+    return bool(window_times) and max(window_times) >= datetime_time(9, 29)
+
+
+def _gap_trigger(entry: float, window_low: float) -> tuple[int, bool]:
+    entry_floor = math.floor(entry)
+    return entry_floor, window_low < entry_floor
+
+
+def _calculate_gap_setup(
+    option_type: str,
+    reference: dict[str, float],
+    expiries: list[str],
+    quotes: list[dict[str, Any]],
+    settings: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    is_put = option_type == "PUT"
+    base = reference["put_base"] if is_put else reference["call_base"]
+    direction = -1 if is_put else 1
+    strikes = [
+        {
+            "strike": base + direction * settings["strike_step"] * offset,
+            "target_premium": (
+                (base + direction * settings["strike_step"] * offset)
+                * settings["premium_pct"] / 100
+            ),
+        }
+        for offset in range(10)
+    ]
+    candidates = [
+        quote
+        for quote in quotes
+        if any(
+            math.isclose(float(quote["strike"]), row["strike"], abs_tol=0.001)
+            for row in strikes
+        )
+    ]
+    for expiry in expiries:
+        eligible = [
+            {
+                **quote,
+                "premium": quote["low_15m"],
+                "target_premium": quote["strike"] * settings["premium_pct"] / 100,
+                "two_day_high": quote["high_15m"],
+                "option_type": option_type,
+            }
+            for quote in candidates
+            if quote["expiry"] == expiry
+            and quote.get("low_15m") is not None
+            and quote["low_15m"]
+            > quote["strike"] * settings["premium_pct"] / 100
+            and quote.get("open_interest") is not None
+            and quote["open_interest"] >= settings["min_open_interest"]
+        ]
+        if eligible:
+            recommendation = min(
+                eligible,
+                key=lambda quote: quote["premium"] - quote["target_premium"],
+            )
+            entry = recommendation["premium"] * (
+                1 - settings["entry_discount_pct"] / 100
+            )
+            main_stop = entry * (1 + settings["main_stop_pct"] / 100)
+            high_15m = recommendation["high_15m"]
+            trailing_stop = (
+                high_15m * (1 + settings["trailing_stop_pct"] / 100)
+                if high_15m is not None
+                else None
+            )
+            stops = [
+                level for level in (main_stop, trailing_stop)
+                if level is not None
+            ]
+            recommendation["levels"] = {
+                "entry": entry,
+                "target": entry * (1 - settings["target_pct"] / 100),
+                "main_stop": main_stop,
+                "trailing_stop": trailing_stop,
+                "stop_loss": min(stops),
+            }
+            return recommendation, strikes
+    return None, strikes
+
+
+def _refresh_gap_scenarios(
+    path: Path = DB_PATH, now: datetime | None = None
+) -> None:
+    current = (now or datetime.now(IST)).astimezone(IST)
+    if current.time() < datetime_time(9, 31) or not GAP_SCENARIO_LOCK.acquire(blocking=False):
+        return
+    try:
+        session_date = current.date().isoformat()
+        with connect_db(path) as db:
+            session = db.execute(
+                """
+                SELECT status, expiries_json FROM trade_sessions
+                WHERE session_date = ?
+                """,
+                (session_date,),
+            ).fetchone()
+            if session is None or session["status"] != "complete":
+                return
+            _ensure_gap_scenario_rows(db, session_date, current)
+            existing = _read_gap_scenarios(db, session_date)
+            if len(existing) == 2 and all(
+                item["status"] in GAP_SCENARIO_FINAL_STATUSES
+                for item in existing.values()
+            ):
+                return
+            recent_failure = max(
+                (
+                    datetime.fromisoformat(item["updated_at"]).astimezone(IST)
+                    for item in existing.values()
+                    if item["status"] == "failed"
+                ),
+                default=None,
+            )
+            if recent_failure and (
+                current - recent_failure
+            ).total_seconds() < GAP_SCENARIO_RETRY_SECONDS:
+                return
+            credentials = _ensure_dhan_credentials(db, current)
+            if credentials is None:
+                raise RequestError("Authorize Dhan to evaluate the first-15-minute gap scenario.")
+            settings = _read_settings(db)
+            dashboard = _build_dashboard(db, current.date())
+            normal_recommendations = dashboard["recommendations"]
+            expiries = json.loads(session["expiries_json"])
+            if not expiries:
+                expiries = dashboard["expiries"]
+        if not expiries:
+            raise RequestError("The saved session has no option expiries for gap regeneration.")
+
+        api = DhanApi(credentials)
+        _load_profile(api)
+        index_bars = _dhan_intraday_bars(
+            api,
+            str(settings["underlying_security_id"]),
+            current.date(),
+            current.date(),
+            exchange_segment="IDX_I",
+            instrument="INDEX",
+            end_time=current,
+        ).get(current.date(), [])
+        nifty_window = _first_15m_extremes(index_bars)
+        if nifty_window is None:
+            raise DhanApiError(
+                f"Dhan returned no NIFTY candles for 09:15-09:30 on {session_date}."
+            )
+        if not _gap_window_is_complete(index_bars):
+            raise DhanApiError(
+                f"The NIFTY 09:15-09:30 candle window is incomplete for {session_date}."
+            )
+        buffer = settings["buffer_pct"] / 100
+        reference = {
+            "nifty_high_15m": nifty_window["high"],
+            "nifty_low_15m": nifty_window["low"],
+            "put_base": _strike_step_round(
+                nifty_window["high"] * (1 + buffer),
+                settings["strike_step"],
+                "up",
+            ),
+            "call_base": _strike_step_round(
+                nifty_window["low"] * (1 - buffer),
+                settings["strike_step"],
+                "down",
+            ),
+        }
+
+        option_windows: dict[str, dict[str, Any] | None] = {}
+        trigger_results: dict[str, dict[str, Any]] = {}
+        triggered_sides: list[str] = []
+        for option_type in ("PUT", "CALL"):
+            recommendation = normal_recommendations[option_type]
+            if recommendation is None:
+                trigger_results[option_type] = {
+                    "status": "no_normal_setup",
+                    "reference": reference,
+                    "recommendation": None,
+                    "message": "There is no normal setup to compare with the 15-minute window.",
+                }
+                continue
+            raw_security_id = recommendation.get("security_id")
+            if not raw_security_id:
+                raise RequestError(
+                    f"The normal {option_type} setup has no Dhan contract ID for gap checking."
+                )
+            security_id = str(raw_security_id)
+            if security_id not in option_windows:
+                option_bars = _dhan_intraday_option_bars(
+                    api,
+                    security_id,
+                    current.date(),
+                    current.date(),
+                    end_time=current,
+                ).get(current.date(), [])
+                option_windows[str(security_id)] = _first_15m_extremes(option_bars)
+            option_window = option_windows[str(security_id)]
+            if option_window is None:
+                raise DhanApiError(
+                    f"Dhan returned no 09:15-09:30 candles for the normal {option_type} contract."
+                )
+            entry_floor, triggered = _gap_trigger(
+                recommendation["levels"]["entry"], option_window["low"]
+            )
+            trigger_results[option_type] = {
+                "status": "pending" if triggered else "not_triggered",
+                "triggered": triggered,
+                "normal_entry": recommendation["levels"]["entry"],
+                "entry_floor": entry_floor,
+                "normal_contract": {
+                    "expiry": recommendation["expiry"],
+                    "strike": recommendation["strike"],
+                    "security_id": security_id,
+                },
+                "option_window": option_window,
+                "reference": reference,
+                "recommendation": None,
+                "message": (
+                    "The 15-minute low is below the floored normal entry; regenerating this side."
+                    if triggered
+                    else "The 15-minute low did not break the floored normal entry; normal setup remains active."
+                ),
+            }
+            if triggered:
+                triggered_sides.append(option_type)
+
+        gap_strikes: dict[str, list[dict[str, Any]]] = {}
+        gap_quotes: dict[str, list[dict[str, Any]]] = {
+            side: [] for side in triggered_sides
+        }
+        gap_recommendations: dict[str, dict[str, Any] | None] = {}
+        if triggered_sides:
+            gap_strikes = {
+                side: [
+                    {
+                        "strike": (
+                            reference["put_base"]
+                            if side == "PUT" else reference["call_base"]
+                        )
+                        + (-1 if side == "PUT" else 1)
+                        * settings["strike_step"] * offset,
+                        "target_premium": (
+                            (
+                                reference["put_base"]
+                                if side == "PUT" else reference["call_base"]
+                            )
+                            + (-1 if side == "PUT" else 1)
+                            * settings["strike_step"] * offset
+                        ) * settings["premium_pct"] / 100,
+                    }
+                    for offset in range(10)
+                ]
+                for side in triggered_sides
+            }
+            latest_chain_request = 0.0
+            last_contract_request = 0.0
+            for expiry in expiries:
+                since_request = time.monotonic() - latest_chain_request
+                if latest_chain_request and since_request < 3.05:
+                    time.sleep(3.05 - since_request)
+                chain = _option_chain(
+                    api, int(settings["underlying_security_id"]),
+                    date.fromisoformat(expiry),
+                )
+                latest_chain_request = time.monotonic()
+                for side in triggered_sides:
+                    side_key = "pe" if side == "PUT" else "ce"
+                    for strike_row in gap_strikes[side]:
+                        strike = strike_row["strike"]
+                        strike_data = next(
+                            (
+                                value for key, value in chain.items()
+                                if math.isclose(float(key), strike, abs_tol=0.001)
+                            ),
+                            None,
+                        )
+                        option = (
+                            strike_data.get(side_key)
+                            if isinstance(strike_data, dict) else None
+                        )
+                        if not isinstance(option, dict) or not option.get("security_id"):
+                            gap_quotes[side].append({
+                                "expiry": expiry,
+                                "option_type": side,
+                                "strike": strike,
+                                "target_premium": strike_row["target_premium"],
+                                "last_price": None,
+                                "open_interest": None,
+                                "security_id": None,
+                                "high_15m": None,
+                                "low_15m": None,
+                            })
+                            continue
+                        try:
+                            last_price = float(option.get("last_price") or 0)
+                            oi_value = float(option.get("oi") or 0)
+                        except (TypeError, ValueError) as exc:
+                            raise DhanApiError(
+                                "Dhan returned an invalid gap-scenario premium or OI."
+                            ) from exc
+                        if (
+                            not math.isfinite(last_price) or last_price < 0
+                            or not math.isfinite(oi_value)
+                            or not oi_value.is_integer() or oi_value < 0
+                        ):
+                            raise DhanApiError(
+                                "Dhan returned an invalid gap-scenario premium or OI."
+                            )
+                        security_id = str(option["security_id"])
+                        window = option_windows.get(security_id)
+                        if oi_value >= settings["min_open_interest"] and window is None:
+                            since_contract_request = (
+                                time.monotonic() - last_contract_request
+                            )
+                            if last_contract_request and since_contract_request < 0.21:
+                                time.sleep(0.21 - since_contract_request)
+                            option_bars = _dhan_intraday_option_bars(
+                                api,
+                                security_id,
+                                current.date(),
+                                current.date(),
+                                end_time=current,
+                            ).get(current.date(), [])
+                            last_contract_request = time.monotonic()
+                            window = _first_15m_extremes(option_bars)
+                            option_windows[security_id] = window
+                        gap_quotes[side].append({
+                            "expiry": expiry,
+                            "option_type": side,
+                            "strike": strike,
+                            "target_premium": strike_row["target_premium"],
+                            "last_price": last_price,
+                            "open_interest": int(oi_value),
+                            "security_id": security_id,
+                            "high_15m": window["high"] if window else None,
+                            "low_15m": window["low"] if window else None,
+                        })
+            for side in triggered_sides:
+                recommendation, _ = _calculate_gap_setup(
+                    side, reference, expiries, gap_quotes[side], settings
+                )
+                gap_recommendations[side] = recommendation
+                trigger_results[side]["status"] = (
+                    "triggered" if recommendation is not None else "unavailable"
+                )
+                trigger_results[side]["recommendation"] = recommendation
+                trigger_results[side]["strikes"] = gap_strikes[side]
+                trigger_results[side]["quotes"] = gap_quotes[side]
+                if recommendation is None:
+                    trigger_results[side]["message"] = (
+                        "The trigger fired, but no 15-minute option quote met the premium and OI rules. "
+                        "This side is disabled for trading and tests."
+                    )
+
+        with connect_db(path) as db:
+            for side, result in trigger_results.items():
+                db.execute(
+                    """
+                    UPDATE session_gap_scenarios
+                    SET status = ?, result_json = ?, error_message = '', updated_at = ?
+                    WHERE session_date = ? AND option_type = ?
+                    """,
+                    (
+                        result["status"],
+                        json.dumps(result, separators=(",", ":")),
+                        current.isoformat(timespec="seconds"),
+                        session_date,
+                        side,
+                    ),
+                )
+    except (DhanApiError, RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        message = str(exc)
+        try:
+            with connect_db(path) as db:
+                _ensure_gap_scenario_rows(db, current.date().isoformat(), current)
+                db.execute(
+                    """
+                    UPDATE session_gap_scenarios
+                    SET status = 'failed', error_message = ?, updated_at = ?
+                    WHERE session_date = ? AND status IN ('pending', 'failed')
+                    """,
+                    (
+                        message[:500],
+                        current.isoformat(timespec="seconds"),
+                        current.date().isoformat(),
+                    ),
+                )
+        except sqlite3.Error as database_error:
+            _console_log(f"Could not persist gap-scenario error: {database_error}")
+        _console_log(f"Gap-scenario generation failed for {current.date()}: {message}")
+    finally:
+        GAP_SCENARIO_LOCK.release()
+
+
+def _replay_backtest_gap_scenarios(
+    path: Path,
+    api: DhanApi,
+    start: date,
+    end: date,
+) -> None:
+    if not GAP_SCENARIO_LOCK.acquire(blocking=False):
+        raise RequestError("A gap-scenario check is already running. Retry the backtest shortly.")
+    try:
+        with connect_db(path) as db:
+            session_dates = [
+                row["session_date"]
+                for row in db.execute(
+                    """
+                    SELECT session_date FROM trade_sessions
+                    WHERE status = 'complete' AND session_date BETWEEN ? AND ?
+                    ORDER BY session_date
+                    """,
+                    (start.isoformat(), end.isoformat()),
+                )
+            ]
+            settings = _read_settings(db)
+
+        last_candle_request = 0.0
+
+        def fetch_window(
+            security_id: str,
+            session_day: date,
+            *,
+            exchange_segment: str,
+            instrument: str,
+        ) -> list[dict[str, Any]]:
+            nonlocal last_candle_request
+            since_request = time.monotonic() - last_candle_request
+            if last_candle_request and since_request < 0.21:
+                time.sleep(0.21 - since_request)
+            candles = _dhan_intraday_bars(
+                api,
+                security_id,
+                session_day,
+                session_day,
+                exchange_segment=exchange_segment,
+                instrument=instrument,
+                end_time=datetime.combine(
+                    session_day, datetime_time(9, 30), tzinfo=IST
+                ),
+            ).get(session_day, [])
+            last_candle_request = time.monotonic()
+            return candles
+
+        for session_date in session_dates:
+            session_day = date.fromisoformat(session_date)
+            with connect_db(path) as db:
+                _ensure_gap_scenario_rows(
+                    db, session_date, datetime.now(IST)
+                )
+                existing = _read_gap_scenarios(db, session_date)
+                if len(existing) == 2 and all(
+                    item["status"] in GAP_SCENARIO_FINAL_STATUSES
+                    for item in existing.values()
+                ):
+                    continue
+                session = db.execute(
+                    """
+                    SELECT expiries_json FROM trade_sessions
+                    WHERE session_date = ? AND status = 'complete'
+                    """,
+                    (session_date,),
+                ).fetchone()
+                dashboard = _build_dashboard(db, session_day)
+                quote_rows = [
+                    dict(row)
+                    for row in db.execute(
+                        """
+                        SELECT expiry, option_type, strike, security_id,
+                               open_interest, last_price
+                        FROM session_option_quotes
+                        WHERE session_date = ?
+                        """,
+                        (session_date,),
+                    )
+                ]
+            if session is None:
+                continue
+            expiries = json.loads(session["expiries_json"]) or dashboard["expiries"]
+            if not expiries:
+                raise RequestError(
+                    f"The saved session for {session_date} has no option expiries for gap replay."
+                )
+
+            index_bars = fetch_window(
+                str(settings["underlying_security_id"]),
+                session_day,
+                exchange_segment="IDX_I",
+                instrument="INDEX",
+            )
+            nifty_window = _first_15m_extremes(index_bars)
+            if nifty_window is None or not _gap_window_is_complete(index_bars):
+                raise DhanApiError(
+                    f"The historical NIFTY 09:15-09:30 candles are missing or incomplete for {session_date}."
+                )
+            buffer = settings["buffer_pct"] / 100
+            reference = {
+                "nifty_high_15m": nifty_window["high"],
+                "nifty_low_15m": nifty_window["low"],
+                "put_base": _strike_step_round(
+                    nifty_window["high"] * (1 + buffer),
+                    settings["strike_step"],
+                    "up",
+                ),
+                "call_base": _strike_step_round(
+                    nifty_window["low"] * (1 - buffer),
+                    settings["strike_step"],
+                    "down",
+                ),
+            }
+
+            option_windows: dict[str, dict[str, Any] | None] = {}
+            results: dict[str, dict[str, Any]] = {}
+            for side in ("PUT", "CALL"):
+                normal = dashboard["recommendations"][side]
+                if normal is None:
+                    results[side] = {
+                        "status": "no_normal_setup",
+                        "reference": reference,
+                        "recommendation": None,
+                        "message": "There is no normal setup to compare with the 15-minute window.",
+                    }
+                    continue
+                security_id = str(normal.get("security_id") or "")
+                if not security_id:
+                    raise RequestError(
+                        f"The normal {side} setup for {session_date} has no saved Dhan contract ID."
+                    )
+                if security_id not in option_windows:
+                    option_bars = fetch_window(
+                        security_id,
+                        session_day,
+                        exchange_segment="NSE_FNO",
+                        instrument="OPTIDX",
+                    )
+                    option_windows[security_id] = _first_15m_extremes(option_bars)
+                option_window = option_windows[security_id]
+                if option_window is None:
+                    raise DhanApiError(
+                        f"The historical 09:15-09:30 candles are missing for the normal {side} contract on {session_date}."
+                    )
+                entry_floor, triggered = _gap_trigger(
+                    normal["levels"]["entry"], option_window["low"]
+                )
+                results[side] = {
+                    "status": "pending" if triggered else "not_triggered",
+                    "triggered": triggered,
+                    "normal_entry": normal["levels"]["entry"],
+                    "entry_floor": entry_floor,
+                    "normal_contract": {
+                        "expiry": normal["expiry"],
+                        "strike": normal["strike"],
+                        "security_id": security_id,
+                    },
+                    "option_window": option_window,
+                    "reference": reference,
+                    "recommendation": None,
+                    "message": (
+                        "The 15-minute low is below the floored normal entry; regenerating this side."
+                        if triggered
+                        else "The 15-minute low did not break the floored normal entry; normal setup remains active."
+                    ),
+                }
+                if not triggered:
+                    continue
+
+                base = reference["put_base"] if side == "PUT" else reference["call_base"]
+                direction = -1 if side == "PUT" else 1
+                strikes = [
+                    base + direction * settings["strike_step"] * offset
+                    for offset in range(10)
+                ]
+                available_quotes = [
+                    quote for quote in quote_rows
+                    if quote["option_type"] == side
+                    and any(
+                        math.isclose(float(quote["strike"]), strike, abs_tol=0.001)
+                        for strike in strikes
+                    )
+                ]
+                candidate_quotes: list[dict[str, Any]] = []
+                selected: dict[str, Any] | None = None
+                for expiry in expiries:
+                    expiry_quotes: list[dict[str, Any]] = []
+                    for strike in strikes:
+                        quote = next(
+                            (
+                                item for item in available_quotes
+                                if item["expiry"] == expiry
+                                and math.isclose(
+                                    float(item["strike"]), strike, abs_tol=0.001
+                                )
+                            ),
+                            None,
+                        )
+                        if quote is None:
+                            continue
+                        high_15m = low_15m = None
+                        if (
+                            quote["security_id"]
+                            and quote["open_interest"] is not None
+                            and quote["open_interest"] >= settings["min_open_interest"]
+                        ):
+                            candidate_id = str(quote["security_id"])
+                            if candidate_id not in option_windows:
+                                candidate_bars = fetch_window(
+                                    candidate_id,
+                                    session_day,
+                                    exchange_segment="NSE_FNO",
+                                    instrument="OPTIDX",
+                                )
+                                option_windows[candidate_id] = _first_15m_extremes(
+                                    candidate_bars
+                                )
+                            candidate_window = option_windows[candidate_id]
+                            if candidate_window is not None:
+                                high_15m = candidate_window["high"]
+                                low_15m = candidate_window["low"]
+                        expiry_quotes.append(
+                            {
+                                **quote,
+                                "option_type": side,
+                                "high_15m": high_15m,
+                                "low_15m": low_15m,
+                            }
+                        )
+                    candidate_quotes.extend(expiry_quotes)
+                    selected, _ = _calculate_gap_setup(
+                        side, reference, [expiry], expiry_quotes, settings
+                    )
+                    if selected is not None:
+                        break
+                results[side]["status"] = (
+                    "triggered" if selected is not None else "unavailable"
+                )
+                results[side]["recommendation"] = selected
+                results[side]["strikes"] = [
+                    {
+                        "strike": strike,
+                        "target_premium": (
+                            strike * settings["premium_pct"] / 100
+                        ),
+                    }
+                    for strike in strikes
+                ]
+                results[side]["quotes"] = candidate_quotes
+                if selected is None:
+                    results[side]["message"] = (
+                        "The trigger fired, but no saved chain contract had qualifying "
+                        "15-minute premium and OI data. This side is disabled for trading and tests."
+                    )
+
+            with connect_db(path) as db:
+                for side, result in results.items():
+                    db.execute(
+                        """
+                        UPDATE session_gap_scenarios
+                        SET status = ?, result_json = ?, error_message = '', updated_at = ?
+                        WHERE session_date = ? AND option_type = ?
+                        """,
+                        (
+                            result["status"],
+                            json.dumps(result, separators=(",", ":")),
+                            datetime.now(IST).isoformat(timespec="seconds"),
+                            session_date,
+                            side,
+                        ),
+                    )
+    except (DhanApiError, RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        message = str(exc)
+        try:
+            with connect_db(path) as db:
+                db.execute(
+                    """
+                    UPDATE session_gap_scenarios
+                    SET status = 'failed', error_message = ?, updated_at = ?
+                    WHERE session_date BETWEEN ? AND ?
+                      AND status IN ('pending', 'failed')
+                    """,
+                    (
+                        message[:500],
+                        datetime.now(IST).isoformat(timespec="seconds"),
+                        start.isoformat(),
+                        end.isoformat(),
+                    ),
+                )
+        except sqlite3.Error as database_error:
+            _console_log(f"Could not persist historical gap-scenario error: {database_error}")
+        raise
+    finally:
+        GAP_SCENARIO_LOCK.release()
+
+
+def _ensure_gap_scenario_rows(
+    db: sqlite3.Connection, session_date: str, now: datetime
+) -> None:
+    db.executemany(
+        """
+        INSERT OR IGNORE INTO session_gap_scenarios
+            (session_date, option_type, status, result_json, error_message, updated_at)
+        VALUES (?, ?, 'pending', '{}', '', ?)
+        """,
+        [
+            (session_date, option_type, now.isoformat(timespec="seconds"))
+            for option_type in ("PUT", "CALL")
+        ],
+    )
+
+
+def _read_gap_scenarios(
+    db: sqlite3.Connection, session_date: str
+) -> dict[str, dict[str, Any]]:
+    scenarios: dict[str, dict[str, Any]] = {}
+    for row in db.execute(
+        """
+        SELECT option_type, status, result_json, error_message, updated_at
+        FROM session_gap_scenarios WHERE session_date = ?
+        """,
+        (session_date,),
+    ):
+        try:
+            result = json.loads(row["result_json"])
+        except json.JSONDecodeError as exc:
+            raise RequestError(
+                f"Stored {row['option_type']} gap scenario for {session_date} is invalid."
+            ) from exc
+        if not isinstance(result, dict):
+            raise RequestError(
+                f"Stored {row['option_type']} gap scenario for {session_date} is invalid."
+            )
+        scenarios[row["option_type"]] = {
+            **result,
+            "status": row["status"],
+            "error_message": row["error_message"],
+            "updated_at": row["updated_at"],
+        }
+    return scenarios
+
+
+def _gap_check_status(db: sqlite3.Connection, session_date: str) -> str:
+    statuses = [
+        row["status"]
+        for row in db.execute(
+            "SELECT status FROM session_gap_scenarios WHERE session_date = ?",
+            (session_date,),
+        )
+    ]
+    if "failed" in statuses:
+        return "failed"
+    if len(statuses) == 2 and all(
+        status in GAP_SCENARIO_FINAL_STATUSES for status in statuses
+    ):
+        return "ready"
+    return "waiting"
+
+
+def _execution_recommendation(
+    dashboard: dict[str, Any],
+    option_type: str,
+    *,
+    require_gap_check: bool = False,
+) -> dict[str, Any] | None:
+    normal = dashboard["recommendations"][option_type]
+    scenario = dashboard.get("gap_scenarios", {}).get(option_type)
+    status = scenario.get("status") if scenario else None
+    if status == "triggered":
+        return scenario.get("recommendation")
+    if status == "not_triggered":
+        return normal
+    if status in {"unavailable", "no_normal_setup"}:
+        return None
+    if require_gap_check or status in {"pending", "failed"}:
+        return None
+    return normal
 
 
 def _dhan_instrument_lot_sizes(security_ids: set[str]) -> dict[str, int]:
@@ -2761,7 +3638,12 @@ def _prepare_backtest_records(
     for session_date in dates:
         dashboard = _build_dashboard(db, date.fromisoformat(session_date))
         for option_type in ("PUT", "CALL"):
-            recommendation = dashboard["recommendations"][option_type]
+            scenario_status = dashboard["gap_scenarios"][option_type]["status"]
+            recommendation = (
+                dashboard["recommendations"][option_type]
+                if scenario_status in {"pending", "failed", "not_recorded"}
+                else dashboard["active_recommendations"][option_type]
+            )
             if recommendation is not None:
                 security_id = recommendation.get("security_id")
                 if not isinstance(security_id, str) or not security_id:
@@ -2887,18 +3769,27 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
     now = datetime.now(IST).isoformat(timespec="seconds")
     try:
         with connect_db(path) as db:
-            records = _prepare_backtest_records(db, start, end)
-            if not records:
-                raise RequestError(
-                    "No saved sessions with qualifying option setups exist in this date range."
-                )
             credentials = _ensure_dhan_credentials(db)
         if credentials is None:
             raise RequestError("Authorize Dhan before backtesting saved contracts.")
         api = DhanApi(credentials)
         _load_profile(api)
+        _replay_backtest_gap_scenarios(path, api, start, end)
         with connect_db(path) as db:
+            records = _prepare_backtest_records(db, start, end)
+            if not records:
+                raise RequestError(
+                    "No saved sessions with qualifying option setups exist in this date range."
+                )
             entry_start = _parse_entry_start(_read_strategy_settings(db)["entry_start_time"])
+            db.execute(
+                "UPDATE backtest_runs SET total = ?, updated_at = ? WHERE run_id = ?",
+                (
+                    len({record["security_id"] for record in records}),
+                    datetime.now(IST).isoformat(timespec="seconds"),
+                    run_id,
+                ),
+            )
         security_ids = {record["security_id"] for record in records}
         lot_sizes = _dhan_instrument_lot_sizes(security_ids)
         records_by_security: dict[str, list[dict[str, Any]]] = {}
@@ -3328,7 +4219,9 @@ def _holdings_session_records(
     today: date,
     path: Path,
     only_day: date | None = None,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
+    current = (now or datetime.now(IST)).astimezone(IST)
     first, last = (only_day, only_day) if only_day else (start, today)
     dates = {
         row["session_date"]
@@ -3362,7 +4255,16 @@ def _holdings_session_records(
             preview=preview if session_date == today.isoformat() else None,
         )
         for option_type in ("PUT", "CALL"):
-            recommendation = dashboard["recommendations"][option_type]
+            is_current_session = session_date == today.isoformat()
+            if is_current_session and current.time() < datetime_time(9, 30):
+                continue
+            recommendation = _execution_recommendation(
+                dashboard,
+                option_type,
+                require_gap_check=(
+                    is_current_session and current.time() >= datetime_time(9, 30)
+                ),
+            )
             if recommendation is None or not recommendation.get("security_id"):
                 continue
             levels = recommendation["levels"]
@@ -3729,7 +4631,8 @@ def _market_holdings_chart_payload(
                 strategy_settings["session_cutoff_time"]
             )
             records = _holdings_session_records(
-                db, session_day, current.date(), path, only_day=session_day
+                db, session_day, current.date(), path, only_day=session_day,
+                now=current,
             )
             credentials = _ensure_dhan_credentials(db) if records else None
         if not records:
@@ -3772,7 +4675,7 @@ def _market_holdings_payload(
                 strategy_settings["session_cutoff_time"]
             )
             records = _holdings_session_records(
-                db, today - timedelta(days=lookback_days), today, path
+                db, today - timedelta(days=lookback_days), today, path, now=current
             )
             credentials = _ensure_dhan_credentials(db) if records else None
         resolved = _resolve_holdings(
@@ -4023,7 +4926,8 @@ def _place_entry_orders(
         records = [
             record
             for record in _holdings_session_records(
-                db, current.date(), current.date(), path, only_day=current.date()
+                db, current.date(), current.date(), path, only_day=current.date(),
+                now=current,
             )
             if _dhan_call_counts(db, f"entry:{today}:{record['option_type']}") == (0, 0)
         ]
@@ -5071,7 +5975,16 @@ def _live_monitor_tick(path: Path = DB_PATH, now: datetime | None = None) -> Non
     if row is not None and row["status"] == "running":
         _refresh_live_test(path, current)
         return
-    if not enabled or not trading_day or not _live_test_can_start(current):
+    if (
+        not enabled
+        or not trading_day
+        or not _live_test_can_start(current)
+        or current.time() < datetime_time(9, 30)
+    ):
+        return
+    with connect_db(path) as db:
+        gap_status = _gap_check_status(db, current.date().isoformat())
+    if current.time() < datetime_time(9, 30) or gap_status != "ready":
         return
     if row is not None and row["session_date"] == current.date().isoformat():
         return  # already ran or was stopped by the user today
@@ -5128,6 +6041,10 @@ def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
     current = datetime.now(IST)
     market_open = _live_test_can_start(current)
     today = current.date().isoformat()
+    gap_check_status = _gap_check_status(db, today)
+    if current.time() < datetime_time(9, 30):
+        gap_check_status = "waiting"
+    gap_check_ready = gap_check_status == "ready"
     row = db.execute(
         "SELECT session_date, status, created_at, updated_at, legs_json FROM live_tests WHERE test_id = 1"
     ).fetchone()
@@ -5135,8 +6052,9 @@ def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
         return {
             "active": False,
             "status": "not_started",
-            "can_start": market_open,
+            "can_start": market_open and gap_check_ready,
             "market_open": market_open,
+            "gap_check_status": gap_check_status,
             "today": today,
             "legs": [],
             "snapshots": [],
@@ -5192,8 +6110,10 @@ def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
         "can_start": (
             (row["status"] != "running" or row["session_date"] != today)
             and market_open
+            and gap_check_ready
         ),
         "market_open": market_open,
+        "gap_check_status": gap_check_status,
         "today": today,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -5219,6 +6139,10 @@ def _start_live_test(
     now = (now or datetime.now(IST)).astimezone(IST)
     if not _live_test_can_start(now):
         raise RequestError("Start today's live test during market hours (9:15 AM–3:30 PM IST).")
+    if now.time() < datetime_time(9, 30):
+        raise RequestError(
+            "The live test starts after the 09:15–09:30 gap check is complete."
+        )
     session_date = now.date()
     with connect_db(path) as db:
         _require_trading_day(db, session_date, "live test")
@@ -5240,9 +6164,16 @@ def _start_live_test(
         dashboard = _build_dashboard(
             db, session_date, preview=preview, preview_history=_list_session_previews(path)
         )
+        if any(
+            scenario["status"] in {"not_recorded", "pending", "failed"}
+            for scenario in dashboard["gap_scenarios"].values()
+        ):
+            raise RequestError(
+                "The 09:15–09:30 gap check is not complete. Wait for the regenerated setup before starting."
+            )
         legs = []
         for option_type in ("PUT", "CALL"):
-            recommendation = dashboard["recommendations"][option_type]
+            recommendation = dashboard["active_recommendations"][option_type]
             if recommendation is None or not recommendation.get("security_id"):
                 continue
             level = recommendation["levels"]
@@ -5724,10 +6655,9 @@ def _session_scheduler_tick(
     "auto save" is on; otherwise it waits for the user's confirmation.
     """
     current = (current or datetime.now(IST)).astimezone(IST)
+    _refresh_gap_scenarios(path, current)
     with connect_db(path) as db:
         strategy = _read_strategy_settings(db)
-        if not strategy["auto_generate_session"]:
-            return
         cutoff = _parse_session_cutoff(strategy["session_cutoff_time"])
         holidays = {
             date.fromisoformat(row["holiday_date"])
@@ -5739,6 +6669,11 @@ def _session_scheduler_tick(
             (trade_date.isoformat(),),
         ).fetchone()
         if row is not None and row["status"] == "complete":
+            _ensure_gap_scenario_rows(db, trade_date.isoformat(), current)
+            if not strategy["auto_generate_session"]:
+                return
+            return
+        if not strategy["auto_generate_session"]:
             return
         try:
             credentials = _ensure_dhan_credentials(db, current)

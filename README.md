@@ -63,8 +63,8 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   `dhan_api_calls` / `dhan_orders`. An entry is never retried automatically;
   failed modifications are retried up to 3 times. Dhan order APIs need a
   Trading API plan and, for your account, a whitelisted static IP.
-- The Dashboard lists every strategy with its latest Put-sell and Call-sell
-  setups, plus Dhan, session, live-monitor and license status.
+- The Dashboard lists every strategy with normal two-day and first-15-minute
+  gap-in setup scenarios, plus Dhan, session, live-monitor and license status.
 - **Market & Holdings.** Two live TradingView charts (PUT and CALL) for today's
   session, drawn with entry, target, stop loss (plus MSL/TSL) lines and entry /
   exit markers; outside market hours they show the latest session. Only the
@@ -79,8 +79,16 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   target or stop loss is hit (stop first when one candle touches both). During
   market hours the exact option-chain price (LTP) is folded into the latest
   candle, so the charts, open P&L and target/stop checks use the live quote.
-  The page refreshes every 30 seconds. Hover over the TSL value in Holdings or
-  Market Report to see its dated recalculation history and active stop.
+  The page refreshes every 30 seconds. TSL history is stored but its day-by-day
+  display is deferred.
+- **First-15-minute gap regeneration.** After 09:15–09:30 IST, each normal
+  option contract is checked independently. If its window low is strictly
+  below the whole-rupee floor of the normal entry, that side is regenerated
+  from NIFTY and option 1-minute candles from the same window and fresh option
+  chain OI. The normal and gap versions remain separately visible in Dashboard,
+  Overview, Market Data and Option chain. A triggered gap setup feeds Holdings,
+  Market Report, Backtest and Live Test; if no replacement qualifies, that side
+  is disabled rather than silently reverting to normal.
 - **Holdings gap-down target (Market Exit).** If a later day opens at or below
   a holding's target, the holding exits at that market open instead of waiting
   for the target level. Example: target 52.45, open 40 → exit at 40. It is
@@ -291,6 +299,14 @@ never places orders.
 3. Run `.\run.ps1`. The app opens in your browser and stores its database under
    `%LOCALAPPDATA%\KryllixTrade\kryllix.sqlite3`.
 
+To open the isolated synthetic-data demo in Chrome, run `.\mockrun.ps1`.
+It serves the static UI and `mockdata.json` on `127.0.0.1:64769`; it does not
+open the app database, use Dhan credentials, or place orders. Press Ctrl+C in
+the PowerShell window to stop it. Use `.\mockrun.ps1 -Port 64771` for another
+local port, or add `-NoBrowser` to start the server without opening Chrome.
+If script execution is disabled, use
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\mockrun.ps1`.
+
 If PowerShell reports that script execution is disabled, invoke the script in a
 temporary PowerShell process with a process-scoped bypass. For example, to build
 the standalone executable:
@@ -360,6 +376,30 @@ apply its reputation checks. This project does not bypass those protections.
 
 ## Playbook behavior
 
+- Normal session generation continues to use the two most recent NIFTY trading
+  days and two-session option ranges. Its values remain visible as the normal
+  scenario even if a separate morning gap scenario is evaluated.
+- After the first 15 minutes, compare each selected normal contract's 09:15–09:30
+  option low with `floor(normal entry)`. Regenerate only if the low is strictly
+  below that floor; for example, an entry of 216.95 has a trigger floor of 216.
+- A triggered side uses NIFTY's 09:15–09:30 high for the PUT reference or low
+  for the CALL reference, then the workbook buffer and strike-step rounding.
+  Candidate option contracts use their own 15-minute low/high and fresh OI:
+  the low must strictly exceed the premium threshold, and OI must meet the
+  minimum. The earliest expiry with a qualifying quote wins.
+- Gap entry uses the selected contract's 15-minute low and the configured entry
+  discount; target and MSL use the same percentages as the normal setup. Gap
+  TSL uses the selected contract's 15-minute high plus the configured trailing
+  percentage. If a triggered side has no qualifying replacement, that side is
+  unavailable to Holdings and tests; normal values remain for comparison only.
+- Live Test waits until both 09:15–09:30 checks finish. Backtest replays the
+  same trigger independently for every historical session, including sessions
+  saved before gap scenarios were added. It uses each session's saved option
+  chain OI and contract IDs with historical 1-minute NIFTY/option candles;
+  when the trigger fires, only that side is replaced. A missing required
+  historical window is reported as an error rather than silently using normal
+  values. If the triggered side has no qualifying saved-chain contract, it is
+  disabled for that session.
 - For a saved or preview session, uses the two most recent trading-day bars
   through its `data_as_of` date (the trading day before that session). Without
   a session snapshot, uses bars through the selected date.

@@ -305,6 +305,19 @@ h1, h2, h3, p { margin-top: 0; }
 .setup-stats strong { color: var(--text); font-size: 13px; font-weight: 650; }
 .setup-stats .good strong { color: var(--success); }
 .setup-stats .bad strong { color: var(--danger); }
+.gap-reference-panel { margin-top: 14px; }
+.gap-ref-strip { margin-top: 8px; }
+.gap-scenario { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.gap-scenario > strong { color: var(--text); font-size: 12px; }
+.gap-scenario p { margin: 6px 0 0; }
+.gap-scenario.is-active > strong { color: var(--success); }
+.gap-scenario.is-unavailable > strong, .gap-chain-note.is-unavailable { color: var(--danger); }
+.gap-contract { margin-top: 8px; color: var(--text); font-weight: 650; }
+.gap-stats { margin-top: 8px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
+.gap-stats span { display: grid; gap: 2px; color: var(--text-2); font-size: 10px; }
+.gap-stats b { color: var(--text); font-size: 12px; }
+.gap-chain-note { margin: 12px 0 2px; color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.gap-chain-note + .docs-subheading { margin-top: 18px; }
 .expiry-panel { margin-top: 14px; padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
 .expiry-title { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .expiry-title h3 { margin: 4px 0 0; color: var(--text); font-size: 15px; font-weight: 650; }
@@ -727,6 +740,7 @@ mark.stop-adjusted { padding: 1px 6px; border: 1px solid var(--warn-border); bor
   .metric-card > strong { font-size: 20px; }
   .setup-card, .panel { padding: 14px; }
   .setup-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gap-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .expiry-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .form-grid, .quote-form, .settings-summary { grid-template-columns: 1fr; }
   .dhan-actions { grid-column: auto; }

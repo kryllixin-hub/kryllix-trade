@@ -999,8 +999,10 @@ function renderLiveTest(test) {
   warning.hidden = !problem;
   warning.textContent = problem || "";
   const label = !marketOpen ? "Market closed"
-    : !sessionIsToday ? "Not started"
-      : test.status === "running" ? "Running"
+    : test.gap_check_status === "failed" ? "Gap check failed"
+      : test.gap_check_status === "waiting" ? "Waiting for gap check"
+        : !sessionIsToday ? "Not started"
+          : test.status === "running" ? "Running"
     : test.status === "complete" ? "Complete"
       : test.status === "stopped" ? "Stopped"
         : test.can_start === false ? "Market closed" : "Not started";
@@ -1012,10 +1014,14 @@ function renderLiveTest(test) {
   document.querySelector("#stop-live-test").disabled =
     !(showLiveData && test.status === "running");
   setText("#live-chart-status", label);
-  if (showLiveData && test.entry_start_time) {
-    setText("#live-test-note", `Monitoring starts by itself during market hours once today's session exists and replays the day from the open. Entries are taken from ${test.entry_start_time} IST (change it under Strategy rules). Desktop alerts fire on entry, target and stop loss.`);
-  } else if (!marketOpen) {
+  if (!marketOpen) {
     setText("#live-test-note", "Live test data and charts are available only during NSE market hours (9:15 AM–3:30 PM IST).");
+  } else if (test.gap_check_status === "waiting") {
+    setText("#live-test-note", "Live Test starts after today's 09:15–09:30 gap check is complete. Until then, no live-test data is shown.");
+  } else if (test.gap_check_status === "failed") {
+    setText("#live-test-note", "The 09:15–09:30 gap check failed. Resolve the data or Dhan connection issue before starting Live Test.");
+  } else if (showLiveData && test.entry_start_time) {
+    setText("#live-test-note", `Monitoring starts by itself during market hours once today's session exists and replays the day from the open. Entries are taken from ${test.entry_start_time} IST (change it under Strategy rules). Desktop alerts fire on entry, target and stop loss.`);
   } else if (!sessionIsToday) {
     setText("#live-test-note", "Today's live test data will appear once today's paper test starts.");
   }
@@ -1683,6 +1689,14 @@ function strategyCardMarkup(strategy, data, status) {
     ? [["2-day high", market.highest_high], ["2-day low", market.lowest_low], ["Put sell strike", market.put_base], ["Call sell strike", market.call_base]]
       .map(([label, value]) => `<div><span>${h(label)}</span><strong>${amount(value)}</strong></div>`).join("")
     : "";
+  const gapRefs = data?.gap_market
+    ? `<div class="ref-strip gap-ref-strip">${[
+      ["15m NIFTY HH", data.gap_market.nifty_high_15m],
+      ["15m NIFTY LL", data.gap_market.nifty_low_15m],
+      ["Gap PUT base", data.gap_market.put_base],
+      ["Gap CALL base", data.gap_market.call_base],
+    ].map(([label, value]) => `<div><span>${h(label)}</span><strong>${amount(value)}</strong></div>`).join("")}</div>`
+    : "";
   const setups = data
     ? `<div class="setup-grid">
         <article class="setup-card">${setupMarkup("PUT", data.recommendations.PUT, data)}</article>
@@ -1697,6 +1711,7 @@ function strategyCardMarkup(strategy, data, status) {
         <div class="strategy-meta">${sessionPill(status, building)}<small>${h(meta)}</small></div>
       </header>
       ${refs ? `<div class="ref-strip">${refs}</div>` : ""}
+      ${gapRefs}
       <div class="section-label">Potential setups</div>
       ${setups}
       <footer class="strategy-actions">
@@ -1796,13 +1811,14 @@ function setupMarkup(optionType, recommendation, data) {
   const badge = isPut ? "P" : "C";
   const side = isPut ? "put" : "call";
   const settings = data.settings;
+  const gapMarkup = gapScenarioMarkup(optionType, data);
   if (!recommendation) {
     const marketReady = Boolean(data.market);
     return `
       <div class="setup-top"><div class="setup-name"><span class="side-badge ${side}">${badge}</span><div><strong>${label}</strong><small>${marketReady ? "Waiting for a qualifying quote" : "Market references not available"}</small></div></div><span class="status-pill">No match</span></div>
       <div class="setup-empty">${marketReady
         ? `No Dhan quote currently meets the ${h(settings.premium_pct)}% premium threshold and ${integer(settings.min_open_interest)} minimum open interest.`
-        : "Dhan market sessions are needed to calculate reference strikes."}</div>`;
+        : "Dhan market sessions are needed to calculate reference strikes."}</div>${gapMarkup}`;
   }
   const levels = recommendation.levels;
   return `
@@ -1816,7 +1832,52 @@ function setupMarkup(optionType, recommendation, data) {
       <div title="Trailing stop loss"><span>TSL</span><strong>${amount(levels.trailing_stop)}</strong></div>
       <div><span>2-day low</span><strong>${amount(recommendation.premium)}</strong></div>
       <div><span>Open interest</span><strong>${integer(recommendation.open_interest)}</strong></div>
-    </div>`;
+    </div>${gapMarkup}`;
+}
+
+function gapScenarioMarkup(optionType, data) {
+  const scenario = data.gap_scenarios?.[optionType];
+  if (!scenario) return "";
+  const title = `${optionType === "PUT" ? "PUT" : "CALL"} gap-in scenario`;
+  const window = scenario.option_window;
+  if (scenario.status === "not_recorded") {
+    return `<section class="gap-scenario"><strong>${title}</strong><p>Gap check runs after the 09:15–09:30 market window. The normal setup above is shown for reference.</p></section>`;
+  }
+  if (scenario.status === "pending") {
+    return `<section class="gap-scenario"><strong>${title}</strong><p>Waiting for or calculating the 09:15–09:30 window. No gap-adjusted setup is active yet.</p></section>`;
+  }
+  if (scenario.status === "failed") {
+    return `<section class="gap-scenario is-unavailable"><strong>${title} · unavailable</strong><p>${h(scenario.error_message || "The 15-minute data could not be verified.")} The normal values remain visible, but this side is disabled until the gap check succeeds.</p></section>`;
+  }
+  if (scenario.status === "no_normal_setup") {
+    return `<section class="gap-scenario"><strong>${title}</strong><p>No normal setup exists for this side, so there is no entry to test for a gap.</p></section>`;
+  }
+  const triggerDetails = window
+    ? `<p>Original contract 09:15–09:30 low: <strong>${amount(window.low)}</strong>; entry floor: <strong>${amount(scenario.entry_floor)}</strong>.</p>`
+    : "";
+  if (scenario.status === "not_triggered") {
+    return `<section class="gap-scenario"><strong>${title} · not triggered</strong>${triggerDetails}<p>${h(scenario.message || "The normal setup remains active.")}</p></section>`;
+  }
+  if (scenario.status === "unavailable") {
+    return `<section class="gap-scenario is-unavailable"><strong>${title} · triggered, no valid setup</strong>${triggerDetails}<p>${h(scenario.message || "This side is disabled for trading and tests.")}</p></section>`;
+  }
+  const recommendation = scenario.recommendation;
+  if (!recommendation) return "";
+  const levels = recommendation.levels;
+  return `<section class="gap-scenario is-active">
+    <strong>${title} · active for Holdings and tests</strong>${triggerDetails}
+    <div class="gap-contract">${h(data.settings.symbol)} ${h(dateLabel(recommendation.expiry, SHORT_DATE).toUpperCase())} ${h(amount(recommendation.strike))} ${optionType}</div>
+    <div class="gap-stats">
+      <span>15m low <b>${amount(recommendation.low_15m)}</b></span>
+      <span>15m high <b>${amount(recommendation.high_15m)}</b></span>
+      <span>Entry <b>${amount(levels.entry)}</b></span>
+      <span>Target <b>${amount(levels.target)}</b></span>
+      <span>Stop <b>${amount(levels.stop_loss)}</b></span>
+      <span>MSL <b>${amount(levels.main_stop)}</b></span>
+      <span>TSL <b>${amount(levels.trailing_stop)}</b></span>
+      <span>OI <b>${integer(recommendation.open_interest)}</b></span>
+    </div>
+  </section>`;
 }
 
 function renderMarket(data) {
@@ -1834,6 +1895,25 @@ function renderMarket(data) {
        <div class="reference-row"><span>Buffered put reference</span><strong>${amount(reference.put_base)}</strong></div>
        <div class="reference-row"><span>Buffered call reference</span><strong>${amount(reference.call_base)}</strong></div>`
     : '<div class="setup-empty">Dhan market sessions will populate reference levels after the next data refresh.</div>';
+  renderGapMarket(data);
+}
+
+function renderGapMarket(data) {
+  const targets = document.querySelectorAll("[data-gap-reference]");
+  if (!targets.length) return;
+  const reference = data.gap_market;
+  if (!reference) {
+    targets.forEach((target) => {
+      target.innerHTML = '<div class="setup-empty">The separate gap scenario uses NIFTY data from 09:15–09:30. It appears after that window is checked.</div>';
+    });
+    return;
+  }
+  const markup = `
+    <div class="reference-row"><span>15-minute NIFTY highest high</span><strong>${amount(reference.nifty_high_15m)}</strong></div>
+    <div class="reference-row"><span>15-minute NIFTY lowest low</span><strong>${amount(reference.nifty_low_15m)}</strong></div>
+    <div class="reference-row"><span>Buffered gap PUT base</span><strong>${amount(reference.put_base)}</strong></div>
+    <div class="reference-row"><span>Buffered gap CALL base</span><strong>${amount(reference.call_base)}</strong></div>`;
+  targets.forEach((target) => { target.innerHTML = markup; });
 }
 
 function renderChain(data) {
@@ -1852,6 +1932,7 @@ function renderChainSide(optionType, data) {
   const el = document.querySelector(`#${optionType.toLowerCase()}-table`);
   if (!rows.length) {
     el.innerHTML = '<div class="setup-empty">Dhan market sessions are needed to generate the strike ladder.</div>';
+    el.innerHTML += gapChainMarkup(optionType, data);
     return;
   }
   const quoteMap = new Map(data.quotes
@@ -1878,7 +1959,54 @@ function renderChainSide(optionType, data) {
     }).join("");
     return `<tr><td><strong>${amount(row.strike)}</strong></td><td>${amount(row.target_premium)}</td>${cells}</tr>`;
   }).join("");
-  el.innerHTML = `${head}${body}</tbody></table>`;
+  el.innerHTML = `${head}${body}</tbody></table>${gapChainMarkup(optionType, data)}`;
+}
+
+function gapChainMarkup(optionType, data) {
+  const scenario = data.gap_scenarios?.[optionType];
+  if (!scenario || scenario.status === "not_recorded" || scenario.status === "pending") {
+    return `<p class="gap-chain-note">The separate 15-minute option chain appears if this side triggers its gap check.</p>`;
+  }
+  if (scenario.status === "not_triggered") {
+    return `<p class="gap-chain-note">Gap check not triggered. The normal option chain above remains active.</p>`;
+  }
+  if (scenario.status === "no_normal_setup") {
+    return `<p class="gap-chain-note">No normal setup exists, so there is no gap chain for this side.</p>`;
+  }
+  if (scenario.status === "failed") {
+    return `<p class="gap-chain-note is-unavailable">Gap check failed: ${h(scenario.error_message || "15-minute data unavailable.")}</p>`;
+  }
+  const strikes = scenario.strikes || [];
+  const quotes = scenario.quotes || [];
+  if (!strikes.length) {
+    return `<p class="gap-chain-note is-unavailable">${h(scenario.message || "No gap-generated strikes are available.")}</p>`;
+  }
+  const quoteMap = new Map(quotes.map((quote) => [
+    `${quote.expiry}|${Number(quote.strike)}`,
+    quote,
+  ]));
+  const recommendation = scenario.recommendation;
+  const header = `<h3 class="docs-subheading">Gap-regenerated option chain · 15-minute data</h3>
+    <div class="table-wrap"><table class="chain-table"><thead><tr><th>Strike</th><th>Threshold</th>${data.expiries.map((expiry, index) =>
+    `<th title="Week ${index + 1} expiry · ${h(dateLabel(expiry))}">${h(dateLabel(expiry, SHORT_DATE))}</th>`).join("")}</tr></thead><tbody>`;
+  const body = strikes.map((row) => {
+    const cells = data.expiries.map((expiry) => {
+      const quote = quoteMap.get(`${expiry}|${Number(row.strike)}`);
+      if (!quote || !quote.security_id) return '<td class="muted-cell">—</td>';
+      const matched = quote.low_15m != null
+        && quote.low_15m > row.target_premium
+        && quote.open_interest != null
+        && quote.open_interest >= data.settings.min_open_interest;
+      const selected = recommendation?.expiry === expiry
+        && Number(recommendation.strike) === Number(row.strike);
+      const tag = selected
+        ? '<br><span class="match-tag selected-tag">GAP SELECTED</span>'
+        : matched ? '<br><span class="match-tag">MATCH</span>' : "";
+      return `<td class="${selected ? "selected-cell" : matched ? "match-cell" : ""}">${quote.low_15m == null ? "—" : amount(quote.low_15m)}<br><small>15m low · ${integer(quote.open_interest)} OI</small>${tag}</td>`;
+    }).join("");
+    return `<tr><td><strong>${amount(row.strike)}</strong></td><td>${amount(row.target_premium)}</td>${cells}</tr>`;
+  }).join("");
+  return `${header}${body}</tbody></table></div>`;
 }
 
 function renderSettings(settings) {
