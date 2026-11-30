@@ -51,6 +51,7 @@ const STRATEGIES = [
       ["backtest", "Backtest / Live Test", "flask"],
       ["report", "Market Report", "trend-up"],
       ["rules", "Strategy rules", "sliders"],
+      ["docs", "Docs", "info"],
     ],
   },
 ];
@@ -1163,6 +1164,10 @@ function stopLevel(row) {
   return `<mark class="stop-adjusted" title="${h(`${detail}. Original stop loss ${amount(row.planned_stop)}`)}">${amount(row.stop)}</mark><small class="sub">was <s>${amount(row.planned_stop)}</s></small>`;
 }
 
+function trailingStopCell(row) {
+  return `<span class="tsl-value">${amount(row.trailing_stop)}</span>`;
+}
+
 function holdingRow(row) {
   const open = row.outcome === "open";
   const typeLabel = row.market_exit ? "Market exit" : (HOLDING_TYPES[row.outcome] || [row.outcome])[0];
@@ -1180,7 +1185,7 @@ function holdingRow(row) {
     <td class="num">${amount(row.target)}</td>
     <td class="num">${stopLevel(row)}</td>
     <td class="num">${amount(row.main_stop)}</td>
-    <td class="num">${amount(row.trailing_stop)}</td>
+    <td class="num">${trailingStopCell(row)}</td>
     <td><i class="tone ${tone}">${h(typeLabel)}</i><small class="sub">${open ? `${row.days_held} day${row.days_held === 1 ? "" : "s"} held` : h(stampLabel(row.exit_time))}</small></td>
     <td class="num">${exit}</td>
     <td class="num ${pnlClass(row.pnl_points)}">${row.pnl_points > 0 ? "+" : ""}${amount(row.pnl_points)}</td>
@@ -1354,7 +1359,7 @@ function reportRow(row) {
     <td class="num">${amount(row.target)}</td>
     <td class="num">${stopLevel(row)}</td>
     <td class="num">${amount(row.main_stop)}</td>
-    <td class="num">${amount(row.trailing_stop)}</td>
+    <td class="num">${trailingStopCell(row)}</td>
     <td><i class="tone ${holdingTone(row)}">${h(typeLabel)}</i>${open ? `<small class="sub">${row.days_held} day${row.days_held === 1 ? "" : "s"} held</small>` : ""}</td>
     <td>${open ? "—" : h(stampLabel(row.exit_time))}</td>
     <td class="num">${open ? `${amount(row.last_price)} <small>last</small>` : amount(row.exit_price)}</td>

@@ -472,6 +472,185 @@
           </div>
         </section>
 
+        <section class="view" id="view-docs">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-info"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · REFERENCE</div><h1>Docs</h1><p>How sessions, setup levels, entries, exits, carried holdings and P&amp;L are calculated.</p></div></div>
+          </div>
+          <article class="panel docs-intro">
+            <strong>Scope and settings</strong>
+            <p>This guide describes the app's current calculation flow. Times are IST. Percentage values are loaded from the strategy workbook and shown under <strong>Strategy rules &rarr; Calculation rules</strong>; entry start and session cutoff are configurable under <strong>Strategy rules</strong>. Examples are illustrative, not trading advice.</p>
+            <nav class="docs-toc" aria-label="Docs contents">
+              <a href="#docs-sessions">Sessions &amp; data</a>
+              <a href="#docs-parameters">Parameters &amp; examples</a>
+              <a href="#docs-references">NIFTY references</a>
+              <a href="#docs-selection">Option selection</a>
+              <a href="#docs-levels">Trade levels</a>
+              <a href="#docs-simulation">Backtest &amp; Live Test</a>
+              <a href="#docs-holdings">Carried holdings</a>
+              <a href="#docs-pnl">P&amp;L &amp; where to verify</a>
+            </nav>
+          </article>
+
+          <article class="panel docs-panel" id="docs-sessions">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-calendar"/></svg></span><div><h2>1. Sessions and input data</h2><p>Every calculation is tied to a trading date and an explicit data-through date.</p></div></div></div>
+            <ul class="rule-list">
+              <li>Before the configured cutoff (default 15:45), the session is for today. At or after cutoff, it rolls to the next NSE trading day. Weekends and holidays are skipped; a session is not created for a closed day.</li>
+              <li>The cutoff accepts 03:00 through 02:00 the following day; 02:01-02:59 is invalid. If automatic generation is on, the app catches up after startup when Dhan is available. If automatic saving is off, the generated preview waits for confirmation.</li>
+              <li>A saved session records <code>data_as_of</code>. Its NIFTY references use the latest two completed trading-day bars on or before that date. Option quotes and open interest are saved for that session.</li>
+              <li>Dhan daily candles provide NIFTY highs/lows; if the exact date's daily candle is unavailable, the app aggregates that same date's 1-minute index candles. The option chain supplies current premium, open interest and contract identifiers. Exact-contract daily option candles provide the two-session high/low; missing daily bars are aggregated from that contract's 1-minute candles.</li>
+              <li>Expiry dates are the next six Tuesdays. A Tuesday expiry on a weekend or configured holiday moves back to the previous working day.</li>
+              <li>The session calendar disables weekends, holidays and future dates beyond the next trading day. A past date must have a saved session; if it does not, the app reports that fact instead of substituting another date's data.</li>
+            </ul>
+          </article>
+
+          <article class="panel docs-panel" id="docs-parameters">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-sliders"/></svg></span><div><h2>Parameter defaults and worked examples</h2><p>Use the effective values shown in Strategy rules when checking a real setup.</p></div></div></div>
+            <p>The table lists the app's fallback defaults. Workbook-loaded calculation values are read-only and may replace those defaults; the Strategy rules page shows the active values. Entry start and session cutoff can be changed there.</p>
+            <div class="table-wrap docs-table-wrap">
+              <table class="docs-table">
+                <thead><tr><th>Setting</th><th>Fallback default</th><th>Used for</th></tr></thead>
+                <tbody>
+                  <tr><td>Underlying buffer</td><td>0.15%</td><td>Moves the two-day high up for PUT reference and the two-day low down for CALL reference.</td></tr>
+                  <tr><td>Strike step</td><td>50 points</td><td>Rounds the references and spaces candidate strikes.</td></tr>
+                  <tr><td>Premium percentage</td><td>0.85% of strike</td><td>Minimum two-session option-low threshold for a qualifying quote.</td></tr>
+                  <tr><td>Minimum open interest</td><td>32,000</td><td>Minimum OI for a quote to qualify.</td></tr>
+                  <tr><td>Entry discount</td><td>10%</td><td>Discounts the selected two-session option low to get the sell entry.</td></tr>
+                  <tr><td>Target percentage</td><td>75%</td><td>Reduction from entry premium to the buy-back target.</td></tr>
+                  <tr><td>Main stop percentage</td><td>75%</td><td>Increase from entry premium to the main stop.</td></tr>
+                  <tr><td>Trailing stop percentage</td><td>10%</td><td>Increase applied to the two-session option high for initial and recalculated TSL.</td></tr>
+                  <tr><td>Holdings gap-up percentage</td><td>10%</td><td>Fixed increase above the 09:15-09:30 window high when applying the later-day gap-up stop.</td></tr>
+                  <tr><td>Entry start time</td><td>09:30 IST</td><td>Earliest time a simulated sell entry may trigger; configurable from 09:15 to 15:29.</td></tr>
+                  <tr><td>Session cutoff</td><td>15:45 IST</td><td>After this time, the scheduled session rolls to the next NSE trading day.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <h3 class="docs-subheading">Worked setup example</h3>
+            <p>Assume a 25,000 strike, 0.85% premium threshold, two-session option low of 230, OI of at least 32,000, two-session option high of 400, and the fallback level percentages above:</p>
+            <ul class="rule-list">
+              <li>Threshold = 25,000 &times; 0.85% = 212.50. Since 230 is strictly above 212.50 and OI meets the minimum, the quote qualifies.</li>
+              <li>Entry = 230 &times; 90% = 207. Target = 207 &times; 25% = 51.75.</li>
+              <li>MSL = 207 &times; 175% = 362.25. Initial TSL = 400 &times; 110% = 440. Initial stop loss = min(362.25, 440) = 362.25.</li>
+            </ul>
+            <p>This example shows the formula only; it is not a live quote or a recommended trade.</p>
+          </article>
+
+          <article class="panel docs-panel" id="docs-references">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-trend-up"/></svg></span><div><h2>2. NIFTY reference levels</h2><p>Built from the same two completed NIFTY sessions.</p></div></div></div>
+            <p>Let <code>H</code> be the greater of the two daily highs, <code>L</code> the lesser of the two daily lows, <code>B</code> the buffer percentage and <code>S</code> the strike step.</p>
+            <div class="table-wrap docs-table-wrap">
+              <table class="docs-table">
+                <thead><tr><th>Reference</th><th>Calculation</th><th>Rounding</th></tr></thead>
+                <tbody>
+                  <tr><td>PUT base</td><td><code>H &times; (1 + B / 100)</code></td><td>Round up to a strike step.</td></tr>
+                  <tr><td>CALL base</td><td><code>L &times; (1 - B / 100)</code></td><td>Round down to a strike step.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>From the PUT base, the candidate strikes step downward; from the CALL base, they step upward. The app checks ten strikes on each side, including the base.</p>
+            <p><strong>Rounding example:</strong> if <code>H = 26,150.55</code>, <code>L = 25,565.90</code>, <code>B = 0.15%</code> and <code>S = 50</code>, the PUT calculation is <code>26,189.7758</code> and rounds up to <code>26,200</code>; the CALL calculation is <code>25,527.5512</code> and rounds down to <code>25,500</code>.</p>
+          </article>
+
+          <article class="panel docs-panel" id="docs-selection">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-grid"/></svg></span><div><h2>3. Option selection</h2><p>A setup must satisfy both the premium and open-interest filters.</p></div></div></div>
+            <ol class="rule-list">
+              <li>For each candidate strike, calculate its minimum premium threshold: <code>strike &times; premium_pct / 100</code>.</li>
+              <li>A quote qualifies only when its two-session option low is strictly above that threshold and its open interest is at least the configured minimum.</li>
+              <li>Check expiries in order and use the earliest expiry with any qualifying quote. Within it, select the qualifying quote with the smallest premium amount above its threshold.</li>
+              <li>The selected quote's two-session option low is the premium reference for the planned entry levels below. If no quote qualifies, that side has no setup.</li>
+              <li>The premium comparison is strict: a low exactly equal to the threshold does not qualify. OI equal to the minimum does qualify.</li>
+            </ol>
+            <p><strong>Selection example:</strong> for a 25,000 strike with a 0.85% threshold, the minimum is 212.50. A two-session low of 230 passes the premium check; a low of 212.50 does not. The quote still needs OI of at least 32,000 and must be in the earliest expiry with a qualifying quote.</p>
+          </article>
+
+          <article class="panel docs-panel" id="docs-levels">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-target"/></svg></span><div><h2>4. Planned trade levels</h2><p>These are short-option levels; a lower option premium benefits the seller.</p></div></div></div>
+            <div class="table-wrap docs-table-wrap">
+              <table class="docs-table">
+                <thead><tr><th>Level</th><th>Calculation</th><th>Meaning</th></tr></thead>
+                <tbody>
+                  <tr><td>Entry</td><td><code>selected premium × (1 - entry_discount_pct / 100)</code></td><td>Planned sell price.</td></tr>
+                  <tr><td>Target</td><td><code>entry × (1 - target_pct / 100)</code></td><td>Buy-back level for profit.</td></tr>
+                  <tr><td>Main stop (MSL)</td><td><code>entry × (1 + main_stop_pct / 100)</code></td><td>Stop based on the entry premium.</td></tr>
+                  <tr><td>Initial TSL</td><td><code>two-session option high &times; (1 + trailing_stop_pct / 100)</code></td><td>Only available when the option high is present.</td></tr>
+                  <tr><td>Initial stop loss</td><td><code>min(MSL, TSL)</code></td><td>If TSL is unavailable, use MSL alone.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p>For a short option, entry is the planned sell price. The target is below entry because the position profits when the option premium falls; the MSL and TSL are above entry because a rising premium is adverse.</p>
+          </article>
+
+          <article class="panel docs-panel" id="docs-simulation">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-flask"/></svg></span><div><h2>5. Backtest and Live Test</h2><p>Both replay one-minute option candles through the same sell-entry and exit rules.</p></div></div></div>
+            <ul class="rule-list">
+              <li>Market candles are evaluated from 09:15 IST. Entries are allowed only from the configured start time (default 09:30). The start time is not an automatic fill time: a 09:30 timestamp or a price merely sitting above the level does not create an entry. A candle must qualify after the start time; if no qualifying cross occurs, no entry is recorded.</li>
+              <li>Live Test is available during market hours (09:15-15:30 IST) and can monitor today's saved setup automatically. It rebuilds the test from the 09:15 open so starting late does not miss earlier entries or exits.</li>
+              <li>A candle range that includes the entry level can fill at the planned entry price. A gap from a previous close below entry to a current open at or above entry can also fill. On an entry candle that opened below entry, a target is not assumed to have happened after the entry.</li>
+              <li>For a short option, a candle high at or above the stop triggers the stop; a candle low at or below target triggers the target. If one candle reaches both, stop is checked first. Fills use the planned level (no slippage).</li>
+              <li>After an exit, Backtest and Live Test require price to trade below entry before a later fresh cross can create another entry. Market &amp; Holdings records only the first entry for each side in a session.</li>
+              <li>Backtest closes a still-open entry at the last available session candle. Live Test uses the option-chain live price to mark open legs during market hours; after the session it completes from the available candles.</li>
+              <li>When a short entry is opened mid-candle (the candle opened below entry), the same candle cannot also claim a target because the target may have been touched before the entry. A stop touch in that candle is still evaluated.</li>
+              <li>A trade with no triggered entry is reported as not entered; one that is entered and remains open during the session is marked open until the session closes or the live test updates.</li>
+            </ul>
+          </article>
+
+          <article class="panel docs-panel" id="docs-holdings">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>6. Carried holdings: TSL and gap rules</h2><p>Only open holdings are recalculated; closed entries keep their saved levels.</p></div></div></div>
+            <ol class="rule-list">
+              <li>At or after the configured session cutoff, use the latest two completed option-candle trading sessions for that exact contract, through the recalculation date.</li>
+              <li>Find the highest one-minute high across both sessions. The new candidate TSL is <code>round(highest high &times; (1 + trailing_stop_pct / 100), 2)</code>.</li>
+              <li>The active stop becomes the lowest of the existing active stop, MSL (or original stop if MSL is missing), and candidate TSL. It can tighten but never widen. The displayed TSL is the candidate; the active stop is shown separately as Stop loss.</li>
+              <li>TSL snapshots are stored by holding and data-through date while a holding is open. Repeated saves update that date's snapshot; the complete day-by-day history display is deferred.</li>
+              <li>An open holding is followed through later trading sessions up to contract expiry. If it is still open after the expiry session, it is marked Expired at the last available candle price.</li>
+              <li>The two lookback dates are trading sessions with candles, not the previous two calendar dates. Weekends and holidays therefore do not count as lookback sessions. If two option-candle sessions are not available, there is not enough data to calculate a new candidate TSL; the saved TSL is not replaced with a value estimated from another contract or date.</li>
+            </ol>
+            <p><strong>TSL example:</strong> suppose the two lookback-session highs are 280 and 300 and the trailing percentage is 10%. The candidate TSL is <code>300 &times; 1.10 = 330</code>. If the existing active stop and MSL are both 350, the new active stop is <code>min(350, 350, 330) = 330</code>. If a later candidate is 418 instead, the active stop stays 350; it does not widen to 418.</p>
+            <h3 class="docs-subheading">Gap handling is separate from TSL recalculation</h3>
+            <ul class="rule-list">
+              <li><strong>Gap down:</strong> if a later session opens at or below target, exit at the market open and label it Market exit. For example, with target 52.45 and an open of 40, the exit is 40 rather than 52.45.</li>
+              <li><strong>Gap up:</strong> if it opens above the active stop, do not apply the stop during 09:15-09:30. Track the highest price in that window; calculate <code>round(window high &times; 1.10, 2)</code> and apply the new stop from 09:30. For example, an opening-window high of 450 produces a new stop of 495. Target checks still apply during the opening window.</li>
+            </ul>
+          </article>
+
+          <article class="panel docs-panel" id="docs-pnl">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-chart"/></svg></span><div><h2>7. P&amp;L, displays and limitations</h2><p>All reported P&amp;L is gross, before brokerage, taxes and other costs.</p></div></div></div>
+            <ul class="rule-list">
+              <li>For a short-option entry, <code>points = entry price - exit price</code>; <code>P&amp;L = points &times; Dhan contract lot size</code>. An open position uses its latest mark price; during market hours that mark comes from the option chain. Backtest and Live Test totals add each individual entry.</li>
+              <li>Example: sell at 200, buy back at 150 = +50 points. With a lot size of 65, gross P&amp;L is 50 &times; 65 = 3,250. If exited at 350 instead, points are -150 and gross P&amp;L is -9,750. Actual lot size comes from Dhan and can change.</li>
+              <li>The equity curve groups one-lot gross P&amp;L by session and cumulatively adds those daily totals. Maximum drawdown is the largest drop from a previous cumulative peak. Win/loss counts and average win/loss use individual entries; profit factor is gross winning P&amp;L divided by absolute gross losing P&amp;L.</li>
+              <li>Trade count is per saved setup/session; entry count includes re-entries. Missing-data and not-entered counts are separate from winning/losing entries. Backtest does not estimate missing contract candles.</li>
+              <li>The NIFTY chip uses a live value during market hours and the latest market-close value otherwise; its change is relative to the previous close.</li>
+              <li>Times are IST. If exact contract history is missing, the app reports the gap rather than estimating with a different contract/date. Displayed prices may be formatted to two decimal places.</li>
+              <li>Dhan order automation switches, including the recalculated-minimum TSL/SL switch, are locked off in this build. Backtest and Live Test are paper simulations and do not place orders.</li>
+            </ul>
+            <h3 class="docs-subheading">Where to verify each part</h3>
+            <div class="table-wrap docs-table-wrap">
+              <table class="docs-table">
+                <thead><tr><th>App page</th><th>What to inspect</th></tr></thead>
+                <tbody>
+                  <tr><td>Dashboard / Overview</td><td>Selected session, data-as-of date, two-day NIFTY references, selected PUT/CALL setup and planned levels.</td></tr>
+                  <tr><td>Market Data</td><td>Imported NIFTY daily bars used to form the two-day high and low.</td></tr>
+                  <tr><td>Option chain</td><td>Candidate strikes, two-session option range, premium threshold, open interest and selected quote.</td></tr>
+                  <tr><td>Backtest / Live Test</td><td>Minute candles, entry/exit markers, each entry's fill, outcome and one-lot P&amp;L; missing history is reported.</td></tr>
+                  <tr><td>Market &amp; Holdings</td><td>Current/recent option candles, the first entry per side, active stop and open P&amp;L.</td></tr>
+                  <tr><td>Market Report</td><td>Saved entries across sessions, outcomes and totals.</td></tr>
+                  <tr><td>Strategy rules</td><td>Effective workbook calculation percentages, entry start, session cutoff and locked order controls.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <h3 class="docs-subheading">Implementation map</h3>
+            <p>These are the main code paths behind the documented behavior. The functions are in <code>src/app.py</code> unless noted:</p>
+            <ul class="rule-list">
+              <li><code>_build_dashboard</code>, <code>_strike_step_round</code> and <code>next_expiries</code> build NIFTY references, candidate strikes, selection and planned levels.</li>
+              <li><code>_simulate_short_option_intraday</code> handles candle-based entries, re-entries, exits and per-entry P&amp;L; <code>_summarize_backtest</code> builds backtest totals and the equity curve.</li>
+              <li><code>_simulate_first_entry_holding</code> follows carried positions and applies TSL and gap rules; <code>_evaluate_holdings</code> determines the data-through date.</li>
+              <li><code>_persist_market_entries</code> saves holding values and dated TSL history. <code>_load_market_entry_tsl_history</code> returns that history to Holdings and Market Report.</li>
+              <li><code>_market_holdings_payload</code> and <code>_market_report_payload</code> provide the Holdings and Report data shown in the UI.</li>
+              <li><code>trailingStopCell</code> in <code>src/static/app.js</code> renders the TSL value. Regression tests for these calculations and persistence are in <code>src/test_app.py</code>.</li>
+            </ul>
+          </article>
+          <p class="disclaimer">This reference explains software behavior, not a recommendation to trade. Options involve substantial risk.</p>
+        </section>
+
         <section class="view" id="view-settings">
           <div class="page-heading">
             <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-settings"/></svg></span><div><div class="eyebrow">SHARED APP SETTINGS</div><h1>Settings &amp; data</h1><p>Activate your license to unlock the workspace. Dhan, alerts and the holiday calendar are shared by every strategy.</p></div></div>

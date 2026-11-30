@@ -79,7 +79,8 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   target or stop loss is hit (stop first when one candle touches both). During
   market hours the exact option-chain price (LTP) is folded into the latest
   candle, so the charts, open P&L and target/stop checks use the live quote.
-  The page refreshes every 30 seconds.
+  The page refreshes every 30 seconds. Hover over the TSL value in Holdings or
+  Market Report to see its dated recalculation history and active stop.
 - **Holdings gap-down target (Market Exit).** If a later day opens at or below
   a holding's target, the holding exits at that market open instead of waiting
   for the target level. Example: target 52.45, open 40 → exit at 40. It is
@@ -110,6 +111,11 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   **Sync from Dhan**
   rebuilds entries from up to 180 days of 1-minute history. The table is part of
   the database backup.
+- **Docs.** The final item under **NIFTY 2-Day Premium** explains the current
+  session, reference-level, option-selection, entry/exit, TSL, gap-handling and
+  P&L calculations in detail. It includes parameter defaults, worked examples,
+  data sources, where to verify each value in the app, and a map to the
+  implementation code and regression tests.
 - **System tray icon (Windows).** While the app runs, a notification-area icon
   gives quick control without opening the browser: double-click (or **Open**)
   opens the app, with shortcuts to **Market & Holdings** and **Market Report**;

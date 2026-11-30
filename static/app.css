@@ -384,6 +384,18 @@ tbody tr:last-child td { border-bottom: 0; }
 .match-tag { padding: 2px 6px; border-radius: 3px; color: var(--success); background: var(--success-bg); font-size: 10px; font-weight: 700; }
 .selected-tag { color: var(--on-accent); background: var(--success); }
 .rule-list { margin: 0; padding-left: 20px; color: var(--text-2); font-size: 13px; line-height: 1.8; }
+.docs-intro > strong { color: var(--text); font-size: 14px; }
+.docs-intro p { margin: 8px 0 0; color: var(--text-2); font-size: 13px; line-height: 1.7; }
+.docs-toc { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; }
+.docs-toc a { padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--accent-text); background: var(--surface-2); font-size: 12px; text-decoration: none; }
+.docs-toc a:hover { border-color: var(--accent); background: var(--accent-bg); }
+.docs-panel { scroll-margin-top: 20px; }
+.docs-panel p, .docs-panel ol, .docs-panel ul { color: var(--text-2); font-size: 13px; line-height: 1.75; }
+.docs-panel code { padding: 1px 5px; border-radius: 4px; color: var(--text); background: var(--surface-2); font-size: 12px; white-space: normal; }
+.docs-table-wrap { margin: 12px 0; }
+.docs-table { min-width: 620px; }
+.docs-table td { white-space: normal; vertical-align: top; line-height: 1.6; }
+.docs-subheading { margin: 20px 0 8px; color: var(--text); font-size: 14px; }
 
 /* ───────── Forms & buttons ───────── */
 .settings-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }

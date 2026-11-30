@@ -938,7 +938,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(result["trailing_stop"], 507.1)
         self.assertEqual(result["active_stop"], 364.14)
 
-    def test_closed_holding_still_refreshes_trailing_stop(self) -> None:
+    def test_cutoff_refresh_uses_completed_day_for_next_session_tsl(self) -> None:
         def candle(day: date, time: str, open_: float, high: float, low: float, close: float) -> dict:
             return {
                 "time": f"{day.isoformat()}T{time}:00+05:30",
@@ -950,6 +950,78 @@ class StrategyTests(unittest.TestCase):
 
         entry_day = date(2026, 11, 27)
         prior_day = date(2026, 11, 26)
+        cutoff_day = date(2026, 11, 30)
+        self.assertEqual(
+            app._scheduled_session_dates(
+                datetime(2026, 11, 30, 16, 30, tzinfo=app.IST),
+                set(),
+                datetime_time(16, 30),
+            ),
+            (date(2026, 12, 1), cutoff_day),
+        )
+        record = {
+            "session_date": entry_day.isoformat(),
+            "option_type": "CALL",
+            "expiry": "2026-12-01",
+            "entry": 208,
+            "target": 52,
+            "stop": 1000,
+            "main_stop": 1000,
+            "trailing_stop": 330,
+            "trailing_stop_pct": 10,
+            "security_id": "closed-call-id",
+        }
+        days = {
+            "closed-call-id": {
+                prior_day: [candle(prior_day, "15:29", 250, 260, 240, 255)],
+                entry_day: [candle(entry_day, "09:31", 205, 210, 200, 205)],
+                cutoff_day: [candle(cutoff_day, "15:29", 250, 280, 100, 200)],
+            }
+        }
+
+        before_cutoff = app._evaluate_holdings(
+            [record],
+            days,
+            {"closed-call-id": 25},
+            datetime_time(9, 30),
+            datetime(2026, 11, 30, 16, 29, tzinfo=app.IST),
+            trailing_cutoff=datetime_time(16, 30),
+        )[0][1]
+        at_cutoff = app._evaluate_holdings(
+            [record],
+            days,
+            {"closed-call-id": 25},
+            datetime_time(9, 30),
+            datetime(2026, 11, 30, 16, 30, tzinfo=app.IST),
+            trailing_cutoff=datetime_time(16, 30),
+        )[0][1]
+
+        self.assertEqual(before_cutoff["trailing_stop"], 286.0)
+        self.assertEqual(at_cutoff["outcome"], "open")
+        self.assertEqual(at_cutoff["trailing_stop"], 308.0)
+        self.assertEqual(at_cutoff["trailing_stop_as_of"], "2026-11-30")
+        chart = app._holding_chart_leg(
+            record,
+            at_cutoff,
+            days["closed-call-id"],
+            25,
+            datetime(2026, 11, 30, 16, 30, tzinfo=app.IST),
+        )
+        json.dumps(chart, allow_nan=False)
+
+    def test_closed_holding_keeps_saved_tsl_after_stop_target_or_market_exit(self) -> None:
+        def candle(day: date, time: str, open_: float, high: float, low: float, close: float) -> dict:
+            return {
+                "time": f"{day.isoformat()}T{time}:00+05:30",
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+            }
+
+        entry_day = date(2026, 11, 27)
+        prior_day = date(2026, 11, 26)
+        cutoff_day = date(2026, 11, 30)
         record = {
             "session_date": entry_day.isoformat(),
             "option_type": "CALL",
@@ -962,24 +1034,270 @@ class StrategyTests(unittest.TestCase):
             "trailing_stop_pct": 10,
             "security_id": "closed-call-id",
         }
-        days = {
-            "closed-call-id": {
-                prior_day: [candle(prior_day, "15:29", 450, 461, 440, 455)],
+        cases = {
+            "stop_loss": {
                 entry_day: [candle(entry_day, "09:31", 205, 400, 200, 380)],
-            }
+            },
+            "target": {
+                entry_day: [candle(entry_day, "09:31", 205, 210, 200, 205)],
+                cutoff_day: [
+                    candle(cutoff_day, "09:15", 100, 110, 80, 100),
+                    candle(cutoff_day, "09:31", 100, 110, 50, 60),
+                ],
+            },
+            app.MARKET_EXIT_REASON: {
+                entry_day: [candle(entry_day, "09:31", 205, 210, 200, 205)],
+                cutoff_day: [candle(cutoff_day, "09:15", 40, 45, 39, 40)],
+            },
         }
 
-        result = app._evaluate_holdings(
-            [record],
-            days,
-            {"closed-call-id": 25},
-            datetime_time(9, 30),
-            datetime(2026, 11, 30, 8, 0, tzinfo=app.IST),
-        )[0][1]
+        for expected_exit, later_days in cases.items():
+            with self.subTest(exit=expected_exit):
+                days = {
+                    "closed-call-id": {
+                        prior_day: [candle(prior_day, "15:29", 450, 461, 440, 455)],
+                        **later_days,
+                    }
+                }
+                result = app._evaluate_holdings(
+                    [record],
+                    days,
+                    {"closed-call-id": 25},
+                    datetime_time(9, 30),
+                    datetime(2026, 11, 30, 16, 30, tzinfo=app.IST),
+                    trailing_cutoff=datetime_time(16, 30),
+                )[0][1]
 
-        self.assertEqual(result["outcome"], "stop_loss")
-        self.assertEqual(result["trailing_stop"], 507.1)
-        self.assertEqual(result["active_stop"], 364.14)
+                self.assertEqual(result["outcome"], "target" if expected_exit == app.MARKET_EXIT_REASON else expected_exit)
+                self.assertEqual(result["trailing_stop"], 555.72)
+
+    def test_closed_market_entry_tsl_is_not_overwritten_on_persist(self) -> None:
+        row = {
+            "session_date": "2026-11-27", "option_type": "CALL", "expiry": "2026-12-01",
+            "strike": 25600, "security_id": "47814", "lot_size": 65, "entry": 208.08,
+            "target": 52.02, "stop": 364.14, "main_stop": 364.14,
+            "trailing_stop": 507.1, "entry_time": "2026-11-27T09:31:00+05:30",
+            "entry_price": 208.08, "outcome": "stop_loss",
+            "exit_time": "2026-11-30T12:50:00+05:30", "exit_price": 364.14,
+            "last_price": 364.14, "pnl_points": -156.06, "pnl": -10143.9,
+        }
+        app._persist_market_entries(
+            self.db_path, [row], datetime(2026, 11, 30, 16, 40, tzinfo=app.IST)
+        )
+        app._persist_market_entries(
+            self.db_path, [{**row, "trailing_stop": 555.72}],
+            datetime(2026, 11, 30, 16, 45, tzinfo=app.IST),
+        )
+
+        with app.connect_db(self.db_path) as db:
+            saved = db.execute(
+                "SELECT trailing_stop FROM market_entries WHERE session_date = ? AND option_type = ?",
+                ("2026-11-27", "CALL"),
+            ).fetchone()
+            history = db.execute(
+                "SELECT COUNT(*) AS count FROM market_entry_tsl_history"
+            ).fetchone()
+        self.assertEqual(saved["trailing_stop"], 507.1)
+        self.assertEqual(history["count"], 0)
+
+    def test_saved_tsl_is_used_for_closed_holding_and_report_history_is_dated(self) -> None:
+        row = {
+            "session_date": "2026-11-27", "option_type": "CALL", "expiry": "2026-12-01",
+            "strike": 25600, "security_id": "47814", "lot_size": 65, "entry": 208.08,
+            "target": 52.02, "stop": 364.14, "main_stop": 364.14,
+            "trailing_stop": 507.1, "trailing_stop_as_of": "2026-11-27",
+            "entry_time": "2026-11-27T09:31:00+05:30", "entry_price": 208.08,
+            "outcome": "open", "exit_time": None, "exit_price": None,
+            "last_price": 200.0, "pnl_points": 8.08, "pnl": 525.2,
+        }
+        app._persist_market_entries(
+            self.db_path, [row], datetime(2026, 11, 27, 16, 30, tzinfo=app.IST)
+        )
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """
+                INSERT INTO trade_sessions (session_date, data_as_of, created_at, status)
+                VALUES (?, ?, ?, 'complete')
+                """,
+                ("2026-11-27", "2026-11-26", "2026-11-26T16:30:00+05:30"),
+            )
+            recommendation = {
+                "expiry": "2026-12-01", "strike": 25600, "security_id": "47814",
+                "levels": {
+                    "entry": 208.08, "target": 52.02, "stop_loss": 364.14,
+                    "main_stop": 364.14, "trailing_stop": 555.72,
+                },
+            }
+            with patch.object(
+                app,
+                "_build_dashboard",
+                return_value={
+                    "recommendations": {"PUT": None, "CALL": recommendation},
+                    "settings": {"trailing_stop_pct": 10},
+                },
+            ):
+                records = app._holdings_session_records(
+                    db, date(2026, 11, 27), date(2026, 11, 27), self.db_path
+                )
+            report = app._market_report_payload(db)
+
+        self.assertEqual(records[0]["trailing_stop"], 507.1)
+        expected_history = [{
+            "data_as_of": "2026-11-27",
+            "trailing_stop": 507.1,
+            "active_stop": 364.14,
+        }]
+        self.assertEqual(report["entries"][0]["trailing_stop_history"], expected_history)
+
+        holding = {
+            "entry_time": row["entry_time"], "entry_price": row["entry_price"],
+            "exit_time": None, "exit_price": None, "exit_reason": None,
+            "outcome": "open", "last_price": 200.0, "lot_size": 65,
+            "stop_adjustments": [], "active_stop": 364.14, "pnl_points": 8.08,
+            "pnl": 525.2, "trailing_stop": 507.1,
+            "trailing_stop_as_of": "2026-11-27",
+        }
+        with (
+            patch.object(app, "_holdings_session_records", return_value=records),
+            patch.object(app, "_ensure_dhan_credentials", return_value=None),
+            patch.object(
+                app, "_resolve_holdings",
+                return_value={
+                    "results": [(records[0], holding)],
+                    "days": {},
+                    "lot_sizes": {"47814": 65},
+                    "warnings": [],
+                },
+            ),
+            patch.object(app, "_session_chart_legs", return_value={"PUT": None, "CALL": None}),
+        ):
+            payload = app._market_holdings_payload(
+                self.db_path, 30, datetime(2026, 11, 27, 16, 30, tzinfo=app.IST),
+                live_quotes=False,
+            )
+        self.assertEqual(payload["holdings"][0]["trailing_stop_history"], expected_history)
+        json.dumps(payload, allow_nan=False)
+
+    def test_fresh_tsl_recalculation_replaces_old_value_and_updates_history(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """
+                INSERT INTO trade_sessions (session_date, data_as_of, created_at, status)
+                VALUES (?, ?, ?, 'complete')
+                """,
+                ("2026-11-30", "2026-11-27", "2026-11-30T17:00:00+05:30"),
+            )
+            db.execute(
+                """
+                INSERT INTO market_entries
+                    (session_date, option_type, expiry, strike, security_id, lot_size,
+                     entry_level, target, stop, main_stop, trailing_stop, entry_time,
+                     entry_price, outcome, last_price, pnl_points, pnl, created_at,
+                     updated_at, active_stop)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "2026-11-30", "PUT", "2026-12-08", 25850, "42757", 65,
+                    208.08, 52.02, 359.8875, 359.8875, 366.63,
+                    "2026-11-30T09:31:00+05:30", 208.08, 200, 8.08, 525.2,
+                    "2026-11-30T17:00:00+05:30", "2026-11-30T17:00:00+05:30",
+                    359.8875,
+                ),
+            )
+            db.execute(
+                """
+                INSERT INTO market_entry_tsl_history
+                    (session_date, option_type, data_as_of, trailing_stop,
+                     active_stop, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "2026-11-30", "PUT", "2026-11-30", 366.63, 359.8875,
+                    "2026-11-30T17:20:00+05:30",
+                ),
+            )
+            recommendation = {
+                "expiry": "2026-12-08", "strike": 25850, "security_id": "42757",
+                "levels": {
+                    "entry": 208.08, "target": 52.02, "stop_loss": 359.8875,
+                    "main_stop": 359.8875, "trailing_stop": 458.43,
+                },
+            }
+            with patch.object(
+                app,
+                "_build_dashboard",
+                return_value={
+                    "recommendations": {"PUT": recommendation, "CALL": None},
+                    "settings": {"trailing_stop_pct": 10},
+                },
+            ):
+                records = app._holdings_session_records(
+                    db, date(2026, 11, 30), date(2026, 11, 30), self.db_path
+                )
+
+        record = records[0]
+        self.assertEqual(record["trailing_stop"], 366.63)
+        replay_holding = {
+            "status": "open", "outcome": "open", "active_stop": 359.8875,
+            "trailing_stop": 458.43, "trailing_stop_as_of": "2026-11-30",
+        }
+        with patch.object(
+            app, "_simulate_first_entry_holding", return_value=replay_holding
+        ):
+            evaluated = app._evaluate_holdings(
+                [record],
+                {"42757": {
+                    date(2026, 11, 27): [{"high": 416.75}],
+                    date(2026, 11, 30): [{"high": 407.85}],
+                }},
+                {"42757": 65},
+                datetime_time(9, 30),
+                datetime(2026, 11, 30, 17, 20, tzinfo=app.IST),
+            )[0][1]
+
+        self.assertEqual(evaluated["trailing_stop"], 458.43)
+        self.assertEqual(evaluated["active_stop"], 359.8875)
+
+        app._persist_market_entries(
+            self.db_path,
+            [{
+                **record,
+                "lot_size": 65,
+                "entry_time": "2026-11-30T09:31:00+05:30",
+                "entry_price": 208.08,
+                "outcome": "open",
+                "exit_time": None,
+                "exit_price": None,
+                "last_price": 200,
+                "pnl_points": 8.08,
+                "pnl": 525.2,
+                "trailing_stop": evaluated["trailing_stop"],
+                "trailing_stop_as_of": evaluated["trailing_stop_as_of"],
+                "stop": evaluated["active_stop"],
+                "planned_stop": 359.8875,
+            }],
+            datetime(2026, 11, 30, 17, 21, tzinfo=app.IST),
+        )
+        with app.connect_db(self.db_path) as db:
+            saved_entry = db.execute(
+                """
+                SELECT trailing_stop, active_stop FROM market_entries
+                WHERE session_date = '2026-11-30' AND option_type = 'PUT'
+                """
+            ).fetchone()
+            saved_history = db.execute(
+                """
+                SELECT trailing_stop, active_stop
+                FROM market_entry_tsl_history
+                WHERE session_date = '2026-11-30' AND option_type = 'PUT'
+                  AND data_as_of = '2026-11-30'
+                """
+            ).fetchone()
+        self.assertEqual((saved_entry["trailing_stop"], saved_entry["active_stop"]), (458.43, 359.8875))
+        self.assertEqual(
+            (saved_history["trailing_stop"], saved_history["active_stop"]),
+            (458.43, 359.8875),
+        )
 
     def test_holdings_fetch_includes_previous_market_sessions_for_trailing_stop(self) -> None:
         with app.connect_db(self.db_path) as db:

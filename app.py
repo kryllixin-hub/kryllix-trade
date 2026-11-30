@@ -810,6 +810,15 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 active_stop REAL,
                 PRIMARY KEY (session_date, option_type)
             );
+            CREATE TABLE IF NOT EXISTS market_entry_tsl_history (
+                session_date TEXT NOT NULL,
+                option_type TEXT NOT NULL CHECK (option_type IN ('PUT', 'CALL')),
+                data_as_of TEXT NOT NULL,
+                trailing_stop REAL NOT NULL,
+                active_stop REAL NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, option_type, data_as_of)
+            );
             CREATE TABLE IF NOT EXISTS dhan_api_calls (
                 call_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 call_key TEXT NOT NULL,
@@ -3210,6 +3219,7 @@ def _simulate_first_entry_holding(
     )
     active_stop = stop
     trailing_stop: float | None = None
+    trailing_stop_as_of: date | None = None
     adjustments: list[dict[str, Any]] = []
     if holding["status"] == "open":
         for day in later_days:
@@ -3227,6 +3237,7 @@ def _simulate_first_entry_holding(
                     trailing_stop = round(
                         prior_high * (1 + trailing_stop_pct / 100), 2
                     )
+                    trailing_stop_as_of = prior_days[-1]
                     active_stop = min(
                         active_stop, main_stop if main_stop is not None else stop,
                         trailing_stop,
@@ -3275,7 +3286,7 @@ def _simulate_first_entry_holding(
         else:
             holding["pnl_points"] = holding["entry_price"] - last_price
             holding["pnl"] = holding["pnl_points"] * lot_size
-    if trailing_stop_pct is not None and trailing_as_of:
+    if holding["status"] == "open" and trailing_stop_pct is not None and trailing_as_of:
         recent_days = sorted(
             value for value, candles in days.items()
             if value <= trailing_as_of and candles
@@ -3287,15 +3298,18 @@ def _simulate_first_entry_holding(
                 for candle in days[prior_day]
             )
             trailing_stop = round(prior_high * (1 + trailing_stop_pct / 100), 2)
-            if holding["status"] == "open":
-                active_stop = min(
-                    active_stop, main_stop if main_stop is not None else stop,
-                    trailing_stop,
-                )
+            trailing_stop_as_of = recent_days[-1]
+            active_stop = min(
+                active_stop, main_stop if main_stop is not None else stop,
+                trailing_stop,
+            )
     holding["outcome"] = HOLDINGS_OUTCOMES.get(holding["exit_reason"], "open")
     holding["last_price"] = last_price
     holding["active_stop"] = active_stop
     holding["trailing_stop"] = trailing_stop
+    holding["trailing_stop_as_of"] = (
+        trailing_stop_as_of.isoformat() if trailing_stop_as_of is not None else None
+    )
     holding["stop_adjustments"] = adjustments
     return holding
 
@@ -3326,6 +3340,17 @@ def _holdings_session_records(
             (first.isoformat(), last.isoformat()),
         )
     }
+    saved_trailing_stops = {
+        (row["session_date"], row["option_type"]): row["trailing_stop"]
+        for row in db.execute(
+            """
+            SELECT session_date, option_type, trailing_stop
+            FROM market_entries
+            WHERE session_date BETWEEN ? AND ? AND trailing_stop IS NOT NULL
+            """,
+            (first.isoformat(), last.isoformat()),
+        )
+    }
     preview = _get_session_preview(path, today.isoformat())
     if preview is not None and first <= today <= last:
         dates.add(today.isoformat())
@@ -3352,7 +3377,9 @@ def _holdings_session_records(
                     "target": levels["target"],
                     "stop": levels["stop_loss"],
                     "main_stop": levels["main_stop"],
-                    "trailing_stop": levels["trailing_stop"],
+                    "trailing_stop": saved_trailing_stops.get(
+                        (session_date, option_type), levels["trailing_stop"]
+                    ),
                     "trailing_stop_pct": dashboard["settings"]["trailing_stop_pct"],
                 }
             )
@@ -3481,6 +3508,9 @@ def _evaluate_holdings(
 ) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
     today = current.date()
     market_closed_today = current.time() >= datetime_time(15, 30)
+    trailing_data_through = (
+        today if current.time() >= trailing_cutoff else today - timedelta(days=1)
+    )
     results: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
     for record in records:
         days = days_by_security.get(record["security_id"])
@@ -3490,33 +3520,28 @@ def _evaluate_holdings(
         trailing_as_of = max(
             (
                 day for day, candles in days.items()
-                if candles
-                and (
-                    day < today
-                    or (current.time() >= trailing_cutoff and day <= today)
-                )
+                if candles and day <= trailing_data_through
             ),
             default=None,
         )
-        results.append(
-            (
-                record,
-                _simulate_first_entry_holding(
-                    days,
-                    date.fromisoformat(record["session_date"]),
-                    entry=record["entry"],
-                    target=record["target"],
-                    stop=record["stop"],
-                    lot_size=lot_sizes[record["security_id"]],
-                    main_stop=record.get("main_stop"),
-                    trailing_stop_pct=record.get("trailing_stop_pct"),
-                    trailing_as_of=trailing_as_of,
-                    entry_start=entry_start,
-                    expiry=expiry,
-                    expired=expiry < today or (expiry == today and market_closed_today),
-                ),
-            )
+        holding = _simulate_first_entry_holding(
+            days,
+            date.fromisoformat(record["session_date"]),
+            entry=record["entry"],
+            target=record["target"],
+            stop=record["stop"],
+            lot_size=lot_sizes[record["security_id"]],
+            main_stop=record.get("main_stop"),
+            trailing_stop_pct=record.get("trailing_stop_pct"),
+            trailing_as_of=trailing_as_of,
+            entry_start=entry_start,
+            expiry=expiry,
+            expired=expiry < today or (expiry == today and market_closed_today),
         )
+        if holding is not None and holding["status"] == "closed":
+            holding["trailing_stop"] = record.get("trailing_stop")
+            holding["trailing_stop_as_of"] = None
+        results.append((record, holding))
     return results
 
 
@@ -3585,6 +3610,7 @@ def _holding_row(
             if holding.get("trailing_stop") is not None
             else record.get("trailing_stop")
         ),
+        "trailing_stop_as_of": holding.get("trailing_stop_as_of"),
         "planned_stop": record["stop"],
         "stop_adjusted": holding["active_stop"] != record["stop"],
         "market_exit": holding["exit_reason"] == MARKET_EXIT_REASON,
@@ -3664,6 +3690,29 @@ def _session_chart_legs(
     return charts
 
 
+def _load_market_entry_tsl_history(
+    db: sqlite3.Connection, start: str, end: str
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    history: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in db.execute(
+        """
+        SELECT session_date, option_type, data_as_of, trailing_stop, active_stop
+        FROM market_entry_tsl_history
+        WHERE session_date BETWEEN ? AND ?
+        ORDER BY data_as_of DESC
+        """,
+        (start, end),
+    ):
+        history.setdefault((row["session_date"], row["option_type"]), []).append(
+            {
+                "data_as_of": row["data_as_of"],
+                "trailing_stop": row["trailing_stop"],
+                "active_stop": row["active_stop"],
+            }
+        )
+    return history
+
+
 def _market_holdings_chart_payload(
     path: Path = DB_PATH, session_date: str = "", now: datetime | None = None
 ) -> dict[str, Any]:
@@ -3738,6 +3787,17 @@ def _market_holdings_payload(
     ]
     if persist and all_rows:
         _persist_market_entries(path, all_rows, current)
+    if all_rows:
+        with connect_db(path) as db:
+            history = _load_market_entry_tsl_history(
+                db,
+                min(row["session_date"] for row in all_rows),
+                max(row["session_date"] for row in all_rows),
+            )
+        for row in all_rows:
+            row["trailing_stop_history"] = history.get(
+                (row["session_date"], row["option_type"]), []
+            )
     holdings: list[dict[str, Any]] = []
     for row in all_rows:
         exit_day = row["exit_time"][:10] if row["exit_time"] else None
@@ -3835,17 +3895,30 @@ def _persist_market_entries(
         )
         db.executemany(
             """
-            UPDATE market_entries SET trailing_stop = ?
-            WHERE session_date = ? AND option_type = ?
+            INSERT INTO market_entry_tsl_history
+                (session_date, option_type, data_as_of, trailing_stop, active_stop, recorded_at)
+            SELECT ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (
+                SELECT 1 FROM market_entries
+                WHERE session_date = ? AND option_type = ? AND outcome = 'open'
+            )
+            ON CONFLICT(session_date, option_type, data_as_of) DO UPDATE SET
+                trailing_stop = excluded.trailing_stop,
+                active_stop = excluded.active_stop,
+                recorded_at = excluded.recorded_at
             """,
             [
-                (row["trailing_stop"], row["session_date"], row["option_type"])
+                (
+                    row["session_date"], row["option_type"], row["trailing_stop_as_of"],
+                    row["trailing_stop"], row["stop"], stamp,
+                    row["session_date"], row["option_type"],
+                )
                 for row in rows
-                if row.get("trailing_stop") is not None
+                if row.get("outcome") == "open"
+                and row.get("trailing_stop") is not None
+                and row.get("trailing_stop_as_of")
             ],
         )
-
-
 MARKET_ENTRIES_FINALISED: dict[str, str] = {}
 
 
@@ -4208,7 +4281,11 @@ def _market_report_payload(
             (start, end),
         )
     ]
+    history = _load_market_entry_tsl_history(db, start, end)
     for row in rows:
+        row["trailing_stop_history"] = history.get(
+            (row["session_date"], row["option_type"]), []
+        )
         row["stop_adjusted"] = row["stop"] != row["planned_stop"]
         row["market_exit"] = (
             row["outcome"] == "target"
