@@ -58,6 +58,35 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(dashboard["market"]["call_base"], 25100)
         self.assertEqual(dashboard["expiries"][:2], ["2026-11-23", "2026-12-01"])
 
+    def test_nifty_live_quote_includes_change_from_previous_close(self) -> None:
+        response = {
+            "data": {
+                "IDX_I": {
+                    "13": {
+                        "last_price": 25300.5,
+                        "ohlc": {"close": 25200.0},
+                        "last_trade_time": "2026-11-30 11:15:00",
+                    }
+                }
+            }
+        }
+        with (
+            patch.object(
+                app, "_ensure_dhan_credentials", return_value={"client_id": "test"}
+            ),
+            patch.object(app, "DhanApi") as dhan_api,
+        ):
+            dhan_api.return_value.post.return_value = response
+            quote = app._nifty_live_quote(self.db_path)
+
+        dhan_api.return_value.post.assert_called_once_with(
+            "/marketfeed/quote", {"IDX_I": [13]}
+        )
+        self.assertEqual(quote["last_price"], 25300.5)
+        self.assertEqual(quote["change"], 100.5)
+        self.assertAlmostEqual(quote["change_pct"], 100.5 / 25200 * 100)
+        self.assertEqual(quote["as_of"], "2026-11-30 11:15:00")
+
     def test_dashboard_exposes_only_two_recent_market_bars_without_deleting_history(self) -> None:
         self.save_market_sample()
         with app.connect_db(self.db_path) as db:
@@ -72,6 +101,92 @@ class StrategyTests(unittest.TestCase):
             "2026-11-17",
         ])
         self.assertEqual(stored_bars, 3)
+
+    def test_dashboard_session_market_data_stops_at_data_as_of(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            for day, high, low in (
+                ("2026-11-27", 27000, 26000),
+                ("2026-11-26", 26000, 25000),
+                ("2026-11-25", 25000, 24000),
+            ):
+                app.add_or_update_bar(db, {"date": day, "high": high, "low": low})
+            db.execute(
+                """
+                INSERT INTO trade_sessions
+                    (session_date, data_as_of, created_at, status, expiries_json)
+                VALUES ('2026-11-27', '2026-11-26', '2026-11-26T16:00:00+05:30',
+                        'complete', '[]')
+                """
+            )
+            saved_dashboard = app._build_dashboard(db, date(2026, 11, 27))
+            db.execute("DELETE FROM trade_sessions WHERE session_date = '2026-11-27'")
+            preview_dashboard = app._build_dashboard(
+                db,
+                date(2026, 11, 27),
+                preview={
+                    "session_date": "2026-11-27",
+                    "data_as_of": "2026-11-26",
+                    "created_at": "2026-11-26T16:00:00+05:30",
+                    "expiries": [],
+                    "bars": [
+                        {"date": "2026-11-26", "high": 26000, "low": 25000},
+                        {"date": "2026-11-25", "high": 25000, "low": 24000},
+                    ],
+                    "quotes": [],
+                },
+            )
+
+        for dashboard in (saved_dashboard, preview_dashboard):
+            with self.subTest(status=dashboard["trade_session"]["status"]):
+                self.assertEqual(
+                    [bar["date"] for bar in dashboard["market"]["bars"]],
+                    ["2026-11-26", "2026-11-25"],
+                )
+                self.assertEqual(dashboard["market"]["highest_high"], 26000)
+                self.assertEqual(dashboard["market"]["lowest_low"], 24000)
+
+    def test_dashboard_date_validation_requires_sessions_and_limits_future(self) -> None:
+        current = datetime(2026, 11, 30, 15, 0, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO trade_sessions "
+                "(session_date, data_as_of, created_at, status, expiries_json) "
+                "VALUES ('2026-11-27', '2026-11-26', '2026-11-26T16:00:00+05:30', "
+                "'complete', '[]')"
+            )
+            app.upsert_holiday(
+                db, {"date": "2026-12-01", "description": "Exchange holiday"}
+            )
+
+            app._validate_dashboard_session_date(db, date(2026, 11, 27), current)
+            with self.assertRaisesRegex(app.RequestError, "No saved session exists"):
+                app._validate_dashboard_session_date(db, date(2026, 11, 26), current)
+            with self.assertRaisesRegex(app.RequestError, "NSE holiday"):
+                app._validate_dashboard_session_date(db, date(2026, 12, 1), current)
+            with self.assertRaisesRegex(app.RequestError, "not an NSE trading day"):
+                app._validate_dashboard_session_date(db, date(2026, 12, 5), current)
+            app._validate_dashboard_session_date(db, date(2026, 12, 2), current)
+            with self.assertRaisesRegex(app.RequestError, "Only the next NSE trading day"):
+                app._validate_dashboard_session_date(db, date(2026, 12, 3), current)
+            db.execute(
+                """
+                INSERT INTO option_quotes
+                    (expiry, option_type, strike, high_2d, low_2d, open_interest, updated_at)
+                VALUES ('2026-12-08', 'PUT', 26000, 300, 100, 1000, '2026-11-30T15:00:00+05:30')
+                """
+            )
+            db.execute(
+                "INSERT INTO trade_sessions "
+                "(session_date, data_as_of, created_at, status, expiries_json) "
+                "VALUES ('2026-12-02', '2026-11-30', '2026-11-30T16:00:00+05:30', "
+                "'complete', '[]')"
+            )
+            app._validate_dashboard_session_date(db, date(2026, 12, 2), current)
+            db.execute("DELETE FROM trade_sessions WHERE session_date = '2026-12-02'")
+            dashboard = app._build_dashboard(
+                db, date(2026, 12, 2), allow_cached_quotes=False
+            )
+            self.assertEqual(dashboard["quotes"], [])
 
     def test_delete_saved_session_removes_its_quotes_and_preserves_shared_bars(self) -> None:
         self.save_market_sample()
@@ -777,6 +892,121 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual((stopped["outcome"], stopped["exit_price"], stopped["pnl"]), ("stop_loss", 300, -1000))
         self.assertIsNone(app._simulate_first_entry_holding({monday: []}, monday, **kwargs))
 
+    def test_open_holding_recalculates_trailing_stop_from_latest_two_days(self) -> None:
+        def candle(day: date, time: str, open_: float, high: float, low: float, close: float) -> dict:
+            return {
+                "time": f"{day.isoformat()}T{time}:00+05:30",
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+            }
+
+        entry_day = date(2026, 11, 27)
+        prior_day = date(2026, 11, 26)
+        record = {
+            "session_date": entry_day.isoformat(),
+            "option_type": "CALL",
+            "expiry": "2026-12-01",
+            "entry": 208.08,
+            "target": 52.02,
+            "stop": 364.14,
+            "main_stop": 364.14,
+            "trailing_stop": 400.0,
+            "trailing_stop_pct": 10,
+            "security_id": "call-id",
+        }
+        days = {
+            "call-id": {
+                prior_day: [candle(prior_day, "15:29", 450, 461, 440, 455)],
+                entry_day: [
+                    candle(entry_day, "09:15", 450, 461, 440, 455),
+                    candle(entry_day, "09:31", 205, 210, 200, 205),
+                ],
+            }
+        }
+
+        result = app._evaluate_holdings(
+            [record],
+            days,
+            {"call-id": 25},
+            datetime_time(9, 30),
+            datetime(2026, 11, 30, 8, 0, tzinfo=app.IST),
+        )[0][1]
+
+        self.assertEqual(result["outcome"], "open")
+        self.assertEqual(result["trailing_stop"], 507.1)
+        self.assertEqual(result["active_stop"], 364.14)
+
+    def test_closed_holding_still_refreshes_trailing_stop(self) -> None:
+        def candle(day: date, time: str, open_: float, high: float, low: float, close: float) -> dict:
+            return {
+                "time": f"{day.isoformat()}T{time}:00+05:30",
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+            }
+
+        entry_day = date(2026, 11, 27)
+        prior_day = date(2026, 11, 26)
+        record = {
+            "session_date": entry_day.isoformat(),
+            "option_type": "CALL",
+            "expiry": "2026-12-01",
+            "entry": 208.08,
+            "target": 52.02,
+            "stop": 364.14,
+            "main_stop": 364.14,
+            "trailing_stop": 555.72,
+            "trailing_stop_pct": 10,
+            "security_id": "closed-call-id",
+        }
+        days = {
+            "closed-call-id": {
+                prior_day: [candle(prior_day, "15:29", 450, 461, 440, 455)],
+                entry_day: [candle(entry_day, "09:31", 205, 400, 200, 380)],
+            }
+        }
+
+        result = app._evaluate_holdings(
+            [record],
+            days,
+            {"closed-call-id": 25},
+            datetime_time(9, 30),
+            datetime(2026, 11, 30, 8, 0, tzinfo=app.IST),
+        )[0][1]
+
+        self.assertEqual(result["outcome"], "stop_loss")
+        self.assertEqual(result["trailing_stop"], 507.1)
+        self.assertEqual(result["active_stop"], 364.14)
+
+    def test_holdings_fetch_includes_previous_market_sessions_for_trailing_stop(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            for day in ("2026-11-25", "2026-11-26", "2026-11-27"):
+                app.add_or_update_bar(
+                    db, {"date": day, "high": 100, "low": 90}
+                )
+
+        current = datetime(2026, 11, 30, 15, 0, tzinfo=app.IST)
+        api = MagicMock()
+        record = {
+            "session_date": "2026-11-27",
+            "expiry": "2026-12-01",
+            "security_id": "tsl-contract-id",
+        }
+        with patch.object(app, "DhanApi", return_value=api), \
+                patch.object(app, "_dhan_instrument_lot_sizes", return_value={"tsl-contract-id": 25}), \
+                patch.object(app, "_holdings_candles", return_value={}) as fetch_candles:
+            app.HOLDINGS_LOT_SIZES.pop("tsl-contract-id", None)
+            app._holdings_market_data(
+                self.db_path, {"access_token": "test-token"}, [record], current
+            )
+
+        self.assertEqual(fetch_candles.call_args.args[3:5], (
+            date(2026, 11, 25), date(2026, 11, 30)
+        ))
+
     def test_holding_gap_up_open_uses_opening_window_high_plus_percent_as_new_stop(self) -> None:
         def candle(stamp: str, open_: float, high: float, low: float, close: float) -> dict:
             return {"time": f"{stamp}+05:30", "open": open_, "high": high, "low": low, "close": close}
@@ -859,7 +1089,11 @@ class StrategyTests(unittest.TestCase):
             strategy = app._read_strategy_settings(db)
             self.assertFalse(strategy["make_entry_enabled"])
             self.assertFalse(strategy["holding_gap_actions_enabled"])
-            for key in ("make_entry_enabled", "holding_gap_actions_enabled"):
+            self.assertFalse(strategy["recalculated_stop_enabled"])
+            for key in (
+                "make_entry_enabled", "holding_gap_actions_enabled",
+                "recalculated_stop_enabled",
+            ):
                 with self.assertRaisesRegex(app.RequestError, "disabled"):
                     app.update_strategy_settings(db, {key: True})
             # Even a stored "on" value is ignored while the feature is locked.
@@ -867,7 +1101,13 @@ class StrategyTests(unittest.TestCase):
                 "INSERT INTO strategy_settings (strategy_id, key, value) VALUES (?, 'make_entry_enabled', 'true')",
                 (app.STRATEGY_ID,),
             )
+            db.execute(
+                "INSERT INTO strategy_settings (strategy_id, key, value) "
+                "VALUES (?, 'recalculated_stop_enabled', 'true')",
+                (app.STRATEGY_ID,),
+            )
             self.assertFalse(app._read_strategy_settings(db)["make_entry_enabled"])
+            self.assertFalse(app._read_strategy_settings(db)["recalculated_stop_enabled"])
         with patch.object(app, "_ensure_dhan_credentials") as credentials, \
                 patch.object(app, "DhanApi") as api:
             app._dhan_orders_tick(self.db_path, now)
@@ -875,6 +1115,126 @@ class StrategyTests(unittest.TestCase):
         api.assert_not_called()
         with app.connect_db(self.db_path) as db:
             self.assertEqual(app._dhan_calls_payload(db)["calls"], [])
+
+    def test_recalculated_stop_switch_is_locked_off(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            self.assertFalse(app._read_strategy_settings(db)["recalculated_stop_enabled"])
+            with self.assertRaisesRegex(app.RequestError, "disabled"):
+                app.update_strategy_settings(db, {"recalculated_stop_enabled": True})
+            db.execute(
+                "INSERT INTO strategy_settings (strategy_id, key, value) "
+                "VALUES (?, 'recalculated_stop_enabled', 'true')",
+                (app.STRATEGY_ID,),
+            )
+            self.assertFalse(app._read_strategy_settings(db)["recalculated_stop_enabled"])
+
+    def test_dhan_api_calls_migration_allows_recalculated_stop_action(self) -> None:
+        old_db_path = Path(self.temp_dir.name) / "old-dhan-calls.sqlite3"
+        with app.connect_db(old_db_path) as db:
+            db.execute(
+                """
+                CREATE TABLE dhan_api_calls (
+                    call_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    call_key TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK (action IN ('entry', 'gap_stop', 'gap_target')),
+                    session_date TEXT NOT NULL,
+                    option_type TEXT NOT NULL,
+                    security_id TEXT NOT NULL,
+                    contract TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    request_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+                    order_id TEXT,
+                    order_status TEXT,
+                    message TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "INSERT INTO dhan_api_calls "
+                "(call_key, action, session_date, option_type, security_id, contract, "
+                "endpoint, request_json, status, message, created_at) "
+                "VALUES ('entry:key', 'entry', '2026-11-27', 'CALL', 'id', 'contract', "
+                "'POST /super/orders', '{}', 'success', 'ok', '2026-11-27T09:30:00')"
+            )
+
+        app.initialize_db(old_db_path)
+        with app.connect_db(old_db_path) as db:
+            db.execute(
+                "INSERT INTO dhan_api_calls "
+                "(call_key, action, session_date, option_type, security_id, contract, "
+                "endpoint, request_json, status, message, created_at) "
+                "VALUES ('recalc:key', 'recalculated_stop', '2026-11-27', 'CALL', 'id', "
+                "'contract', 'PUT /super/orders/id', '{}', 'success', 'ok', "
+                "'2026-11-27T16:00:00')"
+            )
+            actions = [
+                row["action"]
+                for row in db.execute("SELECT action FROM dhan_api_calls ORDER BY call_id")
+            ]
+        self.assertEqual(actions, ["entry", "recalculated_stop"])
+
+    def test_recalculated_stop_updates_linked_order_once_after_cutoff(self) -> None:
+        current = datetime(2026, 11, 27, 16, 0, tzinfo=app.IST)
+        row = {
+            "session_date": "2026-11-27",
+            "option_type": "CALL",
+            "expiry": "2026-12-01",
+            "strike": 25600,
+            "security_id": "recalc-contract",
+            "outcome": "open",
+            "stop": 300.01,
+            "main_stop": 364.14,
+            "trailing_stop": 300.01,
+            "planned_stop": 364.14,
+        }
+        with patch.object(app, "ORDER_AUTOMATION_AVAILABLE", True):
+            with app.connect_db(self.db_path) as db:
+                app.update_strategy_settings(db, {"recalculated_stop_enabled": True})
+                db.execute(
+                    "INSERT INTO dhan_orders VALUES "
+                    "('2026-11-27', 'CALL', 'recalc-contract', 'super-order-1', "
+                    "'2026-11-27T09:30:00')"
+                )
+                db.execute(
+                    "INSERT INTO dhan_api_calls "
+                    "(call_key, action, session_date, option_type, security_id, contract, "
+                    "endpoint, request_json, status, order_id, order_status, message, created_at) "
+                    "VALUES ('entry:2026-11-27:CALL', 'entry', '2026-11-27', 'CALL', "
+                    "'recalc-contract', 'NIFTY 01 DEC 25,600 CALL', 'POST /super/orders', "
+                    "?, 'success', 'super-order-1', 'PENDING', 'entry sent', "
+                    "'2026-11-27T09:30:00')",
+                    (json.dumps({"stopLossPrice": 364.15}),),
+                )
+        api = MagicMock(client_id="1000")
+        api.put.return_value = {
+            "orderId": "super-order-1",
+            "orderStatus": "PENDING",
+        }
+        with patch.object(app, "ORDER_AUTOMATION_AVAILABLE", True), \
+                patch.object(
+                    app, "_ensure_dhan_credentials", return_value={"access_token": "test-token"}
+                ), patch.object(app, "DhanApi", return_value=api), patch.object(
+                    app, "_market_holdings_payload", return_value={"holdings": [row]}
+                ):
+            app._dhan_orders_tick(self.db_path, current)
+            app._dhan_orders_tick(self.db_path, current)
+
+        api.put.assert_called_once_with(
+            "/super/orders/super-order-1",
+            {
+                "dhanClientId": "1000",
+                "orderId": "super-order-1",
+                "legName": "STOP_LOSS_LEG",
+                "stopLossPrice": 300.0,
+                "trailingJump": 0,
+            },
+        )
+        with app.connect_db(self.db_path) as db:
+            calls = app._dhan_calls_payload(db)["calls"]
+        self.assertEqual(calls[0]["action"], "recalculated_stop")
+        self.assertEqual(calls[0]["request"]["stopLossPrice"], 300.0)
 
     def test_make_entry_places_one_super_order_and_logs_status_and_reference(self) -> None:
         now = datetime(2026, 11, 27, 9, 45, tzinfo=app.IST)
@@ -1462,6 +1822,12 @@ class StrategyTests(unittest.TestCase):
     def test_backtest_uses_exact_saved_option_contracts(self) -> None:
         self.save_market_sample()
         with app.connect_db(self.db_path) as db:
+            app.add_or_update_bar(
+                db, {"date": "2026-11-16", "high": 25400, "low": 25370}
+            )
+            app.add_or_update_bar(
+                db, {"date": "2026-11-17", "high": 25501.35, "low": 25141.8}
+            )
             db.execute(
                 """
                 INSERT INTO trade_sessions
@@ -1542,6 +1908,12 @@ class StrategyTests(unittest.TestCase):
     def test_backtest_worker_persists_one_lot_results_and_equity_curve(self) -> None:
         self.save_market_sample()
         with app.connect_db(self.db_path) as db:
+            app.add_or_update_bar(
+                db, {"date": "2026-11-16", "high": 25400, "low": 25370}
+            )
+            app.add_or_update_bar(
+                db, {"date": "2026-11-17", "high": 25501.35, "low": 25141.8}
+            )
             db.execute(
                 """
                 INSERT INTO trade_sessions
@@ -2117,6 +2489,116 @@ class StrategyTests(unittest.TestCase):
                     "access_token_expiry": "2020-01-01T00:00:00+05:30",
                 }
             )
+
+    def test_dhan_api_renews_and_retries_once_after_invalid_token(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
+        client = app.DhanApi(
+            {
+                "client_id": "1234567890",
+                "access_token": "rejected-token",
+                "access_token_expiry": expiry,
+            }
+        )
+        with (
+            patch.object(
+                app,
+                "_renew_dhan_credentials_after_rejection",
+                return_value={
+                    "client_id": "1234567890",
+                    "access_token": "renewed-token",
+                },
+            ) as renew,
+            patch.object(
+                app,
+                "_request_dhan_json",
+                side_effect=[
+                    app.DhanApiError(
+                        "Dhan POST /charts/intraday failed with HTTP 400: DH-906: Invalid Token"
+                    ),
+                    {"timestamp": []},
+                ],
+            ) as request,
+        ):
+            result = client.post("/charts/intraday", {"securityId": "42747"})
+
+        self.assertEqual(result, {"timestamp": []})
+        self.assertEqual(client.access_token, "renewed-token")
+        renew.assert_called_once_with("rejected-token")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(
+            request.call_args_list[0].kwargs["headers"]["access-token"],
+            "rejected-token",
+        )
+        self.assertEqual(
+            request.call_args_list[1].kwargs["headers"]["access-token"],
+            "renewed-token",
+        )
+
+    def test_dhan_api_does_not_renew_for_other_api_errors(self) -> None:
+        client = app.DhanApi(
+            {
+                "client_id": "1234567890",
+                "access_token": "saved-token",
+                "access_token_expiry": (
+                    datetime.now(app.IST) + timedelta(hours=1)
+                ).isoformat(),
+            }
+        )
+        with (
+            patch.object(app, "_renew_dhan_credentials_after_rejection") as renew,
+            patch.object(
+                app,
+                "_request_dhan_json",
+                side_effect=app.DhanApiError("DH-905: Invalid IP"),
+            ),
+            self.assertRaisesRegex(app.DhanApiError, "DH-905"),
+        ):
+            client.get("/profile")
+
+        renew.assert_not_called()
+
+    def test_invalid_dhan_token_is_renewed_and_saved(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=1)).isoformat()
+        renewed_expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_protect_secret", side_effect=lambda data, purpose: data),
+            patch.object(app, "_unprotect_secret", side_effect=lambda data: data),
+        ):
+            app.DHAN_TOKEN_STATE.update(last_attempt=None, last_error="")
+            with app.connect_db(self.db_path) as db:
+                app.save_dhan_credentials(
+                    db,
+                    {
+                        "client_id": "1234567890",
+                        "pin": "123456",
+                        "totp_secret": "JBSWY3DPEHPK3PXP",
+                    },
+                )
+                credentials = app._load_dhan_credentials(db)
+                credentials.update(
+                    access_token="rejected-token",
+                    access_token_expiry=expiry,
+                )
+                app._save_dhan_credentials(db, credentials)
+            with patch.object(
+                app,
+                "_generate_dhan_token_with_totp",
+                return_value={
+                    **credentials,
+                    "access_token": "renewed-token",
+                    "access_token_expiry": renewed_expiry,
+                },
+            ) as generate:
+                renewed = app._renew_dhan_credentials_after_rejection(
+                    "rejected-token", self.db_path
+                )
+            with app.connect_db(self.db_path) as db:
+                saved = app._load_dhan_credentials(db)
+
+        generate.assert_called_once()
+        self.assertEqual(renewed["access_token"], "renewed-token")
+        self.assertEqual(saved["access_token"], "renewed-token")
 
     def test_automation_requires_a_valid_authorized_access_token(self) -> None:
         with patch.object(

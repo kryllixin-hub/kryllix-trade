@@ -65,7 +65,7 @@ DEFAULT_SESSION_CUTOFF_TIME = datetime_time.fromisoformat(DEFAULT_SESSION_CUTOFF
 DEFAULT_ENTRY_START = "09:30"
 HOLDINGS_GAP_STOP_PCT = 10
 MARKET_EXIT_REASON = "Market exit"
-# Dhan order switches are locked off; set to True only to release the feature.
+# Dhan order switches are locked off; set to True only to release order automation.
 ORDER_AUTOMATION_AVAILABLE = False
 DHAN_ORDER_SEGMENT = "NSE_FNO"
 DHAN_ORDER_PRODUCT_TYPE = "MARGIN"
@@ -813,7 +813,9 @@ def initialize_db(path: Path = DB_PATH) -> None:
             CREATE TABLE IF NOT EXISTS dhan_api_calls (
                 call_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 call_key TEXT NOT NULL,
-                action TEXT NOT NULL CHECK (action IN ('entry', 'gap_stop', 'gap_target')),
+                action TEXT NOT NULL CHECK (
+                    action IN ('entry', 'gap_stop', 'gap_target', 'recalculated_stop')
+                ),
                 session_date TEXT NOT NULL,
                 option_type TEXT NOT NULL,
                 security_id TEXT NOT NULL,
@@ -837,6 +839,43 @@ def initialize_db(path: Path = DB_PATH) -> None:
             );
             """
         )
+        dhan_calls_schema = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dhan_api_calls'"
+        ).fetchone()
+        if dhan_calls_schema and "recalculated_stop" not in dhan_calls_schema["sql"]:
+            db.execute("ALTER TABLE dhan_api_calls RENAME TO dhan_api_calls_previous")
+            db.execute(
+                """
+                CREATE TABLE dhan_api_calls (
+                    call_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    call_key TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK (
+                        action IN ('entry', 'gap_stop', 'gap_target', 'recalculated_stop')
+                    ),
+                    session_date TEXT NOT NULL,
+                    option_type TEXT NOT NULL,
+                    security_id TEXT NOT NULL,
+                    contract TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    request_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+                    order_id TEXT,
+                    order_status TEXT,
+                    message TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                """
+                INSERT INTO dhan_api_calls
+                SELECT * FROM dhan_api_calls_previous
+                """
+            )
+            db.execute("DROP TABLE dhan_api_calls_previous")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dhan_api_calls_key ON dhan_api_calls (call_key)"
+            )
         if "active_stop" not in {row["name"] for row in db.execute("PRAGMA table_info(market_entries)")}:
             db.execute("ALTER TABLE market_entries ADD COLUMN active_stop REAL")
         for key, value in DEFAULT_SETTINGS.items():
@@ -923,6 +962,9 @@ def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, Any]:
         "holding_gap_actions_enabled": (
             ORDER_AUTOMATION_AVAILABLE and stored.get("holding_gap_actions_enabled", False) is True
         ),
+        "recalculated_stop_enabled": (
+            ORDER_AUTOMATION_AVAILABLE and stored.get("recalculated_stop_enabled", False) is True
+        ),
         "order_automation_available": ORDER_AUTOMATION_AVAILABLE,
         "auto_generate_session": stored.get("auto_generate_session", True) is not False,
         "auto_save_session": stored.get("auto_save_session", False) is True,
@@ -947,8 +989,11 @@ def update_strategy_settings(
     for key in (
         "auto_generate_session", "auto_save_session",
         "make_entry_enabled", "holding_gap_actions_enabled",
+        "recalculated_stop_enabled",
     ):
         if key in payload:
+            if key == "recalculated_stop_enabled" and not ORDER_AUTOMATION_AVAILABLE:
+                raise RequestError("Dhan order automation is disabled and cannot be turned on.")
             if not isinstance(payload[key], bool):
                 raise RequestError("Strategy switches must be on or off.")
             updates[key] = payload[key]
@@ -1485,6 +1530,29 @@ def _ensure_dhan_credentials(
         return authorized
 
 
+def _renew_dhan_credentials_after_rejection(
+    rejected_access_token: str, path: Path = DB_PATH
+) -> dict[str, str]:
+    with connect_db(path) as db:
+        credentials = _load_dhan_credentials(db)
+        if not _dhan_auto_authorization_configured(credentials):
+            raise DhanApiError(
+                "Dhan rejected the saved access token (DH-906). "
+                "Re-authorize Dhan, or save your PIN and TOTP secret for automatic renewal."
+            )
+        if (
+            credentials.get("access_token") != rejected_access_token
+            and _dhan_token_is_valid(credentials)
+        ):
+            return credentials
+        renewed = _ensure_dhan_credentials(db, force=True)
+        if renewed is None:
+            raise DhanApiError(
+                "Dhan rejected the saved access token (DH-906). Re-authorize Dhan."
+            )
+        return renewed
+
+
 class DhanApi:
     def __init__(self, credentials: dict[str, str]):
         access_token = credentials.get("access_token", "")
@@ -1502,36 +1570,50 @@ class DhanApi:
         self.client_id = client_id
         self.access_token = access_token
 
+    def _request(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        def send() -> dict[str, Any]:
+            return _request_dhan_json(
+                f"{DHAN_API}{path}",
+                method=method,
+                payload=payload,
+                headers={
+                    "access-token": self.access_token,
+                    "client-id": self.client_id,
+                },
+            )
+
+        try:
+            return send()
+        except DhanApiError as exc:
+            if "DH-906" not in str(exc):
+                raise
+            credentials = _renew_dhan_credentials_after_rejection(self.access_token)
+            self.access_token = credentials["access_token"]
+            self.client_id = credentials["client_id"]
+            try:
+                return send()
+            except DhanApiError as retry_exc:
+                if "DH-906" in str(retry_exc):
+                    raise DhanApiError(
+                        "Dhan still rejects the renewed access token (DH-906). "
+                        "Re-authorize Dhan and try again."
+                    ) from retry_exc
+                raise
+
     def get(self, path: str) -> dict[str, Any]:
-        return _request_dhan_json(
-            f"{DHAN_API}{path}",
-            headers={
-                "access-token": self.access_token,
-                "client-id": self.client_id,
-            },
-        )
+        return self._request(path)
 
     def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return _request_dhan_json(
-            f"{DHAN_API}{path}",
-            method="POST",
-            payload=payload,
-            headers={
-                "access-token": self.access_token,
-                "client-id": self.client_id,
-            },
-        )
+        return self._request(path, method="POST", payload=payload)
 
     def put(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return _request_dhan_json(
-            f"{DHAN_API}{path}",
-            method="PUT",
-            payload=payload,
-            headers={
-                "access-token": self.access_token,
-                "client-id": self.client_id,
-            },
-        )
+        return self._request(path, method="PUT", payload=payload)
 
     def verify_profile(self) -> dict[str, Any]:
         profile = self.get("/profile")
@@ -1662,6 +1744,46 @@ def _option_chain(api: DhanApi, underlying_id: int, expiry: date) -> dict[str, A
     return data["oc"]
 
 
+def _nifty_live_quote(path: Path = DB_PATH) -> dict[str, Any]:
+    with connect_db(path) as db:
+        credentials = _ensure_dhan_credentials(db)
+        underlying_id = int(_read_settings(db)["underlying_security_id"])
+    if credentials is None:
+        raise DhanApiError("Authorize Dhan to load the live NIFTY value.")
+
+    payload = DhanApi(credentials).post(
+        "/marketfeed/quote", {"IDX_I": [underlying_id]}
+    )
+    data = payload.get("data")
+    instruments = data.get("IDX_I") if isinstance(data, dict) else None
+    quote = instruments.get(str(underlying_id)) if isinstance(instruments, dict) else None
+    if not isinstance(quote, dict):
+        raise DhanApiError("Dhan returned no live NIFTY quote.")
+    ohlc = quote.get("ohlc")
+    if not isinstance(ohlc, dict):
+        raise DhanApiError("Dhan's live NIFTY quote is missing the previous close.")
+    try:
+        last_price = float(quote["last_price"])
+        previous_close = float(ohlc["close"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise DhanApiError("Dhan returned an invalid live NIFTY quote.") from exc
+    if (
+        not math.isfinite(last_price)
+        or not math.isfinite(previous_close)
+        or last_price <= 0
+        or previous_close <= 0
+    ):
+        raise DhanApiError("Dhan returned an invalid live NIFTY quote.")
+    change = last_price - previous_close
+    return {
+        "last_price": last_price,
+        "previous_close": previous_close,
+        "change": change,
+        "change_pct": change / previous_close * 100,
+        "as_of": str(quote.get("last_trade_time") or ""),
+    }
+
+
 SESSION_LOCK = threading.Lock()
 SESSION_PREVIEW_LOCK = threading.Lock()
 SESSION_PREVIEWS: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1704,6 +1826,14 @@ def create_next_trade_session(
             with SESSION_PREVIEW_LOCK:
                 SESSION_PREVIEWS[key] = copy.deepcopy(result)
                 SESSION_LAST_ERROR.pop(key, None)
+            try:
+                warning = _recalculate_open_holding_stops(
+                    path, (now or datetime.now(IST)).astimezone(IST)
+                )
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                warning = str(exc)
+            if warning:
+                result["holding_stop_warning"] = warning
         return result
     finally:
         SESSION_LOCK.release()
@@ -2050,11 +2180,53 @@ def _strike_step_round(value: float, step: float, direction: str) -> float:
     return float(math.floor(value / step) * step)
 
 
+def _validate_dashboard_session_date(
+    db: sqlite3.Connection,
+    selected_date: date,
+    current: datetime,
+    preview: dict[str, Any] | None = None,
+) -> None:
+    current = current.astimezone(IST)
+    today = current.date()
+    calendar_status = _calendar_status(db, selected_date)
+    if not calendar_status["is_trading_day"]:
+        raise RequestError(
+            f"{selected_date.strftime('%d %b %Y')} is not an NSE trading day: "
+            f"{calendar_status['reason']}."
+        )
+
+    session = db.execute(
+        "SELECT status FROM trade_sessions WHERE session_date = ?",
+        (selected_date.isoformat(),),
+    ).fetchone()
+    has_session = (
+        (session is not None and session["status"] == "complete")
+        or (preview is not None and preview.get("session_date") == selected_date.isoformat())
+    )
+    if selected_date > today:
+        holidays = {
+            date.fromisoformat(row["holiday_date"])
+            for row in db.execute("SELECT holiday_date FROM holidays")
+        }
+        next_session = _next_trading_day(today, holidays)
+        if selected_date != next_session:
+            raise RequestError(
+                f"Only the next NSE trading day, {next_session.strftime('%d %b %Y')}, "
+                "can be selected in the future."
+            )
+    elif selected_date < today and not has_session:
+        raise RequestError(
+            f"No saved session exists for {selected_date.strftime('%d %b %Y')}. "
+            "No data was loaded; choose a date from Session history."
+        )
+
+
 def _build_dashboard(
     db: sqlite3.Connection,
     selected_date: date | None = None,
     preview: dict[str, Any] | None = None,
     preview_history: list[dict[str, Any]] | None = None,
+    allow_cached_quotes: bool = True,
 ) -> dict[str, Any]:
     settings = _read_settings(db)
     integration_settings = _read_integration_settings(db)
@@ -2080,6 +2252,15 @@ def _build_dashboard(
             "error_message": "",
             "expiries_json": json.dumps(preview["expiries"]),
         }
+    holidays = {
+        date.fromisoformat(row["holiday_date"])
+        for row in db.execute("SELECT holiday_date FROM holidays")
+    }
+    market_data_as_of = (
+        date.fromisoformat(session["data_as_of"])
+        if session and session["data_as_of"]
+        else selected_date
+    )
     bars = [
         dict(row)
         for row in db.execute(
@@ -2093,7 +2274,7 @@ def _build_dashboard(
             bars_by_date.values(), key=lambda bar: bar["date"], reverse=True
         )
     recent_bars = [
-        row for row in bars if date.fromisoformat(row["date"]) <= selected_date
+            row for row in bars if date.fromisoformat(row["date"]) <= market_data_as_of
     ][:2]
     market = None
     put_base = call_base = None
@@ -2119,10 +2300,6 @@ def _build_dashboard(
             "call_base": call_base,
         }
 
-    holidays = {
-        date.fromisoformat(row["holiday_date"])
-        for row in db.execute("SELECT holiday_date FROM holidays")
-    }
     if session:
         if session["status"] == "complete":
             expiries = [
@@ -2150,16 +2327,20 @@ def _build_dashboard(
             quotes = []
     else:
         expiries = next_expiries(selected_date, holidays)
-        quotes = [
-            dict(row)
-            for row in db.execute(
-                """
-                SELECT expiry, option_type, strike, high_2d, low_2d, open_interest,
-                       NULL AS last_price, NULL AS security_id, updated_at
-                FROM option_quotes ORDER BY expiry, option_type, strike
-                """
-            )
-        ]
+        quotes = (
+            [
+                dict(row)
+                for row in db.execute(
+                    """
+                    SELECT expiry, option_type, strike, high_2d, low_2d, open_interest,
+                           NULL AS last_price, NULL AS security_id, updated_at
+                    FROM option_quotes ORDER BY expiry, option_type, strike
+                    """
+                )
+            ]
+            if allow_cached_quotes
+            else []
+        )
     recommendations: dict[str, Any] = {"PUT": None, "CALL": None}
     strikes: dict[str, list[dict[str, Any]]] = {"PUT": [], "CALL": []}
     if market:
@@ -2991,6 +3172,9 @@ def _simulate_first_entry_holding(
     target: float,
     stop: float,
     lot_size: int,
+    main_stop: float | None = None,
+    trailing_stop_pct: float | None = None,
+    trailing_as_of: date | None = None,
     entry_start: datetime_time | None = None,
     expiry: date | None = None,
     expired: bool = False,
@@ -3025,9 +3209,28 @@ def _simulate_first_entry_holding(
         day for day in days if day > session_day and (expiry is None or day <= expiry)
     )
     active_stop = stop
+    trailing_stop: float | None = None
     adjustments: list[dict[str, Any]] = []
     if holding["status"] == "open":
         for day in later_days:
+            if trailing_stop_pct is not None:
+                prior_days = sorted(
+                    value for value, candles in days.items()
+                    if value < day and candles
+                )[-2:]
+                if len(prior_days) == 2:
+                    prior_high = max(
+                        candle["high"]
+                        for prior_day in prior_days
+                        for candle in days[prior_day]
+                    )
+                    trailing_stop = round(
+                        prior_high * (1 + trailing_stop_pct / 100), 2
+                    )
+                    active_stop = min(
+                        active_stop, main_stop if main_stop is not None else stop,
+                        trailing_stop,
+                    )
             opening = _opening_candle(days[day])
             if opening is not None and opening["open"] <= target:
                 _close_entry(holding, opening["time"], opening["open"], MARKET_EXIT_REASON)
@@ -3072,9 +3275,27 @@ def _simulate_first_entry_holding(
         else:
             holding["pnl_points"] = holding["entry_price"] - last_price
             holding["pnl"] = holding["pnl_points"] * lot_size
+    if trailing_stop_pct is not None and trailing_as_of:
+        recent_days = sorted(
+            value for value, candles in days.items()
+            if value <= trailing_as_of and candles
+        )[-2:]
+        if len(recent_days) == 2:
+            prior_high = max(
+                candle["high"]
+                for prior_day in recent_days
+                for candle in days[prior_day]
+            )
+            trailing_stop = round(prior_high * (1 + trailing_stop_pct / 100), 2)
+            if holding["status"] == "open":
+                active_stop = min(
+                    active_stop, main_stop if main_stop is not None else stop,
+                    trailing_stop,
+                )
     holding["outcome"] = HOLDINGS_OUTCOMES.get(holding["exit_reason"], "open")
     holding["last_price"] = last_price
     holding["active_stop"] = active_stop
+    holding["trailing_stop"] = trailing_stop
     holding["stop_adjustments"] = adjustments
     return holding
 
@@ -3132,6 +3353,7 @@ def _holdings_session_records(
                     "stop": levels["stop_loss"],
                     "main_stop": levels["main_stop"],
                     "trailing_stop": levels["trailing_stop"],
+                    "trailing_stop_pct": dashboard["settings"]["trailing_stop_pct"],
                 }
             )
     return records
@@ -3199,11 +3421,24 @@ def _holdings_market_data(
         owned = [item for item in records if item["security_id"] == security_id]
         first_day = min(date.fromisoformat(item["session_date"]) for item in owned)
         last_day = min(today, max(date.fromisoformat(item["expiry"]) for item in owned))
+        with connect_db(path) as db:
+            previous_sessions = [
+                date.fromisoformat(row["session_date"])
+                for row in db.execute(
+                    """
+                    SELECT session_date FROM daily_bars
+                    WHERE session_date < ?
+                    ORDER BY session_date DESC LIMIT 2
+                    """,
+                    (first_day.isoformat(),),
+                )
+            ]
+        candle_start = min([first_day, *previous_sessions])
         if index:
             time.sleep(0.21)
         try:
             days_by_security[security_id] = _holdings_candles(
-                api, path, security_id, first_day, max(first_day, last_day), today, current
+                api, path, security_id, candle_start, max(first_day, last_day), today, current
             )
         except DhanApiError as exc:
             warnings.append(f"{security_id}: {exc}")
@@ -3242,6 +3477,7 @@ def _evaluate_holdings(
     lot_sizes: dict[str, int],
     entry_start: datetime_time,
     current: datetime,
+    trailing_cutoff: datetime_time = datetime_time(15, 30),
 ) -> list[tuple[dict[str, Any], dict[str, Any] | None]]:
     today = current.date()
     market_closed_today = current.time() >= datetime_time(15, 30)
@@ -3251,6 +3487,17 @@ def _evaluate_holdings(
         if days is None:
             continue
         expiry = date.fromisoformat(record["expiry"])
+        trailing_as_of = max(
+            (
+                day for day, candles in days.items()
+                if candles
+                and (
+                    day < today
+                    or (current.time() >= trailing_cutoff and day <= today)
+                )
+            ),
+            default=None,
+        )
         results.append(
             (
                 record,
@@ -3261,6 +3508,9 @@ def _evaluate_holdings(
                     target=record["target"],
                     stop=record["stop"],
                     lot_size=lot_sizes[record["security_id"]],
+                    main_stop=record.get("main_stop"),
+                    trailing_stop_pct=record.get("trailing_stop_pct"),
+                    trailing_as_of=trailing_as_of,
                     entry_start=entry_start,
                     expiry=expiry,
                     expired=expiry < today or (expiry == today and market_closed_today),
@@ -3277,6 +3527,7 @@ def _resolve_holdings(
     entry_start: datetime_time,
     current: datetime,
     live_quotes: bool = True,
+    trailing_cutoff: datetime_time = datetime_time(15, 30),
 ) -> dict[str, Any]:
     """Replays every record on 1-minute candles, folding in the live option-chain price.
 
@@ -3287,7 +3538,9 @@ def _resolve_holdings(
     api, days_by_security, lot_sizes, warnings = _holdings_market_data(
         path, credentials, records, current
     )
-    results = _evaluate_holdings(records, days_by_security, lot_sizes, entry_start, current)
+    results = _evaluate_holdings(
+        records, days_by_security, lot_sizes, entry_start, current, trailing_cutoff
+    )
     live_prices: dict[str, float] = {}
     if api is not None and live_quotes and _live_test_can_start(current):
         needed = [
@@ -3301,7 +3554,10 @@ def _resolve_holdings(
             if days.get(today):
                 days[today] = _with_live_quote(days[today], price, current)
         if live_prices:
-            results = _evaluate_holdings(records, days_by_security, lot_sizes, entry_start, current)
+            results = _evaluate_holdings(
+                records, days_by_security, lot_sizes, entry_start, current,
+                trailing_cutoff,
+            )
     return {
         "results": results,
         "days": days_by_security,
@@ -3324,6 +3580,11 @@ def _holding_row(
             )
         },
         "stop": holding["active_stop"],
+        "trailing_stop": (
+            holding.get("trailing_stop")
+            if holding.get("trailing_stop") is not None
+            else record.get("trailing_stop")
+        ),
         "planned_stop": record["stop"],
         "stop_adjusted": holding["active_stop"] != record["stop"],
         "market_exit": holding["exit_reason"] == MARKET_EXIT_REASON,
@@ -3367,6 +3628,14 @@ def _holding_chart_leg(
         **record,
         "lot_size": lot_size,
         "stop": holding["active_stop"] if holding else record["stop"],
+        "trailing_stop": (
+            (
+                holding.get("trailing_stop")
+                if holding.get("trailing_stop") is not None
+                else record["trailing_stop"]
+            )
+            if holding else record["trailing_stop"]
+        ),
         "planned_stop": record["stop"],
         "stop_adjustments": holding["stop_adjustments"] if holding else [],
         "status": holding["outcome"] if holding else ("waiting" if waiting else "not_entered"),
@@ -3405,14 +3674,21 @@ def _market_holdings_chart_payload(
         raise RequestError("Choose today's or an earlier session.")
     with HOLDINGS_LOCK:
         with connect_db(path) as db:
-            entry_start = _parse_entry_start(_read_strategy_settings(db)["entry_start_time"])
+            strategy_settings = _read_strategy_settings(db)
+            entry_start = _parse_entry_start(strategy_settings["entry_start_time"])
+            trailing_cutoff = _parse_session_cutoff(
+                strategy_settings["session_cutoff_time"]
+            )
             records = _holdings_session_records(
                 db, session_day, current.date(), path, only_day=session_day
             )
             credentials = _ensure_dhan_credentials(db) if records else None
         if not records:
             raise RequestError(f"No saved or previewed session exists for {session_day.isoformat()}.")
-        resolved = _resolve_holdings(path, credentials, records, entry_start, current)
+        resolved = _resolve_holdings(
+            path, credentials, records, entry_start, current,
+            trailing_cutoff=trailing_cutoff,
+        )
     return {
         "generated_at": current.isoformat(timespec="seconds"),
         "today": current.date().isoformat(),
@@ -3441,13 +3717,18 @@ def _market_holdings_payload(
     lookback_days = max(1, min(int(lookback_days), HOLDINGS_MAX_LOOKBACK_DAYS))
     with HOLDINGS_LOCK:
         with connect_db(path) as db:
-            entry_start = _parse_entry_start(_read_strategy_settings(db)["entry_start_time"])
+            strategy_settings = _read_strategy_settings(db)
+            entry_start = _parse_entry_start(strategy_settings["entry_start_time"])
+            trailing_cutoff = _parse_session_cutoff(
+                strategy_settings["session_cutoff_time"]
+            )
             records = _holdings_session_records(
                 db, today - timedelta(days=lookback_days), today, path
             )
             credentials = _ensure_dhan_credentials(db) if records else None
         resolved = _resolve_holdings(
-            path, credentials, records, entry_start, current, live_quotes
+            path, credentials, records, entry_start, current, live_quotes,
+            trailing_cutoff,
         )
 
     all_rows = [
@@ -3500,6 +3781,24 @@ def _market_holdings_payload(
     }
 
 
+def _recalculate_open_holding_stops(
+    path: Path, current: datetime
+) -> str | None:
+    with connect_db(path) as db:
+        has_open_holdings = db.execute(
+            "SELECT 1 FROM market_entries WHERE outcome = 'open' LIMIT 1"
+        ).fetchone()
+    if has_open_holdings is None:
+        return None
+    _market_holdings_payload(
+        path,
+        HOLDINGS_DEFAULT_LOOKBACK_DAYS,
+        current,
+        live_quotes=False,
+    )
+    return None
+
+
 def _persist_market_entries(
     path: Path, rows: list[dict[str, Any]], current: datetime
 ) -> None:
@@ -3518,6 +3817,7 @@ def _persist_market_entries(
                 outcome = excluded.outcome, exit_time = excluded.exit_time,
                 exit_price = excluded.exit_price, last_price = excluded.last_price,
                 pnl_points = excluded.pnl_points, pnl = excluded.pnl,
+                trailing_stop = excluded.trailing_stop,
                 active_stop = excluded.active_stop, updated_at = excluded.updated_at
             WHERE market_entries.outcome = 'open'
             """,
@@ -3525,11 +3825,23 @@ def _persist_market_entries(
                 (
                     row["session_date"], row["option_type"], row["expiry"], row["strike"],
                     row["security_id"], row["lot_size"], row["entry"], row["target"],
-                    row.get("planned_stop", row["stop"]), row["main_stop"], row["trailing_stop"], row["entry_time"],
+                    row.get("planned_stop", row["stop"]), row["main_stop"],
+                    row.get("trailing_stop"), row["entry_time"],
                     row["entry_price"], row["outcome"], row["exit_time"], row["exit_price"],
                     row["last_price"], row["pnl_points"], row["pnl"], stamp, stamp, row["stop"],
                 )
                 for row in rows
+            ],
+        )
+        db.executemany(
+            """
+            UPDATE market_entries SET trailing_stop = ?
+            WHERE session_date = ? AND option_type = ?
+            """,
+            [
+                (row["trailing_stop"], row["session_date"], row["option_type"])
+                for row in rows
+                if row.get("trailing_stop") is not None
             ],
         )
 
@@ -3545,6 +3857,7 @@ DHAN_ACTION_LABELS = {
     "entry": "Make entry",
     "gap_stop": "Gap-up stop loss",
     "gap_target": "Gap-down market exit",
+    "recalculated_stop": "Recalculated stop loss",
 }
 
 
@@ -3714,6 +4027,96 @@ def _apply_holding_gap_actions(path: Path, api: DhanApi, current: datetime) -> N
             )
 
 
+def _apply_recalculated_stop_orders(
+    path: Path, api: DhanApi, current: datetime
+) -> None:
+    """Tighten linked open Dhan orders to the recalculated minimum stop after cutoff."""
+    with connect_db(path) as db:
+        strategy = _read_strategy_settings(db)
+        if current.time() < _parse_session_cutoff(strategy["session_cutoff_time"]):
+            return
+        orders = {
+            (row["session_date"], row["option_type"]): row["order_id"]
+            for row in db.execute(
+                "SELECT session_date, option_type, order_id FROM dhan_orders"
+            )
+        }
+    if not orders:
+        return
+
+    holdings = _market_holdings_payload(
+        path, HOLDINGS_DEFAULT_LOOKBACK_DAYS, current, live_quotes=False
+    )["holdings"]
+    for row in holdings:
+        if row["outcome"] != "open":
+            continue
+        order_id = orders.get((row["session_date"], row["option_type"]))
+        if order_id is None:
+            continue
+        stop_candidates = [
+            row.get(key)
+            for key in ("stop", "main_stop", "trailing_stop")
+            if isinstance(row.get(key), (int, float))
+            and math.isfinite(row[key])
+            and row[key] > 0
+        ]
+        if not stop_candidates:
+            continue
+        calculated_stop = _tick_price(min(stop_candidates))
+
+        with connect_db(path) as db:
+            previous = db.execute(
+                """
+                SELECT request_json FROM dhan_api_calls
+                WHERE session_date = ? AND option_type = ? AND status = 'success'
+                  AND action IN ('entry', 'gap_stop', 'recalculated_stop')
+                ORDER BY call_id DESC LIMIT 1
+                """,
+                (row["session_date"], row["option_type"]),
+            ).fetchone()
+            done, failed = _dhan_call_counts(
+                db,
+                f"recalculated_stop:{row['session_date']}:{row['option_type']}:"
+                f"{current.date().isoformat()}:{calculated_stop:.2f}",
+            )
+        previous_stop = (
+            json.loads(previous["request_json"]).get("stopLossPrice")
+            if previous is not None
+            else row.get("planned_stop")
+        )
+        if previous_stop is None:
+            raise RequestError(
+                f"Cannot determine the last Dhan stop price for {row['session_date']} "
+                f"{row['option_type']}."
+            )
+        previous_stop = _tick_price(float(previous_stop))
+        stop = min(calculated_stop, previous_stop)
+        if stop >= previous_stop or done or failed >= DHAN_MAX_MODIFY_ATTEMPTS:
+            continue
+        call_key = (
+            f"recalculated_stop:{row['session_date']}:{row['option_type']}:"
+            f"{current.date().isoformat()}:{stop:.2f}"
+        )
+        _send_dhan_order_call(
+            path,
+            api,
+            call_key=call_key,
+            action="recalculated_stop",
+            record=row,
+            method="PUT",
+            endpoint=f"/super/orders/{order_id}",
+            payload={
+                "dhanClientId": api.client_id,
+                "orderId": order_id,
+                "legName": "STOP_LOSS_LEG",
+                "stopLossPrice": stop,
+                "trailingJump": 0,
+            },
+            current=current,
+            known_order_id=order_id,
+        )
+
+
 def _dhan_orders_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
     """Background Dhan order automation. Does nothing unless a switch is turned on."""
     current = (now or datetime.now(IST)).astimezone(IST)
@@ -3721,18 +4124,26 @@ def _dhan_orders_tick(path: Path = DB_PATH, now: datetime | None = None) -> None
         strategy = _read_strategy_settings(db)
         make_entry = strategy["make_entry_enabled"]
         gap_actions = strategy["holding_gap_actions_enabled"]
-        if not (make_entry or gap_actions):
+        recalculated_stop = (
+            strategy["recalculated_stop_enabled"]
+            and current.time() >= _parse_session_cutoff(strategy["session_cutoff_time"])
+        )
+        if not (make_entry or gap_actions or recalculated_stop):
             return
         if not _calendar_status(db, current.date())["is_trading_day"]:
             return
         credentials = _ensure_dhan_credentials(db)
-    if credentials is None or not _live_test_can_start(current):
+    if credentials is None:
+        return
+    if (make_entry or gap_actions) and not _live_test_can_start(current):
         return
     api = DhanApi(credentials)
     if make_entry and current.time() >= _parse_entry_start(strategy["entry_start_time"]):
         _place_entry_orders(path, api, current)
     if gap_actions:
         _apply_holding_gap_actions(path, api, current)
+    if recalculated_stop:
+        _apply_recalculated_stop_orders(path, api, current)
 
 
 def _dhan_calls_payload(db: sqlite3.Connection, limit: int = 50) -> dict[str, Any]:
@@ -5279,6 +5690,10 @@ def _session_scheduler_tick(
             f"Prepared unsaved Dhan session preview for {result['session_date']} "
             f"using market data through {result.get('data_as_of', current.date())}."
         )
+        if result.get("holding_stop_warning"):
+            _console_log(
+                f"Open holding TSL refresh needs attention: {result['holding_stop_warning']}"
+            )
     if strategy["auto_save_session"] and _get_session_preview(path, session_date) is not None:
         saved = save_next_trade_session(path, session_date)
         _console_log(f"Automatically saved the Dhan session for {saved['session_date']}.")
@@ -6035,6 +6450,19 @@ class AppHandler(BaseHTTPRequestHandler):
             except RequestError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        if parsed.path == "/api/nifty-live":
+            try:
+                self._send_json(HTTPStatus.OK, _nifty_live_quote())
+            except DhanApiError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Database error: {exc}"},
+                )
+            return
         if parsed.path != "/api/dashboard":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
             return
@@ -6049,6 +6477,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     )
                 )
                 preview = _get_session_preview(DB_PATH, selected.isoformat())
+                _validate_dashboard_session_date(
+                    db, selected, datetime.now(IST), preview
+                )
                 self._send_json(
                     HTTPStatus.OK,
                     _build_dashboard(
@@ -6056,6 +6487,9 @@ class AppHandler(BaseHTTPRequestHandler):
                         selected,
                         preview=preview,
                         preview_history=_list_session_previews(DB_PATH),
+                        allow_cached_quotes=(
+                            selected <= datetime.now(IST).date() or preview is not None
+                        ),
                     ),
                 )
         except RequestError as exc:

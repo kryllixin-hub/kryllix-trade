@@ -1,5 +1,10 @@
 const state = {
   dashboard: null,
+  niftyLiveQuote: null,
+  niftyLiveError: "",
+  niftyLiveLoading: false,
+  niftyLiveMode: "close",
+  niftyLiveFetchedAt: 0,
   home: null,
   automation: null,
   integrationSettings: null,
@@ -38,14 +43,14 @@ const STRATEGIES = [
     tagline: "Weekly option selling",
     description: "Sells weekly NIFTY puts and calls from the two-day high and low, filtered by premium and open interest.",
     views: [
+      ["sessions", "Session history", "history"],
       ["overview", "Overview", "layers"],
       ["holdings", "Market & Holdings", "chart"],
-      ["report", "Market Report", "trend-up"],
-      ["sessions", "Session history", "history"],
-      ["market", "Market data", "database"],
+      ["market", "Market Data", "database"],
       ["chain", "Option chain", "grid"],
-      ["rules", "Strategy rules", "sliders"],
       ["backtest", "Backtest / Live Test", "flask"],
+      ["report", "Market Report", "trend-up"],
+      ["rules", "Strategy rules", "sliders"],
     ],
   },
 ];
@@ -90,6 +95,118 @@ function previousDayString() {
   const previous = new Date();
   previous.setDate(previous.getDate() - 1);
   return isoDate(previous);
+}
+
+let sessionCalendarMonth = "";
+
+function sessionDateContext() {
+  const today = state.automation?.current_ist?.slice(0, 10) || todayString();
+  const holidayEntries = state.dashboard?.holidays || [];
+  const holidays = new Map(holidayEntries.map((holiday) => [holiday.date, holiday.description]));
+  const next = new Date(`${today}T12:00:00`);
+  do {
+    next.setDate(next.getDate() + 1);
+  } while (next.getDay() === 0 || next.getDay() === 6 || holidays.has(isoDate(next)));
+  const sessions = new Set(
+    (state.dashboard?.session_history || []).map((session) => session.session_date),
+  );
+  return { today, next: isoDate(next), holidays, sessions };
+}
+
+function setSessionDate(value) {
+  document.querySelector("#session-date").value = value;
+  setText("#session-date-label", value ? dateLabel(value) : "Choose date");
+  if (value) sessionCalendarMonth = value.slice(0, 7);
+  updateBreadcrumb();
+  renderSessionCalendar();
+}
+
+function initialSessionDate(status) {
+  const today = status.current_ist?.slice(0, 10) || todayString();
+  const preferred = status.preferred_session_date;
+  const futureSessionReady = ["complete", "preview"].includes(status.session_for_next?.status);
+  if (preferred > today && !futureSessionReady) {
+    if (status.latest_session?.status === "complete") {
+      return status.latest_session.session_date;
+    }
+    if (status.is_market_day) return today;
+  }
+  return preferred;
+}
+
+function renderSessionCalendar() {
+  const grid = document.querySelector("#session-calendar-days");
+  if (!grid) return;
+  const { today, next, holidays, sessions } = sessionDateContext();
+  const selected = document.querySelector("#session-date").value;
+  const monthDate = sessionCalendarMonth
+    ? new Date(`${sessionCalendarMonth}-01T12:00:00`)
+    : new Date(`${today}T12:00:00`);
+  sessionCalendarMonth = isoDate(monthDate).slice(0, 7);
+  setText(
+    "#session-calendar-month",
+    new Intl.DateTimeFormat("en-IN", { month: "long", year: "numeric" }).format(monthDate),
+  );
+  const nextButton = document.querySelector("#session-calendar-next");
+  nextButton.disabled = sessionCalendarMonth >= next.slice(0, 7);
+  const firstDay = new Date(monthDate.getFullYear(), monthDate.getMonth(), 1, 12);
+  const offset = (firstDay.getDay() + 6) % 7;
+  const daysInMonth = new Date(monthDate.getFullYear(), monthDate.getMonth() + 1, 0).getDate();
+  const cells = Array.from({ length: offset }, () => '<span class="session-calendar-empty" aria-hidden="true"></span>');
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const value = isoDate(new Date(monthDate.getFullYear(), monthDate.getMonth(), day, 12));
+    const weekday = new Date(`${value}T12:00:00`).getDay();
+    const holidayDescription = holidays.get(value);
+    const tradingDay = weekday !== 0 && weekday !== 6 && !holidays.has(value);
+    const isNextSession = value === next;
+    const enabled = tradingDay && (value <= today || isNextSession);
+    const hasSession = sessions.has(value);
+    const classes = [
+      "session-calendar-day",
+      value === today ? "is-today" : "",
+      value === selected ? "is-selected" : "",
+      hasSession ? "has-session" : "",
+      value < today && tradingDay && !hasSession ? "missing-session" : "",
+    ].filter(Boolean).join(" ");
+    const title = !tradingDay
+      ? holidayDescription
+        ? `NSE holiday: ${holidayDescription}`
+        : "Weekend — NSE is closed"
+      : value > today && !isNextSession
+        ? "Only the next NSE trading day can be selected in the future"
+        : value < today && !hasSession
+          ? "No saved session; selecting this date will show an alert"
+          : isNextSession && !hasSession
+            ? "Next NSE trading day; a session may not have been created yet"
+            : hasSession ? "Session available" : "Today's market snapshot";
+    const accessibleLabel = `${dateLabel(value)}, ${title}`;
+    cells.push(
+      `<button class="${classes}" type="button" data-session-date="${value}" ` +
+      `aria-label="${h(accessibleLabel)}" title="${h(title)}"${enabled ? "" : " disabled"}>${day}</button>`,
+    );
+  }
+  setHtml(grid, cells.join(""));
+}
+
+function toggleSessionCalendar(show) {
+  const calendar = document.querySelector("#session-calendar");
+  const trigger = document.querySelector("#session-date-trigger");
+  const open = show ?? calendar.hidden;
+  calendar.hidden = !open;
+  trigger.setAttribute("aria-expanded", String(open));
+  if (open) {
+    const selected = document.querySelector("#session-date").value;
+    const { today } = sessionDateContext();
+    sessionCalendarMonth = (selected || today).slice(0, 7);
+    renderSessionCalendar();
+  }
+}
+
+function shiftSessionCalendarMonth(offset) {
+  const [year, month] = sessionCalendarMonth.split("-").map(Number);
+  const shifted = new Date(year, month - 1 + offset, 1, 12);
+  sessionCalendarMonth = isoDate(shifted).slice(0, 7);
+  renderSessionCalendar();
 }
 
 function pnlClass(value) {
@@ -162,7 +279,14 @@ function viewTitle(view) {
   if (view === "settings") return "Settings & data";
   const strategy = strategyForView(view);
   const label = strategy?.views.find(([id]) => id === view)?.[1] || "";
-  return strategy ? `${strategy.name} › ${label}` : "Dashboard";
+  const sessionDate = document.querySelector("#session-date")?.value;
+  return strategy
+    ? `${strategy.name} › ${label}${sessionDate ? ` › ${dateLabel(sessionDate)}` : ""}`
+    : "Dashboard";
+}
+
+function updateBreadcrumb(view = document.querySelector(".view.active")?.id.replace("view-", "")) {
+  setText("#current-section", viewTitle(view || "dashboard"));
 }
 
 function navigate(view) {
@@ -178,7 +302,7 @@ function navigate(view) {
   }
   document.querySelectorAll(".nav-group").forEach((group) =>
     group.classList.toggle("current", group.dataset.strategy === owner?.id));
-  setText("#current-section", viewTitle(view));
+  updateBreadcrumb(view);
   document.body.classList.remove("nav-open");
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -242,6 +366,79 @@ function updateTopChips() {
       : status.credentials_configured ? ["bad", "Re-authorize"] : ["bad", "Not set"];
   setChip("#dhan-chip", dhanTone, "Dhan data connection");
   setText("#dhan-chip-text", dhanText);
+}
+
+function renderNseLiveQuote() {
+  const chip = document.querySelector("#nse-trend-chip");
+  const iconUse = document.querySelector("#nse-trend-icon use");
+  const quote = state.niftyLiveQuote;
+  chip.classList.remove("is-up", "is-down");
+  setText("#nse-live-state", state.niftyLiveMode === "live" ? "Live" : "Market close");
+  if (quote) {
+    const change = Number(quote.change);
+    const direction = change > 0 ? "up" : change < 0 ? "down" : "flat";
+    if (direction !== "flat") {
+      iconUse.setAttribute("href", direction === "up" ? "#i-trend-up" : "#i-trend-down");
+      chip.classList.add(`is-${direction}`);
+      document.querySelector("#nse-trend-icon").hidden = false;
+    } else {
+      document.querySelector("#nse-trend-icon").hidden = true;
+    }
+    setText("#nse-live-price", amount(quote.last_price));
+    const signedChange = change > 0 ? "+" : "";
+    const changePct = Number(quote.change_pct);
+    setText("#nse-live-change", `${changePct > 0 ? "+" : ""}${changePct.toFixed(2)}%`);
+    chip.title = `${state.niftyLiveMode === "live" ? "Live" : "Market close"} NIFTY value ${amount(quote.last_price)}; ${signedChange}${amount(change)} (${changePct.toFixed(2)}%) vs previous close${quote.as_of ? ` · Last trade ${quote.as_of} IST` : ""}`;
+  } else {
+    document.querySelector("#nse-trend-icon").hidden = true;
+    setText("#nse-live-price", "—");
+    setText("#nse-live-change", "Value unavailable");
+    chip.title = state.niftyLiveError || "NIFTY value unavailable";
+  }
+}
+
+async function refreshNseLiveQuote() {
+  const status = state.automation;
+  const { minutes } = istClock();
+  const marketOpen = status?.is_market_day && minutes >= 555 && minutes < 930;
+  if (!status) return;
+  const mode = marketOpen ? "live" : "close";
+  const modeChanged = state.niftyLiveMode !== mode;
+  state.niftyLiveMode = mode;
+  const refreshInterval = marketOpen ? 30000 : 300000;
+  if (!modeChanged && Date.now() - state.niftyLiveFetchedAt < refreshInterval) {
+    renderNseLiveQuote();
+    return;
+  }
+  if (!status.access_token_valid && !status.auto_authorization) {
+    state.niftyLiveQuote = null;
+    state.niftyLiveError = "Connect and authorize Dhan to show the NIFTY value.";
+    renderNseLiveQuote();
+    return;
+  }
+  if (state.niftyLiveLoading) return;
+  state.niftyLiveLoading = true;
+  const requestMode = mode;
+  let outdated = false;
+  try {
+    const quote = await request("/api/nifty-live");
+    if (state.niftyLiveMode !== requestMode) {
+      outdated = true;
+      state.niftyLiveQuote = null;
+      state.niftyLiveError = "";
+    } else {
+      state.niftyLiveQuote = quote;
+      state.niftyLiveError = "";
+    }
+  } catch (error) {
+    state.niftyLiveQuote = null;
+    state.niftyLiveError = `NIFTY value unavailable: ${error.message}`;
+    outdated = state.niftyLiveMode !== requestMode;
+  } finally {
+    state.niftyLiveLoading = false;
+    state.niftyLiveFetchedAt = outdated ? 0 : Date.now();
+    renderNseLiveQuote();
+  }
 }
 
 const ALERTS_SEEN_KEY = "kryllix-alerts-seen";
@@ -394,6 +591,7 @@ async function refreshHome() {
 async function refreshAutomation() {
   state.automation = await request("/api/status");
   renderAutomation();
+  renderSessionCalendar();
 }
 
 async function refreshIntegrationSettings() {
@@ -429,7 +627,9 @@ async function refreshStrategySettings() {
     state.strategySettings.entry_start_time || "09:30";
   document.querySelector("#make-entry-toggle").checked = state.strategySettings.make_entry_enabled === true;
   document.querySelector("#gap-actions-toggle").checked = state.strategySettings.holding_gap_actions_enabled === true;
-  for (const id of ["#make-entry-toggle", "#gap-actions-toggle"]) {
+  document.querySelector("#recalculated-stop-toggle").checked =
+    state.strategySettings.recalculated_stop_enabled === true;
+  for (const id of ["#make-entry-toggle", "#gap-actions-toggle", "#recalculated-stop-toggle"]) {
     document.querySelector(id).disabled = state.strategySettings.order_automation_available !== true;
   }
   syncSessionAutomationToggles();
@@ -454,7 +654,7 @@ async function refreshDhanCalls() {
   const { calls } = await request("/api/dhan-orders");
   setHtml("#dhan-calls-body", calls.length
     ? calls.map(dhanCallRow).join("")
-    : '<tr><td colspan="6"><p class="empty-state compact">No Dhan order calls yet. Both switches are off unless you turn them on.</p></td></tr>');
+    : '<tr><td colspan="6"><p class="empty-state compact">No Dhan order calls yet. Recalculated stop updates are off by default; order placement and gap actions remain locked.</p></td></tr>');
 }
 
 /* ───────── Charts ───────── */
@@ -979,6 +1179,8 @@ function holdingRow(row) {
     <td class="num">${amount(row.entry_price)}<small class="sub">${h(stampLabel(row.entry_time))}</small></td>
     <td class="num">${amount(row.target)}</td>
     <td class="num">${stopLevel(row)}</td>
+    <td class="num">${amount(row.main_stop)}</td>
+    <td class="num">${amount(row.trailing_stop)}</td>
     <td><i class="tone ${tone}">${h(typeLabel)}</i><small class="sub">${open ? `${row.days_held} day${row.days_held === 1 ? "" : "s"} held` : h(stampLabel(row.exit_time))}</small></td>
     <td class="num">${exit}</td>
     <td class="num ${pnlClass(row.pnl_points)}">${row.pnl_points > 0 ? "+" : ""}${amount(row.pnl_points)}</td>
@@ -996,10 +1198,10 @@ function renderHoldingsTable() {
   const points = rows.reduce((sum, row) => sum + row.pnl_points, 0);
   const pnl = rows.reduce((sum, row) => sum + row.pnl, 0);
   setHtml("#holdings-body", rows.length
-    ? rows.map(holdingRow).join("") + `<tr class="total"><td colspan="8">Total · ${rows.length} entr${rows.length === 1 ? "y" : "ies"}</td>
+    ? rows.map(holdingRow).join("") + `<tr class="total"><td colspan="10">Total · ${rows.length} entr${rows.length === 1 ? "y" : "ies"}</td>
         <td class="num ${pnlClass(points)}">${points > 0 ? "+" : ""}${amount(points)}</td>
         <td class="num ${pnlClass(pnl)}">${money(pnl)}</td></tr>`
-    : `<tr><td colspan="10"><p class="empty-state compact">${data.has_sessions
+    : `<tr><td colspan="12"><p class="empty-state compact">${data.has_sessions
       ? "No entries taken or closed today, and none open."
       : "No saved or previewed session for today yet."}</p></td></tr>`);
 }
@@ -1151,6 +1353,8 @@ function reportRow(row) {
     <td class="num">${amount(row.entry_price)}</td>
     <td class="num">${amount(row.target)}</td>
     <td class="num">${stopLevel(row)}</td>
+    <td class="num">${amount(row.main_stop)}</td>
+    <td class="num">${amount(row.trailing_stop)}</td>
     <td><i class="tone ${holdingTone(row)}">${h(typeLabel)}</i>${open ? `<small class="sub">${row.days_held} day${row.days_held === 1 ? "" : "s"} held</small>` : ""}</td>
     <td>${open ? "—" : h(stampLabel(row.exit_time))}</td>
     <td class="num">${open ? `${amount(row.last_price)} <small>last</small>` : amount(row.exit_price)}</td>
@@ -1190,10 +1394,10 @@ function renderReport() {
   const points = rows.reduce((sum, row) => sum + row.pnl_points, 0);
   const pnl = rows.reduce((sum, row) => sum + row.pnl, 0);
   setHtml("#report-body", rows.length
-    ? rows.map(reportRow).join("") + `<tr class="total">    <td colspan="9">Total · ${rows.length} entr${rows.length === 1 ? "y" : "ies"}</td>
+    ? rows.map(reportRow).join("") + `<tr class="total">    <td colspan="11">Total · ${rows.length} entr${rows.length === 1 ? "y" : "ies"}</td>
         <td class="num ${pnlClass(points)}">${points > 0 ? "+" : ""}${amount(points)}</td>
         <td class="num ${pnlClass(pnl)}">${money(pnl)}</td></tr>`
-        : '<tr><td colspan="11"><p class="empty-state compact">No entries match these filters.</p></td></tr>');
+        : '<tr><td colspan="13"><p class="empty-state compact">No entries match these filters.</p></td></tr>');
 }
 
 async function refreshReport() {
@@ -1243,9 +1447,10 @@ async function downloadReport(format, button) {
 function exportReportCsv() {
   const rows = reportRows();
   if (!rows.length) return;
-  const header = ["Session", "Side", "Expiry", "Strike", "Entry time", "Entry price", "Target", "Stop loss", "Type", "Exit time", "Exit price", "Last price", "Points", "P&L (INR)", "Lot size"];
+  const header = ["Session", "Side", "Expiry", "Strike", "Entry time", "Entry price", "Target", "Stop loss", "MSL", "TSL", "Type", "Exit time", "Exit price", "Last price", "Points", "P&L (INR)", "Lot size"];
   const csv = [header, ...rows.map((row) => [
     row.session_date, row.option_type, row.expiry, row.strike, row.entry_time, row.entry_price, row.target, row.stop,
+    row.main_stop, row.trailing_stop,
     row.outcome, row.exit_time || "", row.exit_price ?? "", row.last_price ?? "", row.pnl_points, row.pnl, row.lot_size,
   ])].map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\r\n");
   const link = document.createElement("a");
@@ -1398,7 +1603,7 @@ async function initializeApp() {
       await refreshAutomation();
       await refreshIntegrationSettings();
       await refreshStrategySettings();
-      document.querySelector("#session-date").value = state.automation.preferred_session_date;
+      setSessionDate(initialSessionDate(state.automation));
       await refreshDashboard();
       state.home = state.dashboard;
       state.liveTest = await request("/api/live-test").catch(() => null);
@@ -1409,6 +1614,7 @@ async function initializeApp() {
       else navigate("dashboard");
       pollAlerts().catch(() => {});
       updateTopChips();
+      refreshNseLiveQuote();
     }
   } catch (error) {
     notify(error.message, "error");
@@ -1512,6 +1718,7 @@ function renderDashboard() {
   const data = state.dashboard;
   const market = data.market;
   const session = data.trade_session;
+  renderNseLiveQuote();
   const sessionDate = session?.session_date || data.as_of;
   const dataThrough = session?.data_as_of || market?.bars?.[0]?.date;
   setText(
@@ -1522,7 +1729,9 @@ function renderDashboard() {
     "#report-status",
     session?.status === "preview"
       ? "Preview · not saved"
-      : session?.status === "complete" ? "Saved session" : "Market snapshot",
+      : session?.status === "complete" ? "Saved session"
+        : data.as_of > (state.automation?.current_ist?.slice(0, 10) || todayString())
+          ? "Upcoming · no session yet" : "Market snapshot",
   );
   setText("#metric-high", market ? amount(market.highest_high) : "—");
   setText("#metric-low", market ? amount(market.lowest_low) : "—");
@@ -1553,6 +1762,8 @@ function renderDashboard() {
     ? `Last refreshed ${syncedAt.replace("T", " ")} IST.`
     : "The calendar will refresh automatically within an hour.";
   renderAutomation();
+  updateBreadcrumb();
+  renderSessionCalendar();
 }
 
 function renderSessionHistory(sessions) {
@@ -1712,7 +1923,7 @@ document.addEventListener("click", (event) => {
     showView(target.dataset.view || target.dataset.navigate);
   }
 });
-document.querySelector("#session-date").value = todayString();
+setSessionDate(todayString());
 document.querySelector("#backtest-from").value = previousDayString();
 document.querySelector("#backtest-to").value = previousDayString();
 document.querySelector("#alert-bell").addEventListener("click", (event) => {
@@ -1870,7 +2081,7 @@ document.querySelector("#license-form").addEventListener("submit", async (event)
     await refreshAutomation();
     await refreshIntegrationSettings();
     await refreshStrategySettings();
-    document.querySelector("#session-date").value = state.automation.preferred_session_date;
+    setSessionDate(initialSessionDate(state.automation));
     await refreshDashboard();
     state.home = state.dashboard;
     renderHome();
@@ -1897,7 +2108,36 @@ document.querySelector("#deactivate-license").addEventListener("click", async (e
     button.disabled = false;
   }
 });
-document.querySelector("#session-date").addEventListener("change", () => refreshDashboard().catch((error) => notify(error.message, "error")));
+document.querySelector("#session-date-trigger").addEventListener("click", () => {
+  toggleSessionCalendar();
+});
+document.querySelector("#session-calendar-prev").addEventListener("click", () => {
+  shiftSessionCalendarMonth(-1);
+});
+document.querySelector("#session-calendar-next").addEventListener("click", () => {
+  shiftSessionCalendarMonth(1);
+});
+document.querySelector("#session-calendar-days").addEventListener("click", async (event) => {
+  const day = event.target.closest("[data-session-date]");
+  if (!day || day.disabled) return;
+  const previous = document.querySelector("#session-date").value;
+  setSessionDate(day.dataset.sessionDate);
+  toggleSessionCalendar(false);
+  try {
+    await refreshDashboard();
+  } catch (error) {
+    setSessionDate(previous);
+    notify(error.message, "error");
+  }
+});
+document.addEventListener("click", (event) => {
+  if (!document.querySelector("#session-picker").contains(event.target)) {
+    toggleSessionCalendar(false);
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") toggleSessionCalendar(false);
+});
 document.querySelector("#refresh-button").addEventListener("click", () => refreshDashboard().catch((error) => notify(error.message, "error")));
 document.querySelector("#export-pdf").addEventListener("click", () => window.print());
 document.querySelector("#session-history").addEventListener("click", async (event) => {
@@ -1912,13 +2152,11 @@ document.querySelector("#session-history").addEventListener("click", async (even
       await request(`/api/sessions/${encodeURIComponent(sessionDate)}`, {
         method: "DELETE",
       });
-      await refreshDashboard();
       if (document.querySelector("#session-date").value === sessionDate) {
         await refreshAutomation();
-        document.querySelector("#session-date").value =
-          state.automation.preferred_session_date;
-        await refreshDashboard();
+        setSessionDate(initialSessionDate(state.automation));
       }
+      await refreshDashboard();
       notify(`Saved session for ${dateLabel(sessionDate)} deleted.`);
     } catch (error) {
       notify(error.message, "error");
@@ -1927,7 +2165,7 @@ document.querySelector("#session-history").addEventListener("click", async (even
   }
   const openButton = event.target.closest("[data-session-open]");
   if (!openButton) return;
-  document.querySelector("#session-date").value = openButton.dataset.sessionDate;
+  setSessionDate(openButton.dataset.sessionDate);
   navigate("overview");
   try { await refreshDashboard(); }
   catch (error) { notify(error.message, "error"); }
@@ -1940,13 +2178,16 @@ document.querySelector("#create-session").addEventListener("click", async (event
   try {
     const result = await request("/api/dhan/create-session", { method: "POST", body: "{}" });
     state.generating = false;
-    document.querySelector("#session-date").value = result.session_date;
+    setSessionDate(result.session_date);
     await refreshAutomation();
     await refreshDashboard();
     await refreshHome();
-    notify(result.status === "complete"
+    const message = result.status === "complete"
       ? `Session for ${dateLabel(result.session_date)} is already saved.`
-      : `Preview ready for ${dateLabel(result.session_date)}. Nothing has been saved yet.`);
+      : `Preview ready for ${dateLabel(result.session_date)}. Nothing has been saved yet.`;
+    notify(result.holding_stop_warning
+      ? `${message} Holding stop refresh needs attention: ${result.holding_stop_warning}`
+      : message, result.holding_stop_warning ? "error" : "success");
   } catch (error) {
     state.generating = false;
     notify(error.message, "error");
@@ -2019,6 +2260,25 @@ document.querySelector("#entry-start-form").addEventListener("submit", async (ev
     button.disabled = false;
   }
 });
+document.querySelector("#recalculated-stop-toggle").addEventListener("change", async (event) => {
+  const control = event.currentTarget;
+  control.disabled = true;
+  try {
+    state.strategySettings = await request("/api/strategy-settings", {
+      method: "POST",
+      body: JSON.stringify({ recalculated_stop_enabled: control.checked }),
+    });
+    control.checked = state.strategySettings.recalculated_stop_enabled === true;
+    notify(control.checked
+      ? "Recalculated minimum-stop updates are enabled for linked open Dhan orders after the session cutoff."
+      : "Recalculated minimum-stop updates are disabled.");
+  } catch (error) {
+    control.checked = state.strategySettings.recalculated_stop_enabled === true;
+    notify(error.message, "error");
+  } finally {
+    control.disabled = state.strategySettings.order_automation_available !== true;
+  }
+});
 document.querySelector("#auto-generate-session").addEventListener("change", (event) => {
   const save = document.querySelector("#auto-save-session");
   save.disabled = !event.currentTarget.checked;
@@ -2071,7 +2331,7 @@ document.querySelector("#restore-form").addEventListener("submit", async (event)
     await refreshAutomation();
     await refreshIntegrationSettings();
     await refreshStrategySettings();
-    document.querySelector("#session-date").value = state.automation.preferred_session_date;
+    setSessionDate(initialSessionDate(state.automation));
     await refreshDashboard();
     state.home = state.dashboard;
     renderHome();
@@ -2202,6 +2462,7 @@ window.setInterval(() => {
   }
 }, 15000);
 window.setInterval(updateTopChips, 15000);
+window.setInterval(refreshNseLiveQuote, 30000);
 window.setInterval(() => {
   if (state.holdings?.market_open && !document.hidden
     && document.querySelector("#view-holdings").classList.contains("active")) {

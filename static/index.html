@@ -56,8 +56,33 @@
         <span class="brand-mark"><img src="/static/favicon.svg" alt=""></span>
         <span class="brand-copy"><strong>Kryllix Trade</strong><small>Trading desk</small></span>
       </a>
+      <div class="date-picker top-date-picker" id="session-picker">
+        <label for="session-date-trigger">Session</label>
+        <input id="session-date" type="hidden">
+        <button id="session-date-trigger" class="session-date-trigger" type="button" aria-haspopup="dialog" aria-expanded="false">
+          <span id="session-date-label">Choose date</span><svg class="icon"><use href="#i-calendar"/></svg>
+        </button>
+        <button id="refresh-button" class="icon-button" aria-label="Refresh session" title="Refresh"><svg class="icon"><use href="#i-refresh"/></svg></button>
+        <section id="session-calendar" class="session-calendar-popover" role="dialog" aria-label="Choose an NSE session date" hidden>
+          <div class="session-calendar-head">
+            <button id="session-calendar-prev" type="button" aria-label="Previous month"><svg class="icon"><use href="#i-chevron"/></svg></button>
+            <strong id="session-calendar-month"></strong>
+            <button id="session-calendar-next" type="button" aria-label="Next month"><svg class="icon"><use href="#i-chevron"/></svg></button>
+          </div>
+          <div class="session-calendar-weekdays" aria-hidden="true"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div>
+          <div id="session-calendar-days" class="session-calendar-days"></div>
+          <p class="session-calendar-help">Past dates without a saved session alert instead of showing stale data. Only the next NSE trading day is selectable in the future.</p>
+        </section>
+      </div>
       <div class="top-actions">
         <span class="top-chip" id="market-chip" title="NSE equity derivatives session"><i class="dot"></i><span>NSE</span><b id="market-clock">--:--</b></span>
+        <span class="top-chip nse-trend-chip" id="nse-trend-chip" title="Live NIFTY value or latest market close">
+          <strong id="nse-trend-label">NIFTY</strong>
+          <svg class="icon nse-trend-icon" id="nse-trend-icon" aria-hidden="true" hidden><use href="#i-trend-up"/></svg>
+          <b id="nse-live-price">—</b>
+          <small id="nse-live-change">Value unavailable</small>
+          <small id="nse-live-state">Market close</small>
+        </span>
         <span class="top-chip" id="dhan-chip" title="Dhan data connection"><i class="dot"></i><span>Dhan</span><b id="dhan-chip-text">…</b></span>
         <div class="popover-host">
           <button class="icon-action" id="alert-bell" type="button" aria-label="Alerts" aria-expanded="false" aria-controls="alert-popover">
@@ -134,10 +159,6 @@
                 <h1>NIFTY 2-Day Premium</h1>
                 <p>Review market references and potential option setups for a selected session.</p>
               </div>
-            </div>
-            <div class="date-picker">
-              <label for="session-date">Session date</label>
-              <div><input id="session-date" type="date"><button id="refresh-button" class="icon-button" aria-label="Refresh session" title="Refresh"><svg class="icon"><use href="#i-refresh"/></svg></button></div>
             </div>
           </div>
 
@@ -227,7 +248,7 @@
                 <span class="count-badge" id="holdings-count">0 entries</span>
               </div>
             </div>
-            <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Session</th><th>Side</th><th>Contract</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop loss</th><th>Type</th><th class="num">Exit / current</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="holdings-body"></tbody></table></div>
+            <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Session</th><th>Side</th><th>Contract</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop loss</th><th class="num">MSL</th><th class="num">TSL</th><th>Type</th><th class="num">Exit / current</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="holdings-body"></tbody></table></div>
           </article>
           <p class="disclaimer">For research and planning only. Fills are at the planned levels with no slippage; open entries are marked to the live option price (option-chain LTP) during market hours. Positions still open on the expiry date are closed as Expired.</p>
         </section>
@@ -273,7 +294,7 @@
                 <button id="report-export-pdf" class="secondary-button small" type="button" disabled><svg class="icon"><use href="#i-download"/></svg>PDF</button>
               </div>
             </div>
-            <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Side</th><th>Contract</th><th>Entry time</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop loss</th><th>Type</th><th>Exit time</th><th class="num">Exit / last</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="report-body"></tbody></table></div>
+            <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Side</th><th>Contract</th><th>Entry time</th><th class="num">Entry</th><th class="num">Target</th><th class="num">Stop loss</th><th class="num">MSL</th><th class="num">TSL</th><th>Type</th><th>Exit time</th><th class="num">Exit / last</th><th class="num">Points</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="report-body"></tbody></table></div>
           </article>
           <p class="disclaimer">For research and planning only. One lot per entry, gross before charges; first entry per PUT/CALL per session. Orders are sent to Dhan only if you turn on the order switches in Strategy rules.</p>
         </section>
@@ -335,6 +356,7 @@
             <div class="order-automation">
               <label class="switch-row is-locked"><input type="checkbox" id="make-entry-toggle" disabled><span class="switch"></span><span><strong>Make Entry</strong><small>Disabled (off). Will call the Dhan API at the entry start time to place each saved setup as a SELL super order. This switch cannot be changed yet.</small></span></label>
               <label class="switch-row is-locked"><input type="checkbox" id="gap-actions-toggle" disabled><span class="switch"></span><span><strong>Set Holding Gap-up and Gap-down</strong><small>Disabled (off). Will call the Dhan API to modify a holding's stop loss after a gap-up and its target after a gap-down. This switch cannot be changed yet.</small></span></label>
+              <label class="switch-row is-locked"><input type="checkbox" id="recalculated-stop-toggle" disabled><span class="switch"></span><span><strong>Set recalculated minimum (TSL / SL)</strong><small>Disabled (off). This switch cannot be changed yet. When released, it will call the Dhan API after the session cutoff to tighten linked open-order stop losses to the recalculated minimum. It will never widen a stop.</small></span></label>
               <div class="panel-heading compact"><div><div><h2>Dhan API calls</h2><p>Every order call with its status and the Dhan order ID, which is the reference for updating or modifying it later.</p></div></div></div>
               <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Time</th><th>Action</th><th>Contract</th><th>Status</th><th>Order ID</th><th>Details</th></tr></thead><tbody id="dhan-calls-body"></tbody></table></div>
             </div>

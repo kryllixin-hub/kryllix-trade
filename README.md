@@ -26,6 +26,14 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   for NSE holidays or weekends; the Overview page shows a warning and the API
   returns a clear error. Generation for a closed day rolls to the next trading
   day.
+- **Session date picker.** The top-bar calendar disables weekends, holidays,
+  and future dates beyond the next NSE trading day. Selecting a past trading day
+  with no saved session shows an alert and preserves the current dashboard rather
+  than substituting stale quotes. The next trading day can be selected before a
+  session exists; it is labeled as upcoming and does not show cached option quotes.
+- **NIFTY quote chip.** It shows the live value while the market is open and the
+  latest market-close value otherwise, with its change versus the previous close
+  and an up/down icon.
 - **Entries, re-entries and P&L.** The sell order rests at the entry level.
   An entry requires price to cross the level after the configured start time;
   being above the level by itself does not trigger a fill. Entries close on
@@ -36,23 +44,25 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   entry triggers. Open entries are closed at the session close (backtest) or
   marked to the live quote (live test). P&L is per lot, gross of fees; the
   Backtest and Live Test pages list every entry with its own P&L and a total.
-- **Dhan order automation (disabled).** Under **Strategy rules → Entry
-  start time** two switches, **Make Entry** and **Set Holding Gap-up and
-  Gap-down**, are shown locked off: they cannot be turned on from the page or
-  the API (`ORDER_AUTOMATION_AVAILABLE = False` in `app.py`), and nothing is
-  sent to Dhan. The notes below describe the behaviour built behind them.
+- **Dhan order automation.** Under **Strategy rules → Entry start time**,
+  **Make Entry**, **Set Holding Gap-up and Gap-down**, and **Set recalculated
+  minimum (TSL / SL)** are locked off and cannot be enabled from the page or
+  API (`ORDER_AUTOMATION_AVAILABLE = False` in `app.py`); no order calls are
+  sent while locked. When released, the recalculated-stop switch will update
+  linked, open Dhan orders' STOP_LOSS_LEG after the configured session cutoff
+  to the recalculated minimum of the trailing stop and current stop, only when
+  that tightens the stop. It will never widen a stop.
   **Make Entry:** from the entry start time, each saved setup is placed once as
   a SELL LIMIT super order (`POST /v2/super/orders`: entry, target, stop loss,
   one lot, product type MARGIN, NSE_FNO) — only while the live price is below
   the entry level. **Set Holding Gap-up and Gap-down:** modifies the order made
   by Make Entry (`PUT /v2/super/orders/{orderId}`): the STOP_LOSS_LEG to the
   new gap-up stop, or the TARGET_LEG to the market open after a gap-down.
-  Every call is listed under **Dhan API calls** with its status (Successful /
-  Failed), the Dhan order ID (the reference to update or modify it later) and
-  the message, and is stored in `dhan_api_calls` / `dhan_orders`. An entry is
-  never retried automatically; a failed modification is retried up to 3 times.
-  Dhan order APIs need a Trading API plan and, for your account, a whitelisted
-  static IP.
+  Every order call is listed under **Dhan API calls** with its status
+  (Successful / Failed), Dhan order ID and message, and is stored in
+  `dhan_api_calls` / `dhan_orders`. An entry is never retried automatically;
+  failed modifications are retried up to 3 times. Dhan order APIs need a
+  Trading API plan and, for your account, a whitelisted static IP.
 - The Dashboard lists every strategy with its latest Put-sell and Call-sell
   setups, plus Dhan, session, live-monitor and license status.
 - **Market & Holdings.** Two live TradingView charts (PUT and CALL) for today's
@@ -126,8 +136,9 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
    minute, and renews it automatically (also on app start and before any
    Dhan request), so you never authorize again. If renewal fails the error is
    shown in Settings and the Overview banner, and it is retried every two
-   minutes. Leaving the PIN/TOTP fields blank on a later save keeps the saved
-   values.
+   minutes. If Dhan invalidates a token early, the app renews it and retries
+   the failed request once. Leaving the PIN/TOTP fields blank on a later save
+   keeps the saved values.
 3. **Alternative: browser consent.** Under *Alternative: browser consent with
    API key*, enter an API key/secret registered with the Redirect URL
    `http://127.0.0.1:8765/api/dhan/oauth/callback` and approve in the browser.
@@ -208,7 +219,9 @@ Kryllix Trade requires an active license. In your private Google Sheet, use the
 headers `Name`, `Email`, `License`, `StartDate`, `EndDate`, `Status`, and
 `MachineID` (`ACTIVE` or `INACTIVE` in the `Status` column). Add the `Status`
 and `MachineID` columns if they are not present. The app fills in `MachineID`
-when a license is first activated.
+when a license is first activated. Apps Script adds a `LastCheck` column if
+needed and records the last validation date and time for each matched license
+using the spreadsheet's time zone.
 
 1. Paste the updated `static\license-service.gs` into the Sheet's Apps Script
    editor.
@@ -341,7 +354,9 @@ apply its reputation checks. This project does not bypass those protections.
 
 ## Playbook behavior
 
-- Uses the two most recent saved sessions on or before the selected date.
+- For a saved or preview session, uses the two most recent trading-day bars
+  through its `data_as_of` date (the trading day before that session). Without
+  a session snapshot, uses bars through the selected date.
 - Applies the workbook's buffer to the two-day high/low, then rounds the put
   reference up and call reference down to the strike interval.
 - Lists six upcoming Tuesday expiries; an expiry on a configured holiday or
@@ -354,6 +369,9 @@ apply its reputation checks. This project does not bypass those protections.
   premium excess over its target is selected.
 - Entry, target, main stop, trailing stop, and stop loss follow the spreadsheet's
   percentages. When 2-day high is absent, only the main stop is used.
+- When a new session snapshot is created, open holdings refresh their TSL from the
+  latest two completed contract-candle sessions. The active stop cannot widen and
+  is capped by the lower of the main stop and refreshed TSL.
 
 The workbook strategy values are read-only in the app. For automated sessions,
 the underlying high/low comes from Dhan daily candles; if today's NIFTY daily

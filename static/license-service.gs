@@ -37,6 +37,11 @@ function doPost(event) {
         message: "Add the Name, Email, License, StartDate, EndDate, Status, and MachineID headers.",
       });
     }
+    let lastCheckColumn = headers.indexOf("lastcheck");
+    if (lastCheckColumn < 0) {
+      lastCheckColumn = headers.length;
+      sheet.getRange(1, lastCheckColumn + 1).setValue("LastCheck");
+    }
 
     const matches = values.slice(1).map((row, index) => ({ row, index })).filter(({ row }) =>
       String(row[columns.email]).trim().toLowerCase() === email
@@ -47,6 +52,9 @@ function doPost(event) {
     }
 
     const { row, index } = matches[0];
+    sheet.getRange(index + 2, lastCheckColumn + 1)
+      .setValue(new Date())
+      .setNumberFormat("yyyy-MM-dd HH:mm:ss");
     if (String(row[columns.status]).trim().toUpperCase() !== "ACTIVE") {
       return response({ active: false, message: "This license has been deactivated." });
     }
