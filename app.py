@@ -426,6 +426,7 @@ def _request_license_validation(
                 "license": license_key,
                 "machine_id": machine_id,
                 "activate": activate,
+                "currentVersion": APP_VERSION,
             },
             separators=(",", ":"),
         ).encode("utf-8"),
@@ -8007,12 +8008,27 @@ def _acquire_app_mutex() -> Any | None:
     return handle
 
 
-def _write_runtime_state(port: int, token: str) -> None:
+def _app_network_url(port: int) -> str:
+    try:
+        addresses = socket.getaddrinfo(
+            socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM
+        )
+        for _family, _type, _proto, _name, sockaddr in addresses:
+            address = ipaddress.IPv4Address(sockaddr[0])
+            if not (address.is_loopback or address.is_link_local or address.is_unspecified):
+                return f"http://{address}:{port}/"
+    except OSError as exc:
+        _console_log(f"Could not discover this PC's LAN IP: {exc}")
+    _console_log("No LAN IPv4 address is available. Connect to Wi-Fi or Ethernet for network access.")
+    return f"http://127.0.0.1:{port}/"
+
+
+def _write_runtime_state(port: int, token: str, *, lan_access: bool = False) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     temporary_path = RUNTIME_PATH.with_suffix(f".{os.getpid()}.tmp")
     temporary_path.write_text(
         json.dumps(
-            {"pid": os.getpid(), "port": port, "token": token},
+            {"pid": os.getpid(), "port": port, "token": token, "lan_access": lan_access},
             separators=(",", ":"),
         ),
         encoding="utf-8",
@@ -8075,8 +8091,9 @@ def _open_running_app(timeout: float = 5) -> str:
                         raise RequestError(
                             "The existing app's local page did not respond correctly."
                         )
-                webbrowser.open(url)
-                return url
+                browser_url = _app_network_url(state["port"]) if state.get("lan_access") else url
+                webbrowser.open(browser_url)
+                return browser_url
         except (RequestError, urllib.error.URLError, OSError) as exc:
             last_error = exc
         if time.monotonic() >= deadline:
@@ -8697,11 +8714,11 @@ def main() -> int:
             print(f"{APP_NAME} is already running at {url}")
         return 0
     initialize_db()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), AppHandler)
-    host, port = server.server_address
-    url = f"http://{host}:{port}/"
+    server = ThreadingHTTPServer(("0.0.0.0", 0), AppHandler)
+    _host, port = server.server_address
+    url = _app_network_url(port)
     APP_SHUTDOWN_TOKEN = secrets.token_urlsafe(32)
-    _write_runtime_state(port, APP_SHUTDOWN_TOKEN)
+    _write_runtime_state(port, APP_SHUTDOWN_TOKEN, lan_access=True)
     stop_scheduler = threading.Event()
     session_scheduler = threading.Thread(
         target=_session_scheduler,

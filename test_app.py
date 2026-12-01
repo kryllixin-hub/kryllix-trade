@@ -258,31 +258,37 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(app._license_days_remaining("2026-11-18", today), -1)
         self.assertIsNone(app._license_days_remaining("", today))
 
-    def test_license_validation_sends_machine_id_and_activation_mode(self) -> None:
+    def test_license_validation_sends_machine_id_activation_mode_and_current_version(self) -> None:
         response = MagicMock()
         response.__enter__.return_value.read.return_value = json.dumps(
             {"active": True, "message": "License active."}
         ).encode("utf-8")
         machine_id = "b" * 32
 
-        with patch.object(app.urllib.request, "urlopen", return_value=response) as urlopen:
-            app._request_license_validation(
-                app.LICENSE_SERVICE_URL,
-                "trader@example.com",
-                "test-license",
-                machine_id,
-            )
-
-        request = urlopen.call_args.args[0]
-        self.assertEqual(
-            json.loads(request.data),
-            {
-                "email": "trader@example.com",
-                "license": "test-license",
-                "machine_id": machine_id,
-                "activate": False,
-            },
-        )
+        for activate in (False, True):
+            with (
+                self.subTest(activate=activate),
+                patch.object(app, "APP_VERSION", "2.3.4"),
+                patch.object(app.urllib.request, "urlopen", return_value=response) as urlopen,
+            ):
+                app._request_license_validation(
+                    app.LICENSE_SERVICE_URL,
+                    "trader@example.com",
+                    "test-license",
+                    machine_id,
+                    activate=activate,
+                )
+                request = urlopen.call_args.args[0]
+                self.assertEqual(
+                    json.loads(request.data),
+                    {
+                        "email": "trader@example.com",
+                        "license": "test-license",
+                        "machine_id": machine_id,
+                        "activate": activate,
+                        "currentVersion": "2.3.4",
+                    },
+                )
 
     def test_license_activation_uses_configured_service_url(self) -> None:
         with (
@@ -3569,6 +3575,66 @@ class StrategyTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(holidays, 0)
         self.assertIsNone(legacy_seed)
+
+    def test_network_url_uses_lan_ipv4_and_reports_offline_fallback(self) -> None:
+        addresses = [
+            (2, 1, 6, "", ("127.0.0.1", 0)),
+            (2, 1, 6, "", ("169.254.1.2", 0)),
+            (2, 1, 6, "", ("192.168.29.32", 0)),
+        ]
+        with patch.object(app.socket, "getaddrinfo", return_value=addresses):
+            self.assertEqual(app._app_network_url(43210), "http://192.168.29.32:43210/")
+        with (
+            patch.object(app.socket, "getaddrinfo", side_effect=app.socket.gaierror("offline")),
+            patch.object(app, "_console_log") as logged,
+        ):
+            self.assertEqual(app._app_network_url(43210), "http://127.0.0.1:43210/")
+        self.assertIn("No LAN IPv4 address", logged.call_args.args[0])
+
+    def test_startup_binds_network_and_opens_shareable_url(self) -> None:
+        server = MagicMock()
+        server.server_address = ("0.0.0.0", 43210)
+        url = "http://192.168.29.32:43210/"
+        with (
+            patch.object(app.sys, "argv", ["app.py"]),
+            patch.object(app, "_acquire_app_mutex", return_value=1),
+            patch.object(app, "_APP_MUTEX_HANDLE", None),
+            patch.object(app, "APP_SHUTDOWN_TOKEN", ""),
+            patch.object(app, "initialize_db"),
+            patch.object(app, "ThreadingHTTPServer", return_value=server) as factory,
+            patch.object(app, "_app_network_url", return_value=url),
+            patch.object(app, "_write_runtime_state") as write_state,
+            patch.object(app, "_remove_runtime_state"),
+            patch.object(app, "_stop_dhan_callback_server"),
+            patch.object(app, "_start_tray", return_value=None) as tray,
+            patch.object(app.threading, "Thread"),
+            patch.object(app.threading, "Timer") as timer,
+            patch.object(app.webbrowser, "open") as browser,
+        ):
+            self.assertEqual(app.main(), 0)
+            timer.call_args.args[1]()
+        factory.assert_called_once_with(("0.0.0.0", 0), app.AppHandler)
+        self.assertTrue(write_state.call_args.kwargs["lan_access"])
+        browser.assert_called_once_with(url)
+        self.assertEqual(tray.call_args.args[0], url)
+        server.server_close.assert_called_once()
+
+    def test_network_second_launch_probes_locally_but_opens_lan_url(self) -> None:
+        response = MagicMock()
+        response.__enter__.return_value.status = 200
+        response.__enter__.return_value.read.return_value = b"<title>Kryllix Trade</title>"
+        with (
+            patch.object(
+                app, "_read_runtime_state",
+                return_value={"port": 43210, "lan_access": True},
+            ),
+            patch.object(app.urllib.request, "urlopen", return_value=response) as probe,
+            patch.object(app, "_app_network_url", return_value="http://192.168.29.32:43210/"),
+            patch.object(app.webbrowser, "open") as browser,
+        ):
+            self.assertEqual(app._open_running_app(), "http://192.168.29.32:43210/")
+        probe.assert_called_once_with("http://127.0.0.1:43210/", timeout=1)
+        browser.assert_called_once_with("http://192.168.29.32:43210/")
 
     def test_second_launch_opens_the_existing_app_url(self) -> None:
         runtime_path = Path(self.temp_dir.name) / "runtime.json"

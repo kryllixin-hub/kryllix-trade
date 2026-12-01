@@ -7,6 +7,7 @@ function doPost(event) {
     const license = String(request.license || "").trim().toLowerCase();
     const machineId = String(request.machine_id || "").trim().toLowerCase();
     const activate = request.activate === true;
+    const currentVersion = String(request.currentVersion || "").trim();
     if (!email || !license) {
       return response({ active: false, message: "Enter the license email and key." });
     }
@@ -41,6 +42,12 @@ function doPost(event) {
     if (lastCheckColumn < 0) {
       lastCheckColumn = headers.length;
       sheet.getRange(1, lastCheckColumn + 1).setValue("LastCheck");
+      headers.push("lastcheck");
+    }
+    let currentVersionColumn = headers.indexOf("currentversion");
+    if (currentVersionColumn < 0) {
+      currentVersionColumn = headers.length;
+      sheet.getRange(1, currentVersionColumn + 1).setValue("currentVersion");
     }
 
     const matches = values.slice(1).map((row, index) => ({ row, index })).filter(({ row }) =>
@@ -55,6 +62,11 @@ function doPost(event) {
     sheet.getRange(index + 2, lastCheckColumn + 1)
       .setValue(new Date())
       .setNumberFormat("yyyy-MM-dd HH:mm:ss");
+    if (currentVersion) {
+      sheet.getRange(index + 2, currentVersionColumn + 1)
+        .setNumberFormat("@")
+        .setValue(/^[=+\-@]/.test(currentVersion) ? "'" + currentVersion : currentVersion);
+    }
     if (String(row[columns.status]).trim().toUpperCase() !== "ACTIVE") {
       return response({ active: false, message: "This license has been deactivated." });
     }

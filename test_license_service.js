@@ -1,0 +1,93 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const { runInNewContext } = require("node:vm");
+
+const source = readFileSync(join(__dirname, "static", "license-service.gs"), "utf8");
+const requiredHeaders = [
+  "Name", "Email", "License", "StartDate", "EndDate", "Status", "MachineID",
+];
+const machineId = "b".repeat(32);
+
+function service(extraHeaders = [], extraValues = [], status = "ACTIVE") {
+  const rows = [
+    [...requiredHeaders, ...extraHeaders],
+    ["Test", "test@example.com", "test-key", "2020-01-01", "2099-12-31", status,
+      machineId, ...extraValues],
+  ];
+  const formats = new Map();
+  const sheet = {
+    getDataRange: () => ({ getValues: () => rows.map((row) => row.slice()) }),
+    getRange(row, column) {
+      return {
+        setValue(value) { rows[row - 1][column - 1] = value; return this; },
+        setNumberFormat(format) { formats.set(`${row}:${column}`, format); return this; },
+      };
+    },
+  };
+  const context = {
+    Date,
+    LockService: {
+      getScriptLock: () => ({ waitLock() {}, hasLock: () => true, releaseLock() {} }),
+    },
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => ({
+        getActiveSheet: () => sheet,
+        getSpreadsheetTimeZone: () => "UTC",
+        getSpreadsheetLocale: () => "en_US",
+      }),
+    },
+    Utilities: { formatDate: (value) => value.toISOString().slice(0, 10) },
+    ContentService: {
+      MimeType: { JSON: "application/json" },
+      createTextOutput: (text) => ({ setMimeType: () => JSON.parse(text) }),
+    },
+  };
+  runInNewContext(source, context);
+  return {
+    rows,
+    formats,
+    check(extra = {}) {
+      return context.doPost({ postData: { contents: JSON.stringify({
+        email: "test@example.com", license: "test-key", machine_id: machineId, ...extra,
+      }) } });
+    },
+  };
+}
+
+test("adds distinct LastCheck/currentVersion columns and updates both on each check", () => {
+  const app = service();
+  assert.equal(app.check({ currentVersion: "1.2.3" }).active, true);
+  assert.deepEqual(app.rows[0].slice(-2), ["LastCheck", "currentVersion"]);
+  assert.ok(app.rows[1][7] instanceof Date);
+  assert.equal(app.rows[1][8], "1.2.3");
+  assert.equal(app.formats.get("2:9"), "@");
+  assert.equal(app.check({ currentVersion: "1.2.4" }).active, true);
+  assert.equal(app.rows[1][8], "1.2.4");
+  assert.equal(app.rows[0].length, 9);
+});
+
+test("reuses existing case-insensitive columns, even for an inactive matched license", () => {
+  const app = service(["CURRENTVERSION", "LASTCHECK"], ["1.0", null], "INACTIVE");
+  assert.equal(app.check({ currentVersion: "2.0.0" }).active, false);
+  assert.equal(app.rows[1][7], "2.0.0");
+  assert.ok(app.rows[1][8] instanceof Date);
+  assert.equal(app.rows[0].length, 9);
+});
+
+test("older clients preserve the recorded version and unmatched licenses do not update it", () => {
+  const app = service(["LastCheck", "currentVersion"], [null, "1.2.3"]);
+  assert.equal(app.check().active, true);
+  assert.equal(app.rows[1][8], "1.2.3");
+  const lastCheck = app.rows[1][7];
+  assert.equal(app.check({ license: "wrong", currentVersion: "2.0.0" }).active, false);
+  assert.equal(app.rows[1][7], lastCheck);
+  assert.equal(app.rows[1][8], "1.2.3");
+});
+
+test("a supplied spreadsheet formula is stored as text", () => {
+  const app = service();
+  app.check({ currentVersion: "=1+1" });
+  assert.equal(app.rows[1][8], "'=1+1");
+});

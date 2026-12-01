@@ -247,9 +247,11 @@ Kryllix Trade requires an active license. In your private Google Sheet, use the
 headers `Name`, `Email`, `License`, `StartDate`, `EndDate`, `Status`, and
 `MachineID` (`ACTIVE` or `INACTIVE` in the `Status` column). Add the `Status`
 and `MachineID` columns if they are not present. The app fills in `MachineID`
-when a license is first activated. Apps Script adds a `LastCheck` column if
-needed and records the last validation date and time for each matched license
-using the spreadsheet's time zone.
+when a license is first activated. Apps Script adds `LastCheck` and
+`currentVersion` columns if needed. Each matched license check records the
+validation date/time using the spreadsheet's time zone and the running app
+version from `version.txt`, including activation and periodic rechecks.
+Older clients that omit the version do not erase the existing `currentVersion`.
 
 1. Paste the updated `static\license-service.gs` into the Sheet's Apps Script
    editor.
@@ -304,6 +306,28 @@ endpoint and HTTP status while live quote and P&L refreshes continue. Use
 Backtest for a saved session after market close. It is a paper test only and
 never places orders.
 
+## Access from another device on the same network
+
+The application listens on all IPv4 interfaces and opens a LAN-IP URL, for
+example `http://192.168.29.32:43210/`, rather than a localhost URL. Start or
+restart the app, then copy the exact URL (including its port) from the browser
+to another device on the same Wi-Fi or Ethernet network. The automatically
+assigned port may change when the app restarts, and DHCP may change the IP.
+If no LAN address is available, the app logs a warning and opens locally.
+
+Windows Firewall must allow the app's executable (or the virtual environment's
+Python executable when running from source) on **Private networks**. If the
+other device cannot connect, check the firewall and whether guest Wi-Fi or
+router client isolation blocks communication between devices. The host PC
+must remain running. No firewall rules are changed automatically.
+
+**Trusted networks only:** the app has no separate LAN-user login; connected
+devices can access its data and controls, not just a read-only dashboard.
+Do not expose or port-forward it to the internet, or allow it on public
+networks. HTTP is not encrypted. Dhan's OAuth callback remains loopback-only;
+complete Dhan authorization in a browser on the PC running the app.
+The isolated PowerShell mock demo remains local-only.
+
 ## Development
 
 1. Install Python 3.10 or later and PowerShell.
@@ -335,7 +359,7 @@ machine.
 
 Use the **Stop app** button in the header to stop its local web server.
 Launching Kryllix Trade again from the Start Menu or desktop shortcut opens the
-already-running local URL instead of starting another server. Install and
+already-running LAN URL instead of starting another server. Install and
 uninstall request a graceful app shutdown before replacing or removing files;
 the installer does not prompt Restart Manager to close or relaunch the app.
 
