@@ -352,19 +352,32 @@
             </form>
           </article>
           <article class="panel">
-            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>Entry start time</h2><p>Backtests and live tests take entries only from this time onwards.</p></div></div></div>
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>Start times</h2><p>When entries are taken and when each Dhan order action runs. All times are IST.</p></div></div></div>
             <form id="entry-start-form" class="cutoff-form">
-              <label for="entry-start-time">Take entries from <span>IST</span></label>
+              <label for="entry-start-time">Entry start time <span>Make entry · backtest · live test</span></label>
               <div class="cutoff-controls">
                 <input id="entry-start-time" name="entry_start_time" type="time" min="09:15" max="15:29" required>
-                <button class="primary-button" type="submit">Save entry time</button>
               </div>
-              <p class="form-help">Default 09:30. Choose a time from 09:15 to 15:29. Entries require price to cross the entry level after this time; if price is already above the level, no entry is assumed until it crosses back through. The setting applies to the Backtest, the Live test, and desktop alerts.</p>
+              <label for="gap-regeneration-time">First-15-minute gap regeneration <span>fresh entries only</span></label>
+              <div class="cutoff-controls">
+                <input id="gap-regeneration-time" name="gap_regeneration_time" type="time" min="09:30" max="15:29" required>
+              </div>
+              <label for="recalculated-stop-time">Set recalculated minimum (TSL / SL) <span>holdings</span></label>
+              <div class="cutoff-controls">
+                <input id="recalculated-stop-time" name="recalculated_stop_time" type="time" min="09:15" max="15:29" required>
+              </div>
+              <label for="holding-gap-actions-time">Set Holding Gap-up and Gap-down <span>holdings</span></label>
+              <div class="cutoff-controls">
+                <input id="holding-gap-actions-time" name="holding_gap_actions_time" type="time" min="09:30" max="15:29" required>
+                <button class="primary-button" type="submit">Save start times</button>
+              </div>
+              <p class="form-help">Defaults: entry 09:30, gap regeneration 09:31, recalculated minimum 09:16, holding gap-up / gap-down 09:31. Entries require price to cross the entry level after the entry start time; if price is already above the level, no entry is assumed until it crosses back through. The entry start time applies to the Backtest, the Live test, desktop alerts and Make entry. A regenerated setup can only fill from 09:30. Gap regeneration and the holding gap action cannot start before 09:30 because the 09:15–09:30 window must be complete. The recalculated TSL itself is computed when the session is created at the cutoff; the Dhan call applies min(TSL, current stop loss) at its time and never widens a stop.</p>
             </form>
             <div class="order-automation">
-              <label class="switch-row is-locked"><input type="checkbox" id="make-entry-toggle" disabled><span class="switch"></span><span><strong>Make Entry</strong><small>Disabled (off). Will call the Dhan API at the entry start time to place each saved setup as a SELL super order. This switch cannot be changed yet.</small></span></label>
+              <label class="switch-row is-locked"><input type="checkbox" id="make-entry-toggle" disabled><span class="switch"></span><span><strong>Make Entry</strong><small>Disabled (off). Will call the Dhan API at the entry start time to place each saved setup as a SELL super order. With First-15-minute gap regeneration on, a side whose gap trigger fired is aborted here. This switch cannot be changed yet.</small></span></label>
+              <label class="switch-row is-locked"><input type="checkbox" id="gap-regeneration-toggle" disabled><span class="switch"></span><span><strong>First-15-minute gap regeneration</strong><small>Disabled (off). For fresh entries only, not holdings. When a side's 09:15–09:30 low breaks its floored entry, the normal Make entry call is aborted for that side and the regenerated entry, target and stop loss are sent to Dhan as one SELL super order at the gap regeneration time. This switch cannot be changed yet.</small></span></label>
               <label class="switch-row is-locked"><input type="checkbox" id="gap-actions-toggle" disabled><span class="switch"></span><span><strong>Set Holding Gap-up and Gap-down</strong><small>Disabled (off). Will call the Dhan API to modify a holding's stop loss after a gap-up and its target after a gap-down. This switch cannot be changed yet.</small></span></label>
-              <label class="switch-row is-locked"><input type="checkbox" id="recalculated-stop-toggle" disabled><span class="switch"></span><span><strong>Set recalculated minimum (TSL / SL)</strong><small>Disabled (off). This switch cannot be changed yet. When released, it will call the Dhan API after the session cutoff to tighten linked open-order stop losses to the recalculated minimum. It will never widen a stop.</small></span></label>
+              <label class="switch-row is-locked"><input type="checkbox" id="recalculated-stop-toggle" disabled><span class="switch"></span><span><strong>Set recalculated minimum (TSL / SL)</strong><small>Disabled (off). This switch cannot be changed yet. When released, it will call the Dhan API at the recalculated-stop time to tighten linked open-order stop losses to min(TSL, current stop loss). It will never widen a stop.</small></span></label>
               <div class="panel-heading compact"><div><div><h2>Dhan API calls</h2><p>Every order call with its status and the Dhan order ID, which is the reference for updating or modifying it later.</p></div></div></div>
               <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Time</th><th>Action</th><th>Contract</th><th>Status</th><th>Order ID</th><th>Details</th></tr></thead><tbody id="dhan-calls-body"></tbody></table></div>
             </div>
@@ -528,7 +541,10 @@
                   <tr><td>Main stop percentage</td><td>75%</td><td>Increase from entry premium to the main stop.</td></tr>
                   <tr><td>Trailing stop percentage</td><td>10%</td><td>Increase applied to the two-session option high for initial and recalculated TSL.</td></tr>
                   <tr><td>Holdings gap-up percentage</td><td>10%</td><td>Fixed increase above the 09:15-09:30 window high when applying the later-day gap-up stop.</td></tr>
-                  <tr><td>Entry start time</td><td>09:30 IST</td><td>Earliest time a simulated sell entry may trigger; configurable from 09:15 to 15:29.</td></tr>
+                  <tr><td>Entry start time</td><td>09:30 IST</td><td>Earliest time a simulated sell entry may trigger and Make entry may place an order; configurable from 09:15 to 15:29.</td></tr>
+                  <tr><td>First-15-minute gap regeneration time</td><td>09:31 IST</td><td>When the 09:15–09:30 gap check runs and, with its switch on, the regenerated entry order is sent; configurable from 09:30 to 15:29.</td></tr>
+                  <tr><td>Set recalculated minimum (TSL / SL) time</td><td>09:16 IST</td><td>When min(TSL, current stop loss) is pushed to the holdings' Dhan orders; configurable from 09:15 to 15:29. The TSL itself is recalculated at the session cutoff.</td></tr>
+                  <tr><td>Set Holding Gap-up and Gap-down time</td><td>09:31 IST</td><td>When a holding's gap-up stop loss or gap-down market exit is pushed to Dhan; configurable from 09:30 to 15:29.</td></tr>
                   <tr><td>Session cutoff</td><td>15:45 IST</td><td>After this time, the scheduled session rolls to the next NSE trading day.</td></tr>
                 </tbody>
               </table>
@@ -581,6 +597,8 @@
               <li>For the selected gap quote, entry is its 15-minute low discounted by the configured entry percentage. Target and MSL use the same configured level formulas as the normal setup. TSL uses the selected contract's 15-minute high increased by the trailing-stop percentage; stop loss is the minimum of MSL and available TSL.</li>
               <li>The Dashboard and Overview show the normal setup and separate gap result. Market Data shows both reference sets; Option chain shows the normal and gap ladders. When triggered, Holdings, Market Report, Backtest and Live Test use the gap-generated setup.</li>
               <li>If the trigger fires but no gap quote has enough 15-minute data and qualifying OI/premium, that side is disabled for Holdings and tests; the app does not fall back silently to the normal entry. Live Test waits until both 09:15–09:30 checks are complete.</li>
+              <li>A regenerated setup can only fill from 09:30 onward in Holdings, Backtest, Live Test, and Make entry, even when the configured entry start is earlier, because its levels come from the 09:15–09:29 candles.</li>
+              <li><strong>Dhan calls for fresh entries (switch: First-15-minute gap regeneration).</strong> This applies to fresh entries only, never to holdings. With the switch on, nothing is placed until the gap check for both sides is final. For a side whose trigger fired, the normal Make entry call is aborted and the regenerated entry, target and stop loss are sent as one SELL LIMIT super order at the gap regeneration time (action <code>gap_entry</code>). A side that did not trigger still uses Make entry with its normal levels; a side whose trigger fired but found no replacement is placed by neither. The two calls are mutually exclusive: a side with a normal entry call already logged for the day is never regenerated, and vice versa. The gap order is later modified by the holding gap and recalculated-stop calls like any other entry order.</li>
             </ol>
             <p><strong>Example trigger:</strong> a normal PUT entry of 216.95 has a floor of 216. If its contract's 15-minute low is 215.80, PUT regenerates using the NIFTY and option 15-minute inputs. If the CALL's 15-minute low is not below its own floored normal entry, CALL remains unchanged.</p>
             <p>Backtest replays the trigger independently for every historical session. For older sessions without a saved result, it fetches that date's NIFTY and exact-option 09:15–09:30 candles and uses the session's saved option-chain OI and contract IDs; a triggered side uses the same candidate and level formulas. If required NIFTY or original-contract candles are missing, the backtest reports the error and does not fall back to normal values. If no saved-chain candidate qualifies, only that side is disabled for that date.</p>
@@ -644,7 +662,7 @@
               <li>Trade count is per saved setup/session; entry count includes re-entries. Missing-data and not-entered counts are separate from winning/losing entries. Backtest does not estimate missing contract candles.</li>
               <li>The NIFTY chip uses a live value during market hours and the latest market-close value otherwise; its change is relative to the previous close.</li>
               <li>Times are IST. If exact contract history is missing, the app reports the gap rather than estimating with a different contract/date. Displayed prices may be formatted to two decimal places.</li>
-              <li>Dhan order automation switches, including the recalculated-minimum TSL/SL switch, are locked off in this build. Backtest and Live Test are paper simulations and do not place orders.</li>
+              <li>Dhan order automation switches (Make Entry, First-15-minute gap regeneration, Set Holding Gap-up and Gap-down, and Set recalculated minimum TSL/SL) are locked off in this build. Each call runs only from its own configured time under Strategy rules → Start times and only while the market is open. Backtest and Live Test are paper simulations and do not place orders.</li>
             </ul>
             <h3 class="docs-subheading">Where to verify each part</h3>
             <div class="table-wrap docs-table-wrap">

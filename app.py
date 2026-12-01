@@ -63,6 +63,12 @@ STRATEGY_NAME = "NIFTY 2-Day Premium"
 DEFAULT_SESSION_CUTOFF = "15:45"
 DEFAULT_SESSION_CUTOFF_TIME = datetime_time.fromisoformat(DEFAULT_SESSION_CUTOFF)
 DEFAULT_ENTRY_START = "09:30"
+# The three Dhan order-action times below are configurable; each cannot precede its earliest time.
+ORDER_ACTION_TIMES = {
+    "gap_regeneration_time": ("09:31", datetime_time(9, 30), "First-15-minute gap regeneration time"),
+    "recalculated_stop_time": ("09:16", datetime_time(9, 15), "Recalculated minimum (TSL / SL) time"),
+    "holding_gap_actions_time": ("09:31", datetime_time(9, 30), "Holding gap-up and gap-down time"),
+}
 HOLDINGS_GAP_STOP_PCT = 10
 MARKET_EXIT_REASON = "Market exit"
 # Dhan order switches are locked off; set to True only to release order automation.
@@ -834,7 +840,9 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 call_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 call_key TEXT NOT NULL,
                 action TEXT NOT NULL CHECK (
-                    action IN ('entry', 'gap_stop', 'gap_target', 'recalculated_stop')
+                    action IN (
+                        'entry', 'gap_entry', 'gap_stop', 'gap_target', 'recalculated_stop'
+                    )
                 ),
                 session_date TEXT NOT NULL,
                 option_type TEXT NOT NULL,
@@ -862,7 +870,7 @@ def initialize_db(path: Path = DB_PATH) -> None:
         dhan_calls_schema = db.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dhan_api_calls'"
         ).fetchone()
-        if dhan_calls_schema and "recalculated_stop" not in dhan_calls_schema["sql"]:
+        if dhan_calls_schema and "'gap_entry'" not in dhan_calls_schema["sql"]:
             db.execute("ALTER TABLE dhan_api_calls RENAME TO dhan_api_calls_previous")
             db.execute(
                 """
@@ -870,7 +878,10 @@ def initialize_db(path: Path = DB_PATH) -> None:
                     call_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     call_key TEXT NOT NULL,
                     action TEXT NOT NULL CHECK (
-                        action IN ('entry', 'gap_stop', 'gap_target', 'recalculated_stop')
+                        action IN (
+                            'entry', 'gap_entry', 'gap_stop', 'gap_target',
+                            'recalculated_stop'
+                        )
                     ),
                     session_date TEXT NOT NULL,
                     option_type TEXT NOT NULL,
@@ -962,6 +973,17 @@ def _parse_entry_start(value: Any) -> datetime_time:
     return start
 
 
+def _parse_order_action_time(key: str, value: Any) -> datetime_time:
+    _default, earliest, label = ORDER_ACTION_TIMES[key]
+    message = f"Choose the {label} between {earliest.strftime('%H:%M')} and 15:29."
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+        raise RequestError(message)
+    chosen = datetime_time.fromisoformat(value)
+    if not earliest <= chosen <= datetime_time(15, 29):
+        raise RequestError(message)
+    return chosen
+
+
 def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, Any]:
     stored = {
         row["key"]: json.loads(row["value"])
@@ -975,10 +997,22 @@ def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, Any]:
         entry_start = _parse_entry_start(stored.get("entry_start_time", DEFAULT_ENTRY_START))
     except RequestError:
         entry_start = datetime_time.fromisoformat(DEFAULT_ENTRY_START)
+    action_times: dict[str, str] = {}
+    for key, (default, _earliest, _label) in ORDER_ACTION_TIMES.items():
+        try:
+            action_times[key] = _parse_order_action_time(
+                key, stored.get(key, default)
+            ).strftime("%H:%M")
+        except RequestError:
+            action_times[key] = default
     return {
         "session_cutoff_time": cutoff.strftime("%H:%M"),
         "entry_start_time": entry_start.strftime("%H:%M"),
+        **action_times,
         "make_entry_enabled": ORDER_AUTOMATION_AVAILABLE and stored.get("make_entry_enabled", False) is True,
+        "gap_regeneration_enabled": (
+            ORDER_AUTOMATION_AVAILABLE and stored.get("gap_regeneration_enabled", False) is True
+        ),
         "holding_gap_actions_enabled": (
             ORDER_AUTOMATION_AVAILABLE and stored.get("holding_gap_actions_enabled", False) is True
         ),
@@ -989,6 +1023,12 @@ def _read_strategy_settings(db: sqlite3.Connection) -> dict[str, Any]:
         "auto_generate_session": stored.get("auto_generate_session", True) is not False,
         "auto_save_session": stored.get("auto_save_session", False) is True,
     }
+
+
+ORDER_SWITCH_KEYS = (
+    "make_entry_enabled", "gap_regeneration_enabled",
+    "holding_gap_actions_enabled", "recalculated_stop_enabled",
+)
 
 
 def update_strategy_settings(
@@ -1003,17 +1043,14 @@ def update_strategy_settings(
         updates["entry_start_time"] = _parse_entry_start(
             payload["entry_start_time"]
         ).strftime("%H:%M")
-    for key in ("make_entry_enabled", "holding_gap_actions_enabled"):
+    for key in ORDER_ACTION_TIMES:
+        if key in payload:
+            updates[key] = _parse_order_action_time(key, payload[key]).strftime("%H:%M")
+    for key in ORDER_SWITCH_KEYS:
         if key in payload and not ORDER_AUTOMATION_AVAILABLE:
             raise RequestError("Dhan order automation is disabled and cannot be turned on.")
-    for key in (
-        "auto_generate_session", "auto_save_session",
-        "make_entry_enabled", "holding_gap_actions_enabled",
-        "recalculated_stop_enabled",
-    ):
+    for key in ("auto_generate_session", "auto_save_session", *ORDER_SWITCH_KEYS):
         if key in payload:
-            if key == "recalculated_stop_enabled" and not ORDER_AUTOMATION_AVAILABLE:
-                raise RequestError("Dhan order automation is disabled and cannot be turned on.")
             if not isinstance(payload[key], bool):
                 raise RequestError("Strategy switches must be on or off.")
             updates[key] = payload[key]
@@ -2757,7 +2794,11 @@ def _refresh_gap_scenarios(
     path: Path = DB_PATH, now: datetime | None = None
 ) -> None:
     current = (now or datetime.now(IST)).astimezone(IST)
-    if current.time() < datetime_time(9, 31) or not GAP_SCENARIO_LOCK.acquire(blocking=False):
+    with connect_db(path) as db:
+        gap_check_time = datetime_time.fromisoformat(
+            _read_strategy_settings(db)["gap_regeneration_time"]
+        )
+    if current.time() < gap_check_time or not GAP_SCENARIO_LOCK.acquire(blocking=False):
         return
     try:
         session_date = current.date().isoformat()
@@ -3446,6 +3487,20 @@ def _execution_recommendation(
     return normal
 
 
+def _is_gap_generated(dashboard: dict[str, Any], option_type: str) -> bool:
+    scenario = dashboard.get("gap_scenarios", {}).get(option_type)
+    return bool(scenario) and scenario.get("status") == "triggered"
+
+
+def _record_entry_start(
+    record: dict[str, Any], entry_start: datetime_time
+) -> datetime_time:
+    # A regenerated setup is derived from the 09:15-09:30 candles, so it cannot fill earlier.
+    if record.get("gap_generated"):
+        return max(entry_start, GAP_WINDOW_END)
+    return entry_start
+
+
 def _dhan_instrument_lot_sizes(security_ids: set[str]) -> dict[str, int]:
     request = urllib.request.Request(
         DHAN_INSTRUMENT_MASTER_URL,
@@ -3663,6 +3718,7 @@ def _prepare_backtest_records(
                         "stop": levels["stop_loss"],
                         "main_stop": levels["main_stop"],
                         "trailing_stop": levels["trailing_stop"],
+                        "gap_generated": scenario_status == "triggered",
                     }
                 )
     return records
@@ -3876,7 +3932,7 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
                         target=record["target"],
                         stop=record["stop"],
                         lot_size=trade["lot_size"],
-                        entry_start=entry_start,
+                        entry_start=_record_entry_start(record, entry_start),
                     )
                 )
             trades.append(trade)
@@ -3960,7 +4016,7 @@ def _backtest_run_payload(db: sqlite3.Connection, run_id: str) -> dict[str, Any]
                     target=trade["target"],
                     stop=trade["stop"],
                     lot_size=trade["lot_size"],
-                    entry_start=entry_start,
+                    entry_start=_record_entry_start(trade, entry_start),
                 )
             )
             trade["candles_count"] = len(candles)
@@ -4220,7 +4276,10 @@ def _holdings_session_records(
     path: Path,
     only_day: date | None = None,
     now: datetime | None = None,
+    order_setup: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Saved setups to follow. `order_setup` ("normal" or "gap") limits Dhan order records
+    to one source: the normal two-day setup, or a triggered first-15-minute regeneration."""
     current = (now or datetime.now(IST)).astimezone(IST)
     first, last = (only_day, only_day) if only_day else (start, today)
     dates = {
@@ -4258,13 +4317,22 @@ def _holdings_session_records(
             is_current_session = session_date == today.isoformat()
             if is_current_session and current.time() < datetime_time(9, 30):
                 continue
-            recommendation = _execution_recommendation(
-                dashboard,
-                option_type,
-                require_gap_check=(
-                    is_current_session and current.time() >= datetime_time(9, 30)
-                ),
-            )
+            if order_setup == "normal":
+                recommendation = dashboard["recommendations"][option_type]
+            elif order_setup == "gap":
+                scenario = dashboard["gap_scenarios"].get(option_type) or {}
+                recommendation = (
+                    scenario.get("recommendation")
+                    if scenario.get("status") == "triggered" else None
+                )
+            else:
+                recommendation = _execution_recommendation(
+                    dashboard,
+                    option_type,
+                    require_gap_check=(
+                        is_current_session and current.time() >= datetime_time(9, 30)
+                    ),
+                )
             if recommendation is None or not recommendation.get("security_id"):
                 continue
             levels = recommendation["levels"]
@@ -4283,6 +4351,10 @@ def _holdings_session_records(
                         (session_date, option_type), levels["trailing_stop"]
                     ),
                     "trailing_stop_pct": dashboard["settings"]["trailing_stop_pct"],
+                    "gap_generated": (
+                        order_setup == "gap"
+                        or (order_setup is None and _is_gap_generated(dashboard, option_type))
+                    ),
                 }
             )
     return records
@@ -4436,7 +4508,7 @@ def _evaluate_holdings(
             main_stop=record.get("main_stop"),
             trailing_stop_pct=record.get("trailing_stop_pct"),
             trailing_as_of=trailing_as_of,
-            entry_start=entry_start,
+            entry_start=_record_entry_start(record, entry_start),
             expiry=expiry,
             expired=expiry < today or (expiry == today and market_closed_today),
         )
@@ -4831,6 +4903,7 @@ def _tick_price(value: float) -> float:
 
 DHAN_ACTION_LABELS = {
     "entry": "Make entry",
+    "gap_entry": "First-15-minute gap entry",
     "gap_stop": "Gap-up stop loss",
     "gap_target": "Gap-down market exit",
     "recalculated_stop": "Recalculated stop loss",
@@ -4891,7 +4964,7 @@ def _send_dhan_order_call(
                 message, current.isoformat(timespec="seconds"),
             ),
         )
-        if status == "success" and action == "entry":
+        if status == "success" and action in ("entry", "gap_entry"):
             db.execute(
                 """
                 INSERT OR REPLACE INTO dhan_orders
@@ -4907,29 +4980,61 @@ def _send_dhan_order_call(
     return status == "success"
 
 
+def _gap_final_statuses(
+    db: sqlite3.Connection, session_date: str
+) -> dict[str, str] | None:
+    """Both sides' gap-check statuses, or None while the 09:15-09:30 check is unfinished."""
+    scenarios = _read_gap_scenarios(db, session_date)
+    if len(scenarios) < 2 or any(
+        item["status"] not in GAP_SCENARIO_FINAL_STATUSES for item in scenarios.values()
+    ):
+        return None
+    return {side: item["status"] for side, item in scenarios.items()}
+
+
 def _place_entry_orders(
-    path: Path, api: DhanApi, current: datetime
+    path: Path,
+    api: DhanApi,
+    current: datetime,
+    *,
+    gap_regeneration: bool = False,
+    gap_entry: bool = False,
 ) -> None:
-    """Places each saved setup's entry once, as a Dhan super order (entry, target, stop loss).
+    """Places each setup's entry once, as a Dhan super order (entry, target, stop loss).
+
+    Make entry (`gap_entry` False) places the normal two-day setup. When the first-15-minute
+    gap regeneration switch is on, it first waits for the gap check and aborts every side
+    whose trigger fired, because that side's entry, target and stop loss come from the
+    regenerated setup instead. The regenerated order (`gap_entry` True) is placed only for
+    triggered sides and never alongside a normal entry call for the same side.
 
     The order is a SELL LIMIT at the entry level, so it only fills when price rises to the
     level. It is skipped while price is already at or above the level, matching the strategy
     rule that price must be below the level before an entry can trigger.
     """
     today = current.date().isoformat()
+    action = "gap_entry" if gap_entry else "entry"
     with connect_db(path) as db:
         if db.execute(
             "SELECT 1 FROM trade_sessions WHERE session_date = ? AND status = 'complete'",
             (today,),
         ).fetchone() is None:
             return
+        statuses = None
+        if gap_regeneration or gap_entry:
+            statuses = _gap_final_statuses(db, today)
+            if statuses is None:
+                return
         records = [
             record
             for record in _holdings_session_records(
                 db, current.date(), current.date(), path, only_day=current.date(),
-                now=current,
+                now=current, order_setup="gap" if gap_entry else "normal",
             )
-            if _dhan_call_counts(db, f"entry:{today}:{record['option_type']}") == (0, 0)
+            if (statuses is None or gap_entry
+                or statuses.get(record["option_type"]) == "not_triggered")
+            and _dhan_call_counts(db, f"entry:{today}:{record['option_type']}") == (0, 0)
+            and _dhan_call_counts(db, f"gap_entry:{today}:{record['option_type']}") == (0, 0)
         ]
     if not records:
         return
@@ -4945,7 +5050,10 @@ def _place_entry_orders(
             continue
         payload = {
             "dhanClientId": api.client_id,
-            "correlationId": f"kt-{today}-{record['option_type']}",
+            "correlationId": (
+                f"kt-gap-{today}-{record['option_type']}" if gap_entry
+                else f"kt-{today}-{record['option_type']}"
+            ),
             "transactionType": "SELL",
             "exchangeSegment": DHAN_ORDER_SEGMENT,
             "productType": DHAN_ORDER_PRODUCT_TYPE,
@@ -4959,8 +5067,9 @@ def _place_entry_orders(
         }
         _send_dhan_order_call(
             path, api,
-            call_key=f"entry:{today}:{record['option_type']}", action="entry", record=record,
-            method="POST", endpoint="/super/orders", payload=payload, current=current,
+            call_key=f"{action}:{today}:{record['option_type']}", action=action,
+            record=record, method="POST", endpoint="/super/orders", payload=payload,
+            current=current,
         )
 
 
@@ -5007,11 +5116,12 @@ def _apply_holding_gap_actions(path: Path, api: DhanApi, current: datetime) -> N
 def _apply_recalculated_stop_orders(
     path: Path, api: DhanApi, current: datetime
 ) -> None:
-    """Tighten linked open Dhan orders to the recalculated minimum stop after cutoff."""
+    """Tighten linked open Dhan orders to the recalculated minimum stop (never widening it).
+
+    The TSL itself is recalculated when the session is created at the cutoff; this call only
+    pushes min(TSL, current stop) to Dhan at the configured recalculated-stop time.
+    """
     with connect_db(path) as db:
-        strategy = _read_strategy_settings(db)
-        if current.time() < _parse_session_cutoff(strategy["session_cutoff_time"]):
-            return
         orders = {
             (row["session_date"], row["option_type"]): row["order_id"]
             for row in db.execute(
@@ -5095,32 +5205,43 @@ def _apply_recalculated_stop_orders(
 
 
 def _dhan_orders_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
-    """Background Dhan order automation. Does nothing unless a switch is turned on."""
+    """Background Dhan order automation. Does nothing unless a switch is turned on.
+
+    Each action runs only from its own configured time (Strategy rules → Start times):
+    the recalculated minimum stop, Make entry, the first-15-minute gap regeneration entry,
+    and the holdings gap-up / gap-down stop and exit.
+    """
     current = (now or datetime.now(IST)).astimezone(IST)
+
+    def due(strategy: dict[str, Any], switch: str, time_key: str) -> bool:
+        return bool(strategy[switch]) and current.time() >= datetime_time.fromisoformat(
+            strategy[time_key]
+        )
+
     with connect_db(path) as db:
         strategy = _read_strategy_settings(db)
-        make_entry = strategy["make_entry_enabled"]
-        gap_actions = strategy["holding_gap_actions_enabled"]
-        recalculated_stop = (
-            strategy["recalculated_stop_enabled"]
-            and current.time() >= _parse_session_cutoff(strategy["session_cutoff_time"])
-        )
-        if not (make_entry or gap_actions or recalculated_stop):
+        recalculated_stop = due(strategy, "recalculated_stop_enabled", "recalculated_stop_time")
+        make_entry = due(strategy, "make_entry_enabled", "entry_start_time")
+        gap_regeneration = due(strategy, "gap_regeneration_enabled", "gap_regeneration_time")
+        gap_actions = due(strategy, "holding_gap_actions_enabled", "holding_gap_actions_time")
+        if not (recalculated_stop or make_entry or gap_regeneration or gap_actions):
             return
         if not _calendar_status(db, current.date())["is_trading_day"]:
             return
         credentials = _ensure_dhan_credentials(db)
-    if credentials is None:
-        return
-    if (make_entry or gap_actions) and not _live_test_can_start(current):
+    if credentials is None or not _live_test_can_start(current):
         return
     api = DhanApi(credentials)
-    if make_entry and current.time() >= _parse_entry_start(strategy["entry_start_time"]):
-        _place_entry_orders(path, api, current)
-    if gap_actions:
-        _apply_holding_gap_actions(path, api, current)
     if recalculated_stop:
         _apply_recalculated_stop_orders(path, api, current)
+    if make_entry:
+        _place_entry_orders(
+            path, api, current, gap_regeneration=strategy["gap_regeneration_enabled"]
+        )
+    if gap_regeneration:
+        _place_entry_orders(path, api, current, gap_regeneration=True, gap_entry=True)
+    if gap_actions:
+        _apply_holding_gap_actions(path, api, current)
 
 
 def _dhan_calls_payload(db: sqlite3.Connection, limit: int = 50) -> dict[str, Any]:
@@ -6188,6 +6309,7 @@ def _start_live_test(
                     "stop": level["stop_loss"],
                     "main_stop": level["main_stop"],
                     "trailing_stop": level["trailing_stop"],
+                    "gap_generated": _is_gap_generated(dashboard, option_type),
                     "status": "waiting",
                     "entry_price": None,
                     "entry_time": None,
@@ -6464,7 +6586,7 @@ def _refresh_live_test_locked(
                 mark_price=price,
                 session_over=market_closed,
                 close_reason="Market close",
-                entry_start=entry_start,
+                entry_start=_record_entry_start(leg, entry_start),
             ),
             market_closed,
         )

@@ -15,9 +15,13 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   Live test tab. The day is replayed from the 9:15 open when monitoring starts,
   so earlier events are recorded without a popup.
 - **Entry start time.** Entries are only taken from a configurable time
-  (default 09:30 IST), set under **Strategy rules → Entry start time**
-  (09:15–15:29). It applies to the backtest, the live test and desktop alerts;
-  run the backtest again to apply a new value to saved sessions.
+  (default 09:30 IST), set under **Strategy rules → Start times**
+  (09:15–15:29). It applies to the backtest, the live test, desktop alerts and
+  Make Entry; run the backtest again to apply a new value to saved sessions.
+  The same section sets when each Dhan order action runs: First-15-minute gap
+  regeneration (default 09:31, 09:30–15:29), Set recalculated minimum (TSL / SL)
+  (default 09:16, 09:15–15:29) and Set Holding Gap-up and Gap-down (default
+  09:31, 09:30–15:29).
 - **Clearing alerts.** Each alert has a ✕ (bell menu and Live test tab) and both
   places have **Clear all**. Clearing also removes the matching notifications
   from the Windows notification center, and a cleared event is never announced
@@ -44,20 +48,30 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   entry triggers. Open entries are closed at the session close (backtest) or
   marked to the live quote (live test). P&L is per lot, gross of fees; the
   Backtest and Live Test pages list every entry with its own P&L and a total.
-- **Dhan order automation.** Under **Strategy rules → Entry start time**,
-  **Make Entry**, **Set Holding Gap-up and Gap-down**, and **Set recalculated
-  minimum (TSL / SL)** are locked off and cannot be enabled from the page or
+- **Dhan order automation.** Under **Strategy rules → Start times**,
+  **Make Entry**, **First-15-minute gap regeneration**, **Set Holding Gap-up and
+  Gap-down**, and **Set recalculated minimum (TSL / SL)** are locked off and
+  cannot be enabled from the page or
   API (`ORDER_AUTOMATION_AVAILABLE = False` in `app.py`); no order calls are
-  sent while locked. When released, the recalculated-stop switch will update
-  linked, open Dhan orders' STOP_LOSS_LEG after the configured session cutoff
-  to the recalculated minimum of the trailing stop and current stop, only when
-  that tightens the stop. It will never widen a stop.
+  sent while locked. Each call runs only from its own configured start time and
+  only while the market is open. When released, the recalculated-stop switch
+  will update linked, open Dhan orders' STOP_LOSS_LEG at its time (default 09:16)
+  to min(TSL, current stop loss), only when that tightens the stop; the TSL
+  itself is recalculated when the session is created at the cutoff. It will
+  never widen a stop.
   **Make Entry:** from the entry start time, each saved setup is placed once as
   a SELL LIMIT super order (`POST /v2/super/orders`: entry, target, stop loss,
   one lot, product type MARGIN, NSE_FNO) — only while the live price is below
-  the entry level. **Set Holding Gap-up and Gap-down:** modifies the order made
-  by Make Entry (`PUT /v2/super/orders/{orderId}`): the STOP_LOSS_LEG to the
-  new gap-up stop, or the TARGET_LEG to the market open after a gap-down.
+  the entry level. **First-15-minute gap regeneration (fresh entries only, not
+  holdings):** once both 09:15–09:30 gap checks are final, a side whose trigger
+  fired has its normal Make Entry call aborted and its regenerated entry, target
+  and stop loss are sent as one super order at the gap regeneration time
+  (logged as `gap_entry`). Make Entry waits for the gap check while this switch
+  is on, and still places a side whose trigger did not fire. **Set Holding
+  Gap-up and Gap-down:** from its time (default 09:31) modifies the order made
+  by Make Entry or the gap entry (`PUT /v2/super/orders/{orderId}`): the
+  STOP_LOSS_LEG to the new gap-up stop, or the TARGET_LEG to the market open
+  after a gap-down.
   Every order call is listed under **Dhan API calls** with its status
   (Successful / Failed), Dhan order ID and message, and is stored in
   `dhan_api_calls` / `dhan_orders`. An entry is never retried automatically;
@@ -392,6 +406,9 @@ apply its reputation checks. This project does not bypass those protections.
   TSL uses the selected contract's 15-minute high plus the configured trailing
   percentage. If a triggered side has no qualifying replacement, that side is
   unavailable to Holdings and tests; normal values remain for comparison only.
+- A regenerated setup can only fill from 09:30 onward in Holdings, Backtest,
+  Live Test, and Make entry, even when the configured entry start is earlier,
+  because its levels are derived from the 09:15–09:29 candles.
 - Live Test waits until both 09:15–09:30 checks finish. Backtest replays the
   same trigger independently for every historical session, including sessions
   saved before gap scenarios were added. It uses each session's saved option

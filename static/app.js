@@ -626,15 +626,27 @@ async function refreshStrategySettings() {
     state.strategySettings.session_cutoff_time;
   document.querySelector("#entry-start-time").value =
     state.strategySettings.entry_start_time || "09:30";
-  document.querySelector("#make-entry-toggle").checked = state.strategySettings.make_entry_enabled === true;
-  document.querySelector("#gap-actions-toggle").checked = state.strategySettings.holding_gap_actions_enabled === true;
-  document.querySelector("#recalculated-stop-toggle").checked =
-    state.strategySettings.recalculated_stop_enabled === true;
-  for (const id of ["#make-entry-toggle", "#gap-actions-toggle", "#recalculated-stop-toggle"]) {
-    document.querySelector(id).disabled = state.strategySettings.order_automation_available !== true;
+  for (const [id, key, fallback] of [
+    ["#gap-regeneration-time", "gap_regeneration_time", "09:31"],
+    ["#recalculated-stop-time", "recalculated_stop_time", "09:16"],
+    ["#holding-gap-actions-time", "holding_gap_actions_time", "09:31"],
+  ]) {
+    document.querySelector(id).value = state.strategySettings[key] || fallback;
+  }
+  for (const [id, key] of ORDER_TOGGLES) {
+    const control = document.querySelector(id);
+    control.checked = state.strategySettings[key] === true;
+    control.disabled = state.strategySettings.order_automation_available !== true;
   }
   syncSessionAutomationToggles();
 }
+
+const ORDER_TOGGLES = [
+  ["#make-entry-toggle", "make_entry_enabled"],
+  ["#gap-regeneration-toggle", "gap_regeneration_enabled"],
+  ["#gap-actions-toggle", "holding_gap_actions_enabled"],
+  ["#recalculated-stop-toggle", "recalculated_stop_enabled"],
+];
 
 const DHAN_STATUS = { success: ["Successful", "win"], failed: ["Failed", "loss"] };
 
@@ -2386,32 +2398,32 @@ document.querySelector("#entry-start-form").addEventListener("submit", async (ev
       body: JSON.stringify(formValues(form)),
     });
     form.elements.entry_start_time.value = state.strategySettings.entry_start_time;
-    notify(`Entries will be taken from ${state.strategySettings.entry_start_time} IST. Run the backtest again to apply it to saved sessions.`);
+    notify(`Start times saved: entry ${state.strategySettings.entry_start_time}, gap regeneration ${state.strategySettings.gap_regeneration_time}, recalculated minimum ${state.strategySettings.recalculated_stop_time}, holding gap-up/gap-down ${state.strategySettings.holding_gap_actions_time} IST. Run the backtest again to apply the entry time to saved sessions.`);
   } catch (error) {
     notify(error.message, "error");
   } finally {
     button.disabled = false;
   }
 });
-document.querySelector("#recalculated-stop-toggle").addEventListener("change", async (event) => {
-  const control = event.currentTarget;
-  control.disabled = true;
-  try {
-    state.strategySettings = await request("/api/strategy-settings", {
-      method: "POST",
-      body: JSON.stringify({ recalculated_stop_enabled: control.checked }),
-    });
-    control.checked = state.strategySettings.recalculated_stop_enabled === true;
-    notify(control.checked
-      ? "Recalculated minimum-stop updates are enabled for linked open Dhan orders after the session cutoff."
-      : "Recalculated minimum-stop updates are disabled.");
-  } catch (error) {
-    control.checked = state.strategySettings.recalculated_stop_enabled === true;
-    notify(error.message, "error");
-  } finally {
-    control.disabled = state.strategySettings.order_automation_available !== true;
-  }
-});
+for (const [id, key] of ORDER_TOGGLES) {
+  document.querySelector(id).addEventListener("change", async (event) => {
+    const control = event.currentTarget;
+    control.disabled = true;
+    try {
+      state.strategySettings = await request("/api/strategy-settings", {
+        method: "POST",
+        body: JSON.stringify({ [key]: control.checked }),
+      });
+      control.checked = state.strategySettings[key] === true;
+      notify(`${control.closest("label").querySelector("strong").textContent} is ${control.checked ? "on" : "off"}.`);
+    } catch (error) {
+      control.checked = state.strategySettings[key] === true;
+      notify(error.message, "error");
+    } finally {
+      control.disabled = state.strategySettings.order_automation_available !== true;
+    }
+  });
+}
 document.querySelector("#auto-generate-session").addEventListener("change", (event) => {
   const save = document.querySelector("#auto-save-session");
   save.disabled = !event.currentTarget.checked;

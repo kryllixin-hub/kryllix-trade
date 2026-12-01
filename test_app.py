@@ -1141,7 +1141,8 @@ class StrategyTests(unittest.TestCase):
                 },
             ):
                 records = app._holdings_session_records(
-                    db, date(2026, 11, 27), date(2026, 11, 27), self.db_path
+                    db, date(2026, 11, 27), date(2026, 11, 27), self.db_path,
+                    now=datetime(2026, 11, 27, 16, 30, tzinfo=app.IST),
                 )
             report = app._market_report_payload(db)
 
@@ -1240,7 +1241,8 @@ class StrategyTests(unittest.TestCase):
                 },
             ):
                 records = app._holdings_session_records(
-                    db, date(2026, 11, 30), date(2026, 11, 30), self.db_path
+                    db, date(2026, 11, 30), date(2026, 11, 30), self.db_path,
+                    now=datetime(2026, 11, 30, 16, 30, tzinfo=app.IST),
                 )
 
         record = records[0]
@@ -1501,8 +1503,8 @@ class StrategyTests(unittest.TestCase):
             ]
         self.assertEqual(actions, ["entry", "recalculated_stop"])
 
-    def test_recalculated_stop_updates_linked_order_once_after_cutoff(self) -> None:
-        current = datetime(2026, 11, 27, 16, 0, tzinfo=app.IST)
+    def test_recalculated_stop_updates_linked_order_once_at_its_configured_time(self) -> None:
+        current = datetime(2026, 11, 27, 9, 16, tzinfo=app.IST)
         row = {
             "session_date": "2026-11-27",
             "option_type": "CALL",
@@ -1605,6 +1607,164 @@ class StrategyTests(unittest.TestCase):
             order = db.execute("SELECT order_id FROM dhan_orders").fetchone()
         self.assertEqual((call["status"], call["order_id"], call["action"]), ("success", "112111182198", "entry"))
         self.assertEqual(order["order_id"], "112111182198")
+
+    def test_order_action_times_default_validate_and_persist(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            settings = app._read_strategy_settings(db)
+            self.assertEqual(
+                (
+                    settings["gap_regeneration_time"],
+                    settings["recalculated_stop_time"],
+                    settings["holding_gap_actions_time"],
+                ),
+                ("09:31", "09:16", "09:31"),
+            )
+            self.assertFalse(settings["gap_regeneration_enabled"])
+            for key, bad in (
+                ("gap_regeneration_time", "09:29"),
+                ("recalculated_stop_time", "09:14"),
+                ("holding_gap_actions_time", "09:29"),
+                ("holding_gap_actions_time", "15:30"),
+                ("gap_regeneration_time", "9:45"),
+            ):
+                with self.assertRaisesRegex(app.RequestError, "Choose the"):
+                    app.update_strategy_settings(db, {key: bad})
+            saved = app.update_strategy_settings(
+                db,
+                {
+                    "gap_regeneration_time": "09:30",
+                    "recalculated_stop_time": "09:15",
+                    "holding_gap_actions_time": "10:05",
+                },
+            )
+            self.assertEqual(
+                (saved["gap_regeneration_time"], saved["recalculated_stop_time"],
+                 saved["holding_gap_actions_time"]),
+                ("09:30", "09:15", "10:05"),
+            )
+            with self.assertRaisesRegex(app.RequestError, "disabled"):
+                app.update_strategy_settings(db, {"gap_regeneration_enabled": True})
+
+    def test_each_dhan_action_waits_for_its_configured_time(self) -> None:
+        with patch.object(app, "ORDER_AUTOMATION_AVAILABLE", True):
+            with app.connect_db(self.db_path) as db:
+                app.update_strategy_settings(
+                    db,
+                    {key: True for key in app.ORDER_SWITCH_KEYS},
+                )
+            calls: list[str] = []
+            with patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "t"}), \
+                    patch.object(app, "DhanApi"), \
+                    patch.object(app, "_calendar_status", return_value={"is_trading_day": True}), \
+                    patch.object(
+                        app, "_apply_recalculated_stop_orders",
+                        side_effect=lambda *args: calls.append("recalculated"),
+                    ), patch.object(
+                        app, "_apply_holding_gap_actions",
+                        side_effect=lambda *args: calls.append("holding_gap"),
+                    ), patch.object(
+                        app, "_place_entry_orders",
+                        side_effect=lambda *args, **kwargs: calls.append(
+                            "gap_entry" if kwargs.get("gap_entry") else "entry"
+                        ),
+                    ):
+                seen = []
+                for hour, minute in ((9, 15), (9, 16), (9, 30), (9, 31)):
+                    calls.clear()
+                    app._dhan_orders_tick(
+                        self.db_path, datetime(2026, 12, 1, hour, minute, tzinfo=app.IST)
+                    )
+                    seen.append(list(calls))
+        self.assertEqual(
+            seen,
+            [
+                [],
+                ["recalculated"],
+                ["recalculated", "entry"],
+                ["recalculated", "entry", "gap_entry", "holding_gap"],
+            ],
+        )
+
+    def test_gap_regeneration_aborts_normal_entry_and_sends_regenerated_levels(self) -> None:
+        now = datetime(2026, 12, 1, 9, 45, tzinfo=app.IST)
+
+        def setup(side: str, security_id: str, entry: float, stop: float) -> dict:
+            return {
+                "session_date": "2026-12-01", "option_type": side, "expiry": "2026-12-08",
+                "strike": 26100, "security_id": security_id, "entry": entry,
+                "target": round(entry * 0.25, 2), "stop": stop, "main_stop": stop,
+                "trailing_stop": None,
+            }
+
+        normal = [
+            setup("PUT", "put-normal", 216.95, 379.65),
+            setup("CALL", "call-normal", 197.15, 345.0),
+        ]
+        regenerated = [setup("PUT", "put-gap", 202.5, 354.38)]
+
+        def records(*args, order_setup=None, **kwargs):
+            return [dict(item) for item in (regenerated if order_setup == "gap" else normal)]
+
+        def set_statuses(put: str, call: str) -> None:
+            with app.connect_db(self.db_path) as db:
+                db.execute("DELETE FROM session_gap_scenarios")
+                db.executemany(
+                    "INSERT INTO session_gap_scenarios "
+                    "(session_date, option_type, status, result_json, error_message, updated_at) "
+                    "VALUES ('2026-12-01', ?, ?, '{}', '', '2026-12-01T09:31:00+05:30')",
+                    [("PUT", put), ("CALL", call)],
+                )
+
+        with patch.object(app, "ORDER_AUTOMATION_AVAILABLE", True):
+            with app.connect_db(self.db_path) as db:
+                app.update_strategy_settings(
+                    db, {"make_entry_enabled": True, "gap_regeneration_enabled": True}
+                )
+                db.execute(
+                    "INSERT INTO trade_sessions (session_date, data_as_of, created_at, status) "
+                    "VALUES ('2026-12-01', '2026-11-30', '2026-11-30T16:00:00', 'complete')"
+                )
+            api = MagicMock(client_id="1000")
+            api.post.side_effect = [
+                {"orderId": "call-order", "orderStatus": "PENDING"},
+                {"orderId": "put-gap-order", "orderStatus": "PENDING"},
+            ]
+            app.HOLDINGS_LOT_SIZES.update({"call-normal": 65, "put-gap": 65, "put-normal": 65})
+            with patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "t"}), \
+                    patch.object(app, "DhanApi", return_value=api), \
+                    patch.object(app, "_holdings_session_records", side_effect=records), \
+                    patch.object(app, "_calendar_status", return_value={"is_trading_day": True}), \
+                    patch.object(
+                        app, "_holdings_live_prices",
+                        return_value={"call-normal": 150.0, "put-gap": 150.0, "put-normal": 150.0},
+                    ):
+                set_statuses("pending", "not_triggered")
+                app._dhan_orders_tick(self.db_path, now)
+                api.post.assert_not_called()  # waits for a final gap check
+
+                set_statuses("triggered", "not_triggered")
+                app._dhan_orders_tick(self.db_path, now)
+                app._dhan_orders_tick(self.db_path, now)  # nothing is repeated
+
+        self.assertEqual(api.post.call_count, 2)
+        sent = {call.args[1]["securityId"]: call.args[1] for call in api.post.call_args_list}
+        self.assertEqual(set(sent), {"call-normal", "put-gap"})
+        self.assertEqual(
+            (sent["put-gap"]["price"], sent["put-gap"]["targetPrice"], sent["put-gap"]["stopLossPrice"]),
+            (202.5, 50.6, 354.4),
+        )
+        self.assertEqual(sent["put-gap"]["correlationId"], "kt-gap-2026-12-01-PUT")
+        with app.connect_db(self.db_path) as db:
+            actions = {
+                (call["option_type"], call["action"])
+                for call in app._dhan_calls_payload(db)["calls"]
+            }
+            orders = {
+                row["option_type"]: row["order_id"]
+                for row in db.execute("SELECT option_type, order_id FROM dhan_orders")
+            }
+        self.assertEqual(actions, {("CALL", "entry"), ("PUT", "gap_entry")})
+        self.assertEqual(orders, {"CALL": "call-order", "PUT": "put-gap-order"})
 
     def test_failed_entry_call_is_logged_and_not_retried(self) -> None:
         now = datetime(2026, 11, 27, 9, 45, tzinfo=app.IST)
@@ -2169,6 +2329,48 @@ class StrategyTests(unittest.TestCase):
             settings,
         )
         self.assertIsNone(no_match)
+
+    def test_gap_generated_records_cannot_enter_before_the_gap_window_closes(self) -> None:
+        dashboard = {
+            "gap_scenarios": {
+                "PUT": {"status": "triggered"},
+                "CALL": {"status": "not_triggered"},
+            }
+        }
+        early = datetime_time(9, 15)
+
+        self.assertTrue(app._is_gap_generated(dashboard, "PUT"))
+        self.assertFalse(app._is_gap_generated(dashboard, "CALL"))
+        self.assertEqual(
+            app._record_entry_start({"gap_generated": True}, early),
+            datetime_time(9, 30),
+        )
+        self.assertEqual(
+            app._record_entry_start({"gap_generated": True}, datetime_time(9, 45)),
+            datetime_time(9, 45),
+        )
+        self.assertEqual(app._record_entry_start({}, early), early)
+
+        candles = [
+            {
+                "time": datetime(2026, 12, 1, 9, minute, tzinfo=app.IST).isoformat(),
+                "open": 199,
+                "high": high,
+                "low": 199,
+                "close": 199,
+            }
+            for minute, high in ((20, 205), (31, 203))
+        ]
+        result = app._simulate_short_option_intraday(
+            candles,
+            entry=202.5,
+            target=50.63,
+            stop=354.38,
+            lot_size=65,
+            entry_start=app._record_entry_start({"gap_generated": True}, early),
+        )
+
+        self.assertEqual(result["entries"][0]["entry_time"], candles[1]["time"])
 
     def test_backtest_replays_gap_trigger_and_selects_only_triggered_side(self) -> None:
         session_day = date(2026, 11, 18)
