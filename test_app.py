@@ -22,6 +22,10 @@ class StrategyTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
         app.initialize_db(self.db_path)
+        self.record_session_lot_sizes = app._record_session_lot_sizes
+        lot_recorder = patch.object(app, "_record_session_lot_sizes")
+        lot_recorder.start()
+        self.addCleanup(lot_recorder.stop)
         app._set_license_state(active=True, message="Test license active.")
 
     def tearDown(self) -> None:
@@ -1315,6 +1319,88 @@ class StrategyTests(unittest.TestCase):
             (458.43, 359.8875),
         )
 
+    def test_saving_a_session_records_lot_sizes_and_never_blocks_on_lookup_failure(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO trade_sessions (session_date, data_as_of, created_at, status, error_message, expiries_json)"
+                " VALUES ('2026-12-01', '2026-11-30', 'x', 'complete', '', '[]')"
+            )
+            db.execute(
+                """
+                INSERT INTO session_option_quotes
+                    (session_date, expiry, option_type, strike, security_id, last_price,
+                     high_2d, low_2d, open_interest, updated_at)
+                VALUES ('2026-12-01', '2026-12-08', 'PUT', 26100, 'live-id', 200, 210, 190, 1000, 'x')
+                """
+            )
+        with patch.object(app, "_dhan_instrument_lot_sizes", return_value={"live-id": 65}):
+            self.record_session_lot_sizes(self.db_path, "2026-12-01")
+        with app.connect_db(self.db_path) as db:
+            saved = db.execute("SELECT security_id, lot_size, source FROM contract_lot_sizes").fetchall()
+        self.assertEqual([tuple(row) for row in saved], [("live-id", 65, "master")])
+        with patch.object(app, "_dhan_instrument_lot_sizes", side_effect=app.DhanApiError("offline")):
+            self.record_session_lot_sizes(self.db_path, "2026-12-02")
+
+    def test_expired_contract_lot_size_uses_saved_value_when_master_dropped_it(self) -> None:
+        contract = {
+            "session_date": "2026-11-27", "option_type": "CALL", "expiry": "2026-12-01",
+            "strike": 25600.0, "security_id": "expired-id",
+        }
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO contract_lot_sizes VALUES (?, ?, ?, ?, ?, 65, 'saved', ?)",
+                ("2026-11-27", "CALL", "2026-12-01", 25600.0, "expired-id", "2026-11-27T10:00:00"),
+            )
+        with patch.object(app, "_dhan_instrument_lot_sizes") as master:
+            self.assertEqual(
+                app._resolve_contract_lot_sizes(self.db_path, [contract]), {"expired-id": 65}
+            )
+        master.assert_not_called()
+
+    def test_lot_size_lookup_is_saved_and_unknown_contracts_still_fail(self) -> None:
+        contract = {
+            "session_date": "2026-12-01", "option_type": "PUT", "expiry": "2026-12-08",
+            "strike": 26100.0, "security_id": "live-id",
+        }
+        with patch.object(app, "_dhan_instrument_lot_sizes", return_value={"live-id": 65}):
+            self.assertEqual(
+                app._resolve_contract_lot_sizes(self.db_path, [contract]), {"live-id": 65}
+            )
+        with patch.object(app, "_dhan_instrument_lot_sizes", return_value={}) as master:
+            self.assertEqual(
+                app._resolve_contract_lot_sizes(self.db_path, [contract]), {"live-id": 65}
+            )
+            master.assert_not_called()
+            with self.assertRaisesRegex(app.DhanApiError, "missing lot sizes"):
+                app._resolve_contract_lot_sizes(
+                    self.db_path, [{**contract, "security_id": "gone-id", "expiry": "2026-12-15"}]
+                )
+
+    def test_never_entered_expired_contract_uses_the_lot_size_shared_by_its_expiry(self) -> None:
+        saved = {
+            "session_date": "2026-11-27", "option_type": "CALL", "expiry": "2026-12-01",
+            "strike": 25600.0, "security_id": "entered-id",
+        }
+        other = {**saved, "session_date": "2026-11-26", "strike": 25400.0, "security_id": "other-id"}
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO contract_lot_sizes VALUES (?, ?, ?, ?, ?, 65, 'saved', ?)",
+                ("2026-11-27", "CALL", "2026-12-01", 25600.0, "entered-id", "2026-11-27T10:00:00"),
+            )
+        with patch.object(app, "_dhan_instrument_lot_sizes", return_value={}):
+            self.assertEqual(
+                app._resolve_contract_lot_sizes(self.db_path, [other]), {"other-id": 65}
+            )
+            with app.connect_db(self.db_path) as db:
+                db.execute(
+                    "INSERT INTO contract_lot_sizes VALUES (?, ?, ?, ?, ?, 75, 'saved', ?)",
+                    ("2026-11-28", "PUT", "2026-12-01", 25000.0, "odd-id", "2026-11-28T10:00:00"),
+                )
+            with self.assertRaisesRegex(app.DhanApiError, "missing lot sizes"):
+                app._resolve_contract_lot_sizes(
+                    self.db_path, [{**other, "security_id": "third-id", "strike": 25300.0}]
+                )
+
     def test_holdings_fetch_includes_previous_market_sessions_for_trailing_stop(self) -> None:
         with app.connect_db(self.db_path) as db:
             for day in ("2026-11-25", "2026-11-26", "2026-11-27"):
@@ -1326,7 +1412,9 @@ class StrategyTests(unittest.TestCase):
         api = MagicMock()
         record = {
             "session_date": "2026-11-27",
+            "option_type": "CALL",
             "expiry": "2026-12-01",
+            "strike": 25600.0,
             "security_id": "tsl-contract-id",
         }
         with patch.object(app, "DhanApi", return_value=api), \

@@ -866,6 +866,17 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (session_date, option_type)
             );
+            CREATE TABLE IF NOT EXISTS contract_lot_sizes (
+                session_date TEXT NOT NULL,
+                option_type TEXT NOT NULL,
+                expiry TEXT NOT NULL,
+                strike REAL NOT NULL,
+                security_id TEXT NOT NULL,
+                lot_size INTEGER NOT NULL CHECK (lot_size > 0),
+                source TEXT NOT NULL CHECK (source IN ('master', 'saved', 'manual')),
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, option_type, expiry, strike, security_id)
+            );
             """
         )
         dhan_calls_schema = db.execute(
@@ -2197,6 +2208,7 @@ def save_next_trade_session(
         with SESSION_PREVIEW_LOCK:
             SESSION_PREVIEWS.pop(key, None)
             SESSION_LAST_ERROR.pop(key, None)
+        _record_session_lot_sizes(path, preview["session_date"])
         return {
             "session_date": preview["session_date"],
             "data_as_of": preview["data_as_of"],
@@ -3502,7 +3514,9 @@ def _record_entry_start(
     return entry_start
 
 
-def _dhan_instrument_lot_sizes(security_ids: set[str]) -> dict[str, int]:
+def _dhan_instrument_lot_sizes(
+    security_ids: set[str], *, allow_missing: bool = False
+) -> dict[str, int]:
     request = urllib.request.Request(
         DHAN_INSTRUMENT_MASTER_URL,
         headers={"Accept": "text/csv", "User-Agent": "KryllixTrade/1.0"},
@@ -3529,13 +3543,116 @@ def _dhan_instrument_lot_sizes(security_ids: set[str]) -> dict[str, int]:
                 lot_sizes[security_id] = int(lot)
     except (UnicodeDecodeError, csv.Error) as exc:
         raise DhanApiError("Dhan's instrument master could not be parsed.") from exc
-    missing = security_ids - lot_sizes.keys()
-    if missing:
-        raise DhanApiError(
-            "Dhan's instrument master is missing lot sizes for saved option contracts. "
-            "No one-lot P&L was estimated."
-        )
+    if not allow_missing and security_ids - lot_sizes.keys():
+        raise DhanApiError(_MISSING_LOT_SIZE_MESSAGE)
     return lot_sizes
+
+
+_MISSING_LOT_SIZE_MESSAGE = (
+    "Dhan's instrument master is missing lot sizes for saved option contracts. "
+    "No one-lot P&L was estimated."
+)
+
+
+def _resolve_contract_lot_sizes(
+    path: Path, contracts: list[dict[str, Any]]
+) -> dict[str, int]:
+    """Returns each contract's Dhan lot size, keyed by security ID.
+
+    Dhan's instrument master lists only live contracts, so an expired contract disappears
+    from it. Lot sizes already recorded for that exact contract (security ID, expiry, strike
+    and side) are reused; each master lookup is saved so later runs do not depend on it.
+    """
+    wanted = {
+        (str(item["security_id"]), str(item["expiry"]), float(item["strike"]), item["option_type"])
+        for item in contracts
+    }
+    resolved: dict[str, int] = {}
+    with connect_db(path) as db:
+        for security_id, expiry, strike, option_type in wanted:
+            for table in ("contract_lot_sizes", "market_entries"):
+                row = db.execute(
+                    f"SELECT lot_size FROM {table} "
+                    "WHERE security_id = ? AND expiry = ? AND strike = ? AND option_type = ? "
+                    "AND lot_size > 0 LIMIT 1",
+                    (security_id, expiry, strike, option_type),
+                ).fetchone()
+                if row is not None:
+                    resolved[security_id] = int(row["lot_size"])
+                    break
+    missing = {security_id for security_id, *_ in wanted} - resolved.keys()
+    if not missing:
+        return resolved
+    from_master = _dhan_instrument_lot_sizes(missing, allow_missing=True)
+    stamp = datetime.now(IST).isoformat(timespec="seconds")
+
+    def remember(item: dict[str, Any], lot_size: int, source: str) -> None:
+        db.execute(
+            """
+            INSERT OR REPLACE INTO contract_lot_sizes
+                (session_date, option_type, expiry, strike, security_id,
+                 lot_size, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                item["session_date"], item["option_type"], item["expiry"],
+                float(item["strike"]), str(item["security_id"]), lot_size, source, stamp,
+            ),
+        )
+
+    with connect_db(path) as db:
+        for item in contracts:
+            security_id = str(item["security_id"])
+            if security_id in from_master:
+                resolved[security_id] = from_master[security_id]
+                remember(item, from_master[security_id], "master")
+        # An expired contract that was never entered has no record of its own. The lot size
+        # is set per underlying and expiry, so every contract of this NIFTY-only strategy
+        # that shares the expiry has the same one; use it only when all known values agree.
+        for item in contracts:
+            security_id = str(item["security_id"])
+            if security_id in resolved:
+                continue
+            known = {
+                int(row["lot_size"])
+                for row in db.execute(
+                    """
+                    SELECT lot_size FROM contract_lot_sizes WHERE expiry = ?
+                    UNION SELECT lot_size FROM market_entries WHERE expiry = ?
+                    """,
+                    (str(item["expiry"]), str(item["expiry"])),
+                )
+            }
+            if len(known) == 1:
+                resolved[security_id] = known.pop()
+                remember(item, resolved[security_id], "saved")
+    if missing - resolved.keys():
+        raise DhanApiError(_MISSING_LOT_SIZE_MESSAGE)
+    return resolved
+
+
+def _record_session_lot_sizes(path: Path, session_date: str) -> None:
+    """Saves lot sizes while the session's contracts are still listed by Dhan.
+
+    Best effort: a failure here must never block saving a session, because the lot size
+    can still be resolved later from other records of the same expiry.
+    """
+    try:
+        with connect_db(path) as db:
+            contracts = [
+                dict(row)
+                for row in db.execute(
+                    """
+                    SELECT session_date, option_type, expiry, strike, security_id
+                    FROM session_option_quotes WHERE session_date = ?
+                    """,
+                    (session_date,),
+                )
+            ]
+        if contracts:
+            _resolve_contract_lot_sizes(path, contracts)
+    except (DhanApiError, sqlite3.Error) as exc:
+        print(f"Could not save contract lot sizes for {session_date}: {exc}")
 
 
 def _entry_record(
@@ -3848,7 +3965,7 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
                 ),
             )
         security_ids = {record["security_id"] for record in records}
-        lot_sizes = _dhan_instrument_lot_sizes(security_ids)
+        lot_sizes = _resolve_contract_lot_sizes(path, records)
         records_by_security: dict[str, list[dict[str, Any]]] = {}
         for record in records:
             records_by_security.setdefault(record["security_id"], []).append(record)
@@ -4417,7 +4534,11 @@ def _holdings_market_data(
     security_ids = sorted({record["security_id"] for record in records})
     unknown = {item for item in security_ids if item not in HOLDINGS_LOT_SIZES}
     if unknown:
-        HOLDINGS_LOT_SIZES.update(_dhan_instrument_lot_sizes(unknown))
+        HOLDINGS_LOT_SIZES.update(
+            _resolve_contract_lot_sizes(
+                path, [item for item in records if item["security_id"] in unknown]
+            )
+        )
     lot_sizes = {item: HOLDINGS_LOT_SIZES[item] for item in security_ids}
     for index, security_id in enumerate(security_ids):
         owned = [item for item in records if item["security_id"] == security_id]
@@ -5043,7 +5164,11 @@ def _place_entry_orders(
     prices = _holdings_live_prices(api, records, warnings)
     unknown = {item["security_id"] for item in records if item["security_id"] not in HOLDINGS_LOT_SIZES}
     if unknown:
-        HOLDINGS_LOT_SIZES.update(_dhan_instrument_lot_sizes(unknown))
+        HOLDINGS_LOT_SIZES.update(
+            _resolve_contract_lot_sizes(
+                path, [item for item in records if item["security_id"] in unknown]
+            )
+        )
     for record in records:
         price = prices.get(record["security_id"])
         lot_size = HOLDINGS_LOT_SIZES.get(record["security_id"])
@@ -6325,8 +6450,9 @@ def _start_live_test(
             )
     if not legs:
         raise RequestError("Today's saved or previewed session has no qualifying options to test.")
-    lot_sizes = _dhan_instrument_lot_sizes(
-        {str(leg["security_id"]) for leg in legs}
+    lot_sizes = _resolve_contract_lot_sizes(
+        path,
+        [{**leg, "session_date": session_date.isoformat()} for leg in legs],
     )
     for leg in legs:
         leg["lot_size"] = lot_sizes[str(leg["security_id"])]
