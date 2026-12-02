@@ -877,6 +877,19 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (session_date, option_type, expiry, strike, security_id)
             );
+            CREATE TABLE IF NOT EXISTS automation_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL CHECK (category IN ('cutoff', 'gap')),
+                action TEXT NOT NULL,
+                session_date TEXT NOT NULL DEFAULT '',
+                option_type TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL,
+                trigger TEXT NOT NULL DEFAULT 'automatic',
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_automation_events_category
+                ON automation_events (category, event_id);
             """
         )
         dhan_calls_schema = db.execute(
@@ -1622,6 +1635,28 @@ def _renew_dhan_credentials_after_rejection(
         return renewed
 
 
+DHAN_DATA_PATHS = ("/charts/", "/optionchain", "/marketfeed/")
+DHAN_DATA_REQUEST_SPACING = 0.25
+DHAN_RATE_LIMIT_BACKOFF = (1.5, 3.0, 6.0)
+_DHAN_PACING_LOCK = threading.Lock()
+_dhan_last_data_request = 0.0
+
+
+def _pace_dhan_data_request() -> None:
+    """Spaces market-data calls across every thread so bursts do not trip Dhan's rate limit."""
+    global _dhan_last_data_request
+    with _DHAN_PACING_LOCK:
+        wait = DHAN_DATA_REQUEST_SPACING - (time.monotonic() - _dhan_last_data_request)
+        if wait > 0:
+            time.sleep(wait)
+        _dhan_last_data_request = time.monotonic()
+
+
+def _is_dhan_rate_limit(exc: Exception) -> bool:
+    message = str(exc)
+    return "DH-904" in message or "HTTP 429" in message
+
+
 class DhanApi:
     def __init__(self, credentials: dict[str, str]):
         access_token = credentials.get("access_token", "")
@@ -1647,6 +1682,19 @@ class DhanApi:
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         def send() -> dict[str, Any]:
+            if path.startswith(DHAN_DATA_PATHS):
+                # A rate-limited request was not processed, so market-data reads are safe to retry.
+                for delay in (*DHAN_RATE_LIMIT_BACKOFF, None):
+                    _pace_dhan_data_request()
+                    try:
+                        return send_once()
+                    except DhanApiError as exc:
+                        if delay is None or not _is_dhan_rate_limit(exc):
+                            raise
+                        time.sleep(delay)
+            return send_once()
+
+        def send_once() -> dict[str, Any]:
             return _request_dhan_json(
                 f"{DHAN_API}{path}",
                 method=method,
@@ -1883,26 +1931,126 @@ def _list_session_previews(path: Path) -> list[dict[str, Any]]:
         ]
 
 
+AUTOMATION_EVENT_KEEP = 1000
+
+
+def _record_automation_event(
+    path: Path,
+    category: str,
+    action: str,
+    outcome: str,
+    message: str,
+    *,
+    session_date: str = "",
+    option_type: str = "",
+    trigger: str = "automatic",
+    now: datetime | None = None,
+) -> None:
+    """Appends one row to the Strategy rules history. History must never break the action."""
+    stamp = (now or datetime.now(IST)).astimezone(IST).isoformat(timespec="seconds")
+    try:
+        with connect_db(path) as db:
+            if outcome == "failed":
+                # A retry that fails the same way every few seconds is one entry, not hundreds.
+                last = db.execute(
+                    """
+                    SELECT outcome, message, created_at FROM automation_events
+                    WHERE category = ? AND action = ? AND session_date = ? AND option_type = ?
+                    ORDER BY event_id DESC LIMIT 1
+                    """,
+                    (category, action, session_date, option_type),
+                ).fetchone()
+                if (
+                    last and last["outcome"] == "failed" and last["message"] == message
+                    and last["created_at"][:10] == stamp[:10]
+                ):
+                    return
+            db.execute(
+                """
+                INSERT INTO automation_events
+                    (category, action, session_date, option_type, outcome, trigger,
+                     message, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (category, action, session_date, option_type, outcome, trigger, message, stamp),
+            )
+            db.execute(
+                "DELETE FROM automation_events WHERE event_id <= "
+                "(SELECT MAX(event_id) FROM automation_events) - ?",
+                (AUTOMATION_EVENT_KEEP,),
+            )
+    except sqlite3.Error as exc:
+        _console_log(f"Could not record automation history: {exc}")
+
+
+def _automation_history_payload(db: sqlite3.Connection, limit: int = 100) -> dict[str, Any]:
+    return {
+        category: [
+            dict(row)
+            for row in db.execute(
+                """
+                SELECT event_id, action, session_date, option_type, outcome, trigger,
+                       message, created_at
+                FROM automation_events WHERE category = ?
+                ORDER BY event_id DESC LIMIT ?
+                """,
+                (category, limit),
+            )
+        ]
+        for category in ("cutoff", "gap")
+    }
+
+
 def create_next_trade_session(
-    path: Path = DB_PATH, now: datetime | None = None
+    path: Path = DB_PATH,
+    now: datetime | None = None,
+    *,
+    trigger: str = "manual",
 ) -> dict[str, Any]:
     if not SESSION_LOCK.acquire(blocking=False):
         raise RequestError("A Dhan session refresh is already running.")
     try:
-        result = _create_next_trade_session(path, now)
+        try:
+            result = _create_next_trade_session(path, now)
+        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            if trigger == "automatic":
+                _record_automation_event(
+                    path, "cutoff", "session_generated", "failed", str(exc)[:300],
+                    trigger=trigger, now=now,
+                )
+            raise
         if result.get("status") == "preview":
             key = _session_state_key(path, result["session_date"])
             with SESSION_PREVIEW_LOCK:
                 SESSION_PREVIEWS[key] = copy.deepcopy(result)
                 SESSION_LAST_ERROR.pop(key, None)
+            _record_automation_event(
+                path, "cutoff", "session_generated", "success",
+                f"Generated the preview using market data through {result['data_as_of']} "
+                f"with {result.get('quotes_saved', 0)} option quotes.",
+                session_date=result["session_date"], trigger=trigger, now=now,
+            )
+            current = (now or datetime.now(IST)).astimezone(IST)
+            with connect_db(path) as db:
+                open_holdings = db.execute(
+                    "SELECT COUNT(*) FROM market_entries WHERE outcome = 'open'"
+                ).fetchone()[0]
             try:
-                warning = _recalculate_open_holding_stops(
-                    path, (now or datetime.now(IST)).astimezone(IST)
-                )
+                warning = _recalculate_open_holding_stops(path, current)
             except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
                 warning = str(exc)
             if warning:
                 result["holding_stop_warning"] = warning
+            recalculation = (
+                ("failed", f"Recalculation needs attention: {warning}"[:300]) if warning
+                else ("success", f"Recalculated min(TSL, stop loss) for {open_holdings} open holding(s).")
+                if open_holdings
+                else ("skipped", "There were no open holdings to recalculate.")
+            )
+            _record_automation_event(
+                path, "cutoff", "holdings_recalculated", *recalculation,
+                session_date=result["session_date"], trigger=trigger, now=now,
+            )
         return result
     finally:
         SESSION_LOCK.release()
@@ -2114,7 +2262,10 @@ def _create_next_trade_session(
 
 
 def save_next_trade_session(
-    path: Path = DB_PATH, session_date: str | None = None
+    path: Path = DB_PATH,
+    session_date: str | None = None,
+    *,
+    trigger: str = "manual",
 ) -> dict[str, Any]:
     if not session_date:
         raise RequestError("Choose a generated session to save.")
@@ -2209,6 +2360,11 @@ def save_next_trade_session(
             SESSION_PREVIEWS.pop(key, None)
             SESSION_LAST_ERROR.pop(key, None)
         _record_session_lot_sizes(path, preview["session_date"])
+        _record_automation_event(
+            path, "cutoff", "session_saved", "success",
+            f"Saved the session with {preview['quotes_saved']} option quotes.",
+            session_date=preview["session_date"], trigger=trigger,
+        )
         return {
             "session_date": preview["session_date"],
             "data_as_of": preview["data_as_of"],
@@ -2689,7 +2845,10 @@ def _dhan_intraday_bars(
 
 
 GAP_SCENARIO_LOCK = threading.Lock()
-GAP_SCENARIO_RETRY_SECONDS = 60
+GAP_SCENARIO_RETRY_SECONDS = 15
+GAP_SCHEDULER_SECONDS = 5
+# Completed 09:15-09:30 option windows never change, so a retry reuses what it already fetched.
+GAP_OPTION_WINDOWS: dict[tuple[str, str, str], dict[str, Any]] = {}
 GAP_SCENARIO_FINAL_STATUSES = {
     "not_triggered", "triggered", "unavailable", "no_normal_setup"
 }
@@ -2803,6 +2962,36 @@ def _calculate_gap_setup(
     return None, strikes
 
 
+def _history_contract_label(contract: dict[str, Any], side: str) -> str:
+    expiry = date.fromisoformat(contract["expiry"]).strftime("%d %b").upper()
+    return f"NIFTY {expiry} {float(contract['strike']):,.0f} {side}"
+
+
+def _gap_event_message(side: str, result: dict[str, Any], due: datetime_time) -> str:
+    prefix = f"Due {due:%H:%M}. "
+    normal = result.get("normal_contract")
+    if result["status"] == "no_normal_setup":
+        return prefix + "There was no normal setup to compare with the 09:15–09:30 window."
+    label = _history_contract_label(normal, side)
+    low = result["option_window"]["low"]
+    floor = result["entry_floor"]
+    planned = result["normal_entry"]
+    if result["status"] == "not_triggered":
+        return (
+            prefix + f"{label}: 15-minute low {low:g} stayed at or above the floored entry "
+            f"{floor} (planned {planned:g}); the normal setup stays active."
+        )
+    broke = f"{label}: 15-minute low {low:g} broke the floored entry {floor} (planned {planned:g}). "
+    recommendation = result.get("recommendation")
+    if recommendation is None:
+        return prefix + broke + "No 15-minute quote met the premium and OI rules, so this side is disabled."
+    levels = recommendation["levels"]
+    return prefix + broke + (
+        f"Regenerated {_history_contract_label(recommendation, side)}: entry {levels['entry']:.2f}, "
+        f"target {levels['target']:.2f}, stop loss {levels['stop_loss']:.2f}."
+    )
+
+
 def _refresh_gap_scenarios(
     path: Path = DB_PATH, now: datetime | None = None
 ) -> None:
@@ -2892,7 +3081,25 @@ def _refresh_gap_scenarios(
             ),
         }
 
-        option_windows: dict[str, dict[str, Any] | None] = {}
+        option_windows: dict[str, dict[str, Any] | None] = {
+            key[2]: window
+            for key, window in GAP_OPTION_WINDOWS.items()
+            if key[:2] == (str(path), session_date)
+        }
+
+        def fetch_option_window(security_id: str) -> dict[str, Any] | None:
+            option_bars = _dhan_intraday_option_bars(
+                api,
+                security_id,
+                current.date(),
+                current.date(),
+                end_time=current,
+            ).get(current.date(), [])
+            window = _first_15m_extremes(option_bars)
+            if window is not None and _gap_window_is_complete(option_bars):
+                GAP_OPTION_WINDOWS[(str(path), session_date, security_id)] = window
+            return window
+
         trigger_results: dict[str, dict[str, Any]] = {}
         triggered_sides: list[str] = []
         for option_type in ("PUT", "CALL"):
@@ -2912,14 +3119,7 @@ def _refresh_gap_scenarios(
                 )
             security_id = str(raw_security_id)
             if security_id not in option_windows:
-                option_bars = _dhan_intraday_option_bars(
-                    api,
-                    security_id,
-                    current.date(),
-                    current.date(),
-                    end_time=current,
-                ).get(current.date(), [])
-                option_windows[str(security_id)] = _first_15m_extremes(option_bars)
+                option_windows[security_id] = fetch_option_window(security_id)
             option_window = option_windows[str(security_id)]
             if option_window is None:
                 raise DhanApiError(
@@ -3040,16 +3240,10 @@ def _refresh_gap_scenarios(
                             )
                             if last_contract_request and since_contract_request < 0.21:
                                 time.sleep(0.21 - since_contract_request)
-                            option_bars = _dhan_intraday_option_bars(
-                                api,
-                                security_id,
-                                current.date(),
-                                current.date(),
-                                end_time=current,
-                            ).get(current.date(), [])
+                            option_windows[security_id] = window = fetch_option_window(
+                                security_id
+                            )
                             last_contract_request = time.monotonic()
-                            window = _first_15m_extremes(option_bars)
-                            option_windows[security_id] = window
                         gap_quotes[side].append({
                             "expiry": expiry,
                             "option_type": side,
@@ -3094,8 +3288,19 @@ def _refresh_gap_scenarios(
                         side,
                     ),
                 )
+        for side, result in trigger_results.items():
+            _record_automation_event(
+                path, "gap", "gap_check", result["status"],
+                _gap_event_message(side, result, gap_check_time),
+                session_date=session_date, option_type=side, now=current,
+            )
     except (DhanApiError, RequestError, sqlite3.Error, OSError, ValueError) as exc:
         message = str(exc)
+        _record_automation_event(
+            path, "gap", "gap_check", "failed",
+            f"Due {gap_check_time:%H:%M}. Will retry automatically: {message}"[:400],
+            session_date=current.date().isoformat(), now=current,
+        )
         try:
             with connect_db(path) as db:
                 _ensure_gap_scenario_rows(db, current.date().isoformat(), current)
@@ -6931,6 +7136,11 @@ def _session_scheduler_tick(
     session_date = trade_date.isoformat()
     if _get_session_preview(path, session_date) is None:
         if not _dhan_token_is_valid(credentials, current):
+            _record_automation_event(
+                path, "cutoff", "session_generated", "failed",
+                "Waiting for a valid Dhan token; the session will be generated once Dhan is authorised.",
+                session_date=session_date, now=current,
+            )
             return
         key = _session_state_key(path, session_date)
         with SESSION_PREVIEW_LOCK:
@@ -6939,7 +7149,7 @@ def _session_scheduler_tick(
                 return
             SESSION_LAST_ATTEMPT[key] = current
         try:
-            result = create_next_trade_session(path, current)
+            result = create_next_trade_session(path, current, trigger="automatic")
         except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
             with SESSION_PREVIEW_LOCK:
                 SESSION_LAST_ERROR[key] = str(exc)[:500]
@@ -6956,8 +7166,36 @@ def _session_scheduler_tick(
                 f"Open holding TSL refresh needs attention: {result['holding_stop_warning']}"
             )
     if strategy["auto_save_session"] and _get_session_preview(path, session_date) is not None:
-        saved = save_next_trade_session(path, session_date)
+        try:
+            saved = save_next_trade_session(path, session_date, trigger="automatic")
+        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            _record_automation_event(
+                path, "cutoff", "session_saved", "failed", str(exc)[:300],
+                session_date=session_date, now=current,
+            )
+            raise
         _console_log(f"Automatically saved the Dhan session for {saved['session_date']}.")
+
+
+def _gap_scheduler(stop_event: threading.Event) -> None:
+    """Runs the first-15-minute gap check on its own short cadence.
+
+    It must not share the session scheduler's thread: that one refreshes the license over
+    the network and sleeps 30 seconds between passes, which delayed the check past the
+    configured time. The license state is read from the session scheduler's cache.
+    """
+    last_logged = ""
+    while not stop_event.is_set():
+        if _license_snapshot()["active"]:
+            try:
+                _refresh_gap_scenarios()
+                last_logged = ""
+            except Exception as exc:  # the check must keep retrying until it succeeds
+                message = f"Gap check: {exc}"
+                if message != last_logged:
+                    last_logged = message
+                    _console_log(message)
+        stop_event.wait(GAP_SCHEDULER_SECONDS)
 
 
 def _session_scheduler(stop_event: threading.Event) -> None:
@@ -7629,6 +7867,13 @@ class AppHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_GATEWAY,
                     {"error": f"External data request failed: {exc}"},
                 )
+            return
+        if parsed.path == "/api/automation-history":
+            try:
+                with connect_db() as db:
+                    self._send_json(HTTPStatus.OK, _automation_history_payload(db))
+            except sqlite3.Error as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
             return
         if parsed.path == "/api/dhan-orders":
             try:
@@ -8872,6 +9117,12 @@ def main() -> int:
     )
     live_monitor.start()
     session_scheduler.start()
+    threading.Thread(
+        target=_gap_scheduler,
+        args=(stop_scheduler,),
+        name="gap-check-scheduler",
+        daemon=True,
+    ).start()
     holiday_scheduler.start()
     token_scheduler.start()
     if sys.stdout is not None:

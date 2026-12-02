@@ -2033,12 +2033,12 @@ class StrategyTests(unittest.TestCase):
             with app.connect_db(self.db_path) as db:
                 app.update_strategy_settings(db, settings)
 
-            def fake_create(path, now=None):
-                created.append(now)
+            def fake_create(path, now=None, trigger=None):
+                created.append((now, trigger))
                 app.SESSION_PREVIEWS[app._session_state_key(path, "2026-11-26")] = {"session_date": "2026-11-26"}
                 return {"session_date": "2026-11-26", "data_as_of": "2026-11-25"}
 
-            def fake_save(path, session_date=None):
+            def fake_save(path, session_date=None, trigger=None):
                 saved.append(session_date)
                 return {"session_date": session_date}
 
@@ -3373,6 +3373,135 @@ class StrategyTests(unittest.TestCase):
                 }
             )
 
+    def test_dhan_market_data_retries_rate_limits_but_orders_do_not(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
+        client = app.DhanApi(
+            {"client_id": "1234567890", "access_token": "token", "access_token_expiry": expiry}
+        )
+        limited = app.DhanApiError(
+            "Dhan POST /charts/intraday failed with HTTP 429: DH-904: Too many requests"
+        )
+        with patch.object(app.time, "sleep") as sleep, patch.object(
+            app, "_request_dhan_json", side_effect=[limited, limited, {"timestamp": []}]
+        ) as request:
+            self.assertEqual(client.post("/charts/intraday", {}), {"timestamp": []})
+        self.assertEqual(request.call_count, 3)
+        self.assertIn(app.DHAN_RATE_LIMIT_BACKOFF[0], [call.args[0] for call in sleep.call_args_list])
+        with patch.object(app.time, "sleep"), patch.object(
+            app, "_request_dhan_json", side_effect=[limited] * 4
+        ) as request:
+            with self.assertRaisesRegex(app.DhanApiError, "DH-904"):
+                client.post("/charts/intraday", {})
+        self.assertEqual(request.call_count, len(app.DHAN_RATE_LIMIT_BACKOFF) + 1)
+        with patch.object(app.time, "sleep"), patch.object(
+            app, "_request_dhan_json", side_effect=[limited]
+        ) as request:
+            with self.assertRaisesRegex(app.DhanApiError, "DH-904"):
+                client.post("/super/orders", {})
+        self.assertEqual(request.call_count, 1)
+
+    def test_gap_check_keeps_fetched_option_windows_when_a_later_call_is_rate_limited(self) -> None:
+        app.GAP_OPTION_WINDOWS.clear()
+        self.addCleanup(app.GAP_OPTION_WINDOWS.clear)
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO trade_sessions (session_date, data_as_of, created_at, status, error_message, expiries_json)"
+                " VALUES ('2026-12-02', '2026-12-01', 'x', 'complete', '', '[\"2026-12-08\"]')"
+            )
+        now = datetime(2026, 12, 2, 9, 40, tzinfo=app.IST)
+
+        def window_bars(low: float) -> dict:
+            candles = []
+            for minute in range(15, 30):
+                stamp = datetime(2026, 12, 2, 9, minute, tzinfo=app.IST)
+                candles.append({
+                    "time": stamp.isoformat(), "timestamp": int(stamp.timestamp()),
+                    "open": low, "high": low + 5, "low": low, "close": low, "volume": 1,
+                })
+            return {now.date(): candles}
+
+        def recommendation(security_id: str) -> dict:
+            return {
+                "security_id": security_id, "expiry": "2026-12-08", "strike": 25700.0,
+                "levels": {"entry": 100.0},
+            }
+
+        limited = {"CALL-ID": True}
+
+        def option_bars(api, security_id, *args, **kwargs):
+            if limited.get(security_id):
+                raise app.DhanApiError("Dhan POST /charts/intraday failed with HTTP 429: DH-904")
+            return window_bars(150.0)
+
+        dashboard = {
+            "recommendations": {"PUT": recommendation("PUT-ID"), "CALL": recommendation("CALL-ID")},
+            "expiries": ["2026-12-08"],
+        }
+        with patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "x"}), \
+                patch.object(app, "DhanApi"), patch.object(app, "_load_profile"), \
+                patch.object(app, "_build_dashboard", return_value=dashboard), \
+                patch.object(app, "_dhan_intraday_bars", return_value=window_bars(25800.0)), \
+                patch.object(app, "_dhan_intraday_option_bars", side_effect=option_bars) as fetch:
+            app._refresh_gap_scenarios(self.db_path, now)
+            self.assertEqual(fetch.call_count, 2)
+            limited.clear()
+            app._refresh_gap_scenarios(self.db_path, now + timedelta(minutes=2))
+        self.assertEqual(fetch.call_count, 3)
+        with app.connect_db(self.db_path) as db:
+            statuses = {
+                row["option_type"]: row["status"]
+                for row in db.execute("SELECT option_type, status FROM session_gap_scenarios")
+            }
+        self.assertEqual(statuses, {"PUT": "not_triggered", "CALL": "not_triggered"})
+        with app.connect_db(self.db_path) as db:
+            gap_history = app._automation_history_payload(db)["gap"]
+        self.assertEqual(
+            sorted((event["option_type"], event["outcome"]) for event in gap_history),
+            [("", "failed"), ("CALL", "not_triggered"), ("PUT", "not_triggered")],
+        )
+        self.assertTrue(all(event["message"].startswith("Due 09:31.") for event in gap_history))
+
+    def test_gap_scheduler_keeps_running_the_check_after_an_unexpected_error(self) -> None:
+        stop = MagicMock()
+        stop.is_set.side_effect = [False, False, True]
+        calls = []
+
+        def refresh() -> None:
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyError("unexpected")
+
+        with patch.object(app, "_refresh_gap_scenarios", side_effect=refresh), \
+                patch.object(app, "_license_snapshot", return_value={"active": True}), \
+                patch.object(app, "_console_log"):
+            app._gap_scheduler(stop)
+        self.assertEqual(len(calls), 2)
+        stop.wait.assert_called_with(app.GAP_SCHEDULER_SECONDS)
+
+    def test_gap_history_describes_a_trigger_and_collapses_repeated_failures(self) -> None:
+        result = {
+            "status": "triggered",
+            "normal_entry": 210.87,
+            "entry_floor": 210,
+            "normal_contract": {"expiry": "2026-12-08", "strike": 25750.0},
+            "option_window": {"low": 178.2},
+            "recommendation": {
+                "expiry": "2026-12-08", "strike": 25650.0,
+                "levels": {"entry": 202.5, "target": 50.625, "stop_loss": 287.485},
+            },
+        }
+        message = app._gap_event_message("CALL", result, datetime_time(9, 31))
+        self.assertIn("NIFTY 08 DEC 25,750 CALL", message)
+        self.assertIn("broke the floored entry 210", message)
+        self.assertIn("Regenerated NIFTY 08 DEC 25,650 CALL: entry 202.50", message)
+        for _ in range(3):
+            app._record_automation_event(
+                self.db_path, "gap", "gap_check", "failed", "HTTP 429",
+                session_date="2026-12-02", now=datetime(2026, 12, 2, 9, 32, tzinfo=app.IST),
+            )
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(len(app._automation_history_payload(db)["gap"]), 1)
+
     def test_dhan_api_renews_and_retries_once_after_invalid_token(self) -> None:
         expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
         client = app.DhanApi(
@@ -4286,6 +4415,16 @@ class StrategyTests(unittest.TestCase):
         repeated_save = app.save_next_trade_session(self.db_path, "2026-11-20")
         self.assertTrue(repeated_save["already_exists"])
         self.assertEqual(repeated_save["status"], "complete")
+        with app.connect_db(self.db_path) as db:
+            cutoff_history = app._automation_history_payload(db)["cutoff"]
+        self.assertEqual(
+            [(event["action"], event["outcome"], event["trigger"]) for event in reversed(cutoff_history)],
+            [
+                ("session_generated", "success", "manual"),
+                ("holdings_recalculated", "skipped", "manual"),
+                ("session_saved", "success", "manual"),
+            ],
+        )
 
     def test_missing_latest_nifty_candle_reports_latest_data_and_saves_no_partial_session(self) -> None:
         def epoch(day: int) -> int:

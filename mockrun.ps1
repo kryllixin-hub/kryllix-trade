@@ -136,6 +136,22 @@ function Handle-MockApi {
         Send-MockJson $Context 200 $Fixture.strategy_settings
         return
     }
+    if ($Path -eq "/api/automation-history" -and $Method -eq "GET") {
+        $History = @{
+            cutoff = @(
+                @{ event_id = 3; action = "holdings_recalculated"; session_date = "2026-12-02"; option_type = ""; outcome = "success"; trigger = "automatic"; message = "Recalculated min(TSL, stop loss) for 2 open holding(s)."; created_at = "2026-12-01T16:30:41+05:30" },
+                @{ event_id = 2; action = "session_saved"; session_date = "2026-12-02"; option_type = ""; outcome = "success"; trigger = "automatic"; message = "Saved the session with 60 option quotes."; created_at = "2026-12-01T16:30:33+05:30" },
+                @{ event_id = 1; action = "session_generated"; session_date = "2026-12-02"; option_type = ""; outcome = "success"; trigger = "automatic"; message = "Generated the preview using market data through 2026-12-01 with 60 option quotes."; created_at = "2026-12-01T16:30:12+05:30" }
+            )
+            gap = @(
+                @{ event_id = 6; action = "gap_check"; session_date = "2026-12-02"; option_type = "PUT"; outcome = "not_triggered"; trigger = "automatic"; message = "Due 09:31. NIFTY 08 DEC 26,150 PUT: 15-minute low 472.55 stayed at or above the floored entry 220 (planned 220.5); the normal setup stays active."; created_at = "2026-12-02T09:31:38+05:30" },
+                @{ event_id = 5; action = "gap_check"; session_date = "2026-12-02"; option_type = "CALL"; outcome = "triggered"; trigger = "automatic"; message = "Due 09:31. NIFTY 08 DEC 25,750 CALL: 15-minute low 178.2 broke the floored entry 210 (planned 210.87). Regenerated NIFTY 08 DEC 25,650 CALL: entry 202.50, target 50.62, stop loss 287.49."; created_at = "2026-12-02T09:31:38+05:30" },
+                @{ event_id = 4; action = "gap_check"; session_date = "2026-12-02"; option_type = ""; outcome = "failed"; trigger = "automatic"; message = "Due 09:31. Will retry automatically: Dhan POST /charts/intraday failed with HTTP 429: DH-904"; created_at = "2026-12-02T09:31:22+05:30" }
+            )
+        }
+        Send-MockJson $Context 200 $History
+        return
+    }
     if ($Path -eq "/api/dhan-orders" -and $Method -eq "GET") {
         Send-MockJson $Context 200 $Fixture.dhan_orders
         return

@@ -77,6 +77,14 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   `dhan_api_calls` / `dhan_orders`. An entry is never retried automatically;
   failed modifications are retried up to 3 times. Dhan order APIs need a
   Trading API plan and, for your account, a whitelisted static IP.
+- **Automation history.** **Strategy rules** keeps two audit trails in
+  `automation_events` (last 1,000 rows). **Daily cutoff history** records each
+  session generation, each session save and each holdings min(TSL, stop loss)
+  recalculation, marked Automatic or Manual, with Done / Failed / Skipped.
+  **First-15-minute gap regeneration history** records every gap check with the
+  time it actually ran, the 09:15–09:30 low against the floored entry, and the
+  regenerated contract, entry, target and stop loss when it triggered. A failure
+  that repeats with the same message on the same day is recorded once.
 - The Dashboard lists every strategy with normal two-day and first-15-minute
   gap-in setup scenarios, plus Dhan, session, live-monitor and license status.
 - **Market & Holdings.** Two live TradingView charts (PUT and CALL) for today's

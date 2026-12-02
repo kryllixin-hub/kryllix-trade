@@ -322,7 +322,10 @@ function showView(view) {
     refreshHoldings();
     refitCharts();
   }
-  if (view === "rules") refreshDhanCalls();
+  if (view === "rules") {
+    refreshDhanCalls();
+    refreshAutomationHistory().catch(() => {});
+  }
   if (view === "backtest") {
     loadBacktestAvailability().catch((error) => notify(error.message, "error"));
     refreshLiveTest().catch((error) => notify(error.message, "error"));
@@ -668,6 +671,57 @@ async function refreshDhanCalls() {
   setHtml("#dhan-calls-body", calls.length
     ? calls.map(dhanCallRow).join("")
     : '<tr><td colspan="6"><p class="empty-state compact">No Dhan order calls yet. Recalculated stop updates are off by default; order placement and gap actions remain locked.</p></td></tr>');
+}
+
+const CUTOFF_EVENTS = {
+  session_generated: "Session generated",
+  session_saved: "Session saved",
+  holdings_recalculated: "Holdings min(TSL, SL)",
+};
+const HISTORY_RESULTS = {
+  success: ["Done", "win"],
+  failed: ["Failed", "loss"],
+  skipped: ["Skipped", "idle"],
+  triggered: ["Triggered", "gap"],
+  not_triggered: ["Not triggered", "idle"],
+  unavailable: ["Triggered · no setup", "loss"],
+  no_normal_setup: ["No normal setup", "idle"],
+};
+
+function historyResult(outcome) {
+  const [label, tone] = HISTORY_RESULTS[outcome] || [outcome, "idle"];
+  return `<span class="outcome-badge ${tone}">${h(label)}</span>`;
+}
+
+function cutoffHistoryRow(event) {
+  return `<tr>
+    <td>${h(stampLabel(event.created_at))}</td>
+    <td>${h(CUTOFF_EVENTS[event.action] || event.action)}</td>
+    <td>${event.session_date ? h(dateLabel(event.session_date, SHORT_DATE)) : "—"}</td>
+    <td>${event.trigger === "automatic" ? "Automatic" : "Manual"}</td>
+    <td>${historyResult(event.outcome)}</td>
+    <td class="wrap-cell">${h(event.message)}</td>
+  </tr>`;
+}
+
+function gapHistoryRow(event) {
+  return `<tr>
+    <td>${h(stampLabel(event.created_at))}</td>
+    <td>${event.session_date ? h(dateLabel(event.session_date, SHORT_DATE)) : "—"}</td>
+    <td>${h(event.option_type || "Both")}</td>
+    <td>${historyResult(event.outcome)}</td>
+    <td class="wrap-cell">${h(event.message)}</td>
+  </tr>`;
+}
+
+async function refreshAutomationHistory() {
+  const history = await request("/api/automation-history");
+  setHtml("#cutoff-history-body", history.cutoff.length
+    ? history.cutoff.map(cutoffHistoryRow).join("")
+    : '<tr><td colspan="6"><p class="empty-state compact">No cutoff runs recorded yet. Generation, saving and holdings recalculation appear here.</p></td></tr>');
+  setHtml("#gap-history-body", history.gap.length
+    ? history.gap.map(gapHistoryRow).join("")
+    : '<tr><td colspan="5"><p class="empty-state compact">No gap checks recorded yet. Each check appears here after the gap regeneration time.</p></td></tr>');
 }
 
 /* ───────── Charts ───────── */
@@ -1971,7 +2025,7 @@ function renderChainSide(optionType, data) {
     }).join("");
     return `<tr><td><strong>${amount(row.strike)}</strong></td><td>${amount(row.target_premium)}</td>${cells}</tr>`;
   }).join("");
-  el.innerHTML = `${head}${body}</tbody></table>${gapChainMarkup(optionType, data)}`;
+  el.innerHTML = `<div class="table-wrap">${head}${body}</tbody></table></div>${gapChainMarkup(optionType, data)}`;
 }
 
 function gapChainMarkup(optionType, data) {
@@ -2385,6 +2439,7 @@ document.querySelector("#holiday-source-form").addEventListener("submit", async 
 window.setInterval(() => {
   if (!document.hidden && document.querySelector("#view-rules").classList.contains("active")) {
     refreshDhanCalls().catch(() => {});
+    refreshAutomationHistory().catch(() => {});
   }
 }, 15000);
 document.querySelector("#entry-start-form").addEventListener("submit", async (event) => {
@@ -2571,6 +2626,16 @@ document.querySelector(".main-area").addEventListener("click", () => {
   document.querySelector("#menu-toggle").setAttribute("aria-expanded", "false");
 });
 let wasBuilding = false;
+// Today's gap check can finish (or recover from a Dhan error) after the page loaded.
+function gapCheckIsOpen(data) {
+  const sessionDate = data?.trade_session?.session_date;
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  const nowIst = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour12: false });
+  if (!sessionDate || sessionDate !== today || nowIst < "09:15:00" || nowIst > "15:30:00") return false;
+  return Object.values(data.gap_scenarios || {}).some(
+    (scenario) => ["not_recorded", "pending", "failed"].includes(scenario.status)
+  );
+}
 window.setInterval(async () => {
   if (!state.license?.active || document.hidden) return;
   try {
@@ -2595,6 +2660,8 @@ window.setInterval(async () => {
     if (session
       && document.querySelector("#session-date").value === session.session_date
       && dashboardSession?.status !== session.status) {
+      await refreshDashboard();
+    } else if (gapCheckIsOpen(state.dashboard) && !document.hidden) {
       await refreshDashboard();
     }
   } catch (error) { notify(error.message, "error"); }

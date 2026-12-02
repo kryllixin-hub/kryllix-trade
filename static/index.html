@@ -329,8 +329,8 @@
           <div class="page-heading"><div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-grid"/></svg></span><div><div class="eyebrow">DHAN OPTION DATA</div><h1>Option chain</h1><p>Session snapshots import option premiums, daily ranges, and open interest automatically from Dhan.</p></div></div></div>
           <div class="section-heading compact-heading"><div><div class="eyebrow">RULE 04 · STRIKES × EXPIRIES</div><h2>Candidate matrix</h2></div><span class="subtle">A match needs a complete two-day low above target and minimum OI</span></div>
           <div class="chain-grid">
-            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon mint">P</span><div><h2>Put sell candidates</h2><p>Strike ladder below the buffered high.</p></div></div></div><div id="put-table" class="table-wrap"></div></article>
-            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon blue">C</span><div><h2>Call sell candidates</h2><p>Strike ladder above the buffered low.</p></div></div></div><div id="call-table" class="table-wrap"></div></article>
+            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon mint">P</span><div><h2>Put sell candidates</h2><p>Strike ladder below the buffered high.</p></div></div></div><div id="put-table"></div></article>
+            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon blue">C</span><div><h2>Call sell candidates</h2><p>Strike ladder above the buffered low.</p></div></div></div><div id="call-table"></div></article>
           </div>
           <article class="panel table-panel">
             <div class="panel-heading"><div><div><h2>Imported quotes</h2><p>Latest option observations fetched from Dhan.</p></div></div><span class="count-badge" id="quote-count">0 quotes</span></div>
@@ -354,6 +354,8 @@
               <label class="switch-row"><input type="checkbox" id="auto-generate-session" name="auto_generate_session"><span class="switch"></span><span><strong>Generate the session automatically</strong><small>Once the cutoff passes. If the app was off or offline then, it generates as soon as it is running and Dhan is connected.</small></span></label>
               <label class="switch-row"><input type="checkbox" id="auto-save-session" name="auto_save_session"><span class="switch"></span><span><strong>Save the generated session automatically</strong><small>Off: the preview waits for you to choose Confirm &amp; save in Overview.</small></span></label>
             </form>
+            <div class="panel-heading compact"><div><div><h2>Daily cutoff history</h2><p>When the session was generated and saved, and when open holdings had min(TSL, stop loss) recalculated. Automatic runs happen at or after the cutoff.</p></div></div></div>
+            <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Time</th><th>Event</th><th>Session</th><th>Run</th><th>Result</th><th>Details</th></tr></thead><tbody id="cutoff-history-body"></tbody></table></div>
           </article>
           <article class="panel">
             <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>Start times</h2><p>When entries are taken and when each Dhan order action runs. All times are IST.</p></div></div></div>
@@ -377,6 +379,10 @@
               </div>
               <p class="form-help">Defaults: entry 09:30, gap regeneration 09:31, recalculated minimum 09:16, holding gap-up / gap-down 09:31. Entries require price to cross the entry level after the entry start time; if price is already above the level, no entry is assumed until it crosses back through. The entry start time applies to the Backtest, the Live test, desktop alerts and Make entry. A regenerated setup can only fill from 09:30. Gap regeneration and the holding gap action cannot start before 09:30 because the 09:15–09:30 window must be complete. The recalculated TSL itself is computed when the session is created at the cutoff; the Dhan call applies min(TSL, current stop loss) at its time and never widens a stop.</p>
             </form>
+            <div class="order-automation">
+              <div class="panel-heading compact"><div><div><h2>First-15-minute gap regeneration history</h2><p>Every gap check: the 09:15–09:30 low compared with the floored entry, and the regenerated setup when it triggered. The time shown is when the check actually ran.</p></div></div></div>
+              <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Time</th><th>Session</th><th>Side</th><th>Result</th><th>Details</th></tr></thead><tbody id="gap-history-body"></tbody></table></div>
+            </div>
             <div class="order-automation">
               <label class="switch-row is-locked"><input type="checkbox" id="make-entry-toggle" disabled><span class="switch"></span><span><strong>Make Entry</strong><small>Disabled (off). Will call the Dhan API at the entry start time to place each saved setup as a SELL super order. With First-15-minute gap regeneration on, a side whose gap trigger fired is aborted here. This switch cannot be changed yet.</small></span></label>
               <label class="switch-row is-locked"><input type="checkbox" id="gap-regeneration-toggle" disabled><span class="switch"></span><span><strong>First-15-minute gap regeneration</strong><small>Disabled (off). For fresh entries only, not holdings. When a side's 09:15–09:30 low breaks its floored entry, the normal Make entry call is aborted for that side and the regenerated entry, target and stop loss are sent to Dhan as one SELL super order at the gap regeneration time. This switch cannot be changed yet.</small></span></label>
@@ -667,6 +673,7 @@
               <li>The NIFTY chip uses a live value during market hours and the latest market-close value otherwise; its change is relative to the previous close.</li>
               <li>Times are IST. If exact contract history is missing, the app reports the gap rather than estimating with a different contract/date. Displayed prices may be formatted to two decimal places.</li>
               <li>Dhan order automation switches (Make Entry, First-15-minute gap regeneration, Set Holding Gap-up and Gap-down, and Set recalculated minimum TSL/SL) are locked off in this build. Each call runs only from its own configured time under Strategy rules → Start times and only while the market is open. Backtest and Live Test are paper simulations and do not place orders.</li>
+                            <li>Strategy rules keeps an audit trail. Daily cutoff history lists each session generation, session save and holdings min(TSL, stop loss) recalculation as Automatic or Manual. First-15-minute gap regeneration history lists every gap check with the time it ran, the 09:15–09:30 low against the floored entry, and the regenerated setup when it triggered. Repeated identical failures on one day appear once.</li>
             </ul>
             <h3 class="docs-subheading">Where to verify each part</h3>
             <div class="table-wrap docs-table-wrap">
