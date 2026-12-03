@@ -442,8 +442,15 @@ apply its reputation checks. This project does not bypass those protections.
   minimum. The earliest expiry with a qualifying quote wins.
 - Gap entry uses the selected contract's 15-minute low and the configured entry
   discount; target and MSL use the same percentages as the normal setup. Gap
-  TSL uses the selected contract's 15-minute high plus the configured trailing
-  percentage. If a triggered side has no qualifying replacement, that side is
+  TSL uses the newly selected contract's own saved two-day highest high (2DHH)
+  plus the configured trailing percentage (default 10%), not the original
+  contract's high or the 15-minute high. Missing two-day data is fetched for that
+  same contract through the session's data-as-of date; an incomplete response
+  fails the check explicitly so it can retry without using a substitute high.
+  For example, 2DHH 530.25 gives TSL 583.28; stop loss is min(MSL, TSL).
+  Existing saved gap levels are corrected on startup, preserving contract,
+  entry and target, and affected holdings are replayed with the corrected stops.
+  If a triggered side has no qualifying replacement, that side is
   unavailable to Holdings and tests; normal values remain for comparison only.
 - A regenerated setup can only fill from 09:30 onward in Holdings, Backtest,
   Live Test, and Make entry, even when the configured entry start is earlier,

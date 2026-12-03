@@ -1954,6 +1954,7 @@ function gapScenarioMarkup(optionType, data) {
     <div class="gap-stats">
       <span>15m low <b>${amount(recommendation.low_15m)}</b></span>
       <span>15m high <b>${amount(recommendation.high_15m)}</b></span>
+      <span>2DHH <b>${amount(recommendation.two_day_high)}</b></span>
       <span>Entry <b>${amount(levels.entry)}</b></span>
       <span>Target <b>${amount(levels.target)}</b></span>
       <span>Stop <b>${amount(levels.stop_loss)}</b></span>

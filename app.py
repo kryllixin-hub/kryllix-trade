@@ -967,6 +967,7 @@ def initialize_db(path: Path = DB_PATH) -> None:
         db.execute("DELETE FROM holidays WHERE source = 'Workbook 2026'")
         db.execute("DELETE FROM settings WHERE key = 'seeded_workbook_holidays'")
         _repair_gap_windows_missing_open_candle(db)
+        _repair_gap_two_day_stops(db)
 
 
 GAP_OPEN_CANDLE_REPAIR_KEY = "gap_open_candle_repair_v2"
@@ -1033,6 +1034,37 @@ def _repair_gap_windows_missing_open_candle(
         "INSERT INTO settings (key, value) VALUES (?, ?)",
         (GAP_OPEN_CANDLE_REPAIR_KEY, json.dumps(stamp)),
     )
+
+
+def _repair_gap_two_day_stops(db: sqlite3.Connection) -> None:
+    for row in db.execute(
+        "SELECT session_date, option_type, result_json FROM session_gap_scenarios "
+        "WHERE status = 'triggered'"
+    ).fetchall():
+        result = json.loads(row["result_json"])
+        recommendation = result.get("recommendation")
+        if not recommendation or recommendation.get("tsl_basis") == "selected_contract_high_2d":
+            continue
+        high = _saved_gap_high(db, row["session_date"], recommendation)
+        if high is None:
+            db.execute(
+                "UPDATE session_gap_scenarios SET status = 'pending', error_message = ? "
+                "WHERE session_date = ? AND option_type = ?",
+                ("Rechecking gap TSL: the selected contract needs two-day high data.",
+                 row["session_date"], row["option_type"]),
+            )
+        else:
+            _set_gap_tsl(recommendation, high, _read_settings(db))
+            db.execute(
+                "UPDATE session_gap_scenarios SET result_json = ? "
+                "WHERE session_date = ? AND option_type = ?",
+                (json.dumps(result, separators=(",", ":")), row["session_date"], row["option_type"]),
+            )
+        for table in ("market_entries", "market_entry_tsl_history"):
+            db.execute(
+                f"DELETE FROM {table} WHERE session_date = ? AND option_type = ?",
+                (row["session_date"], row["option_type"]),
+            )
 
 
 def _read_settings(db: sqlite3.Connection) -> dict[str, Any]:
@@ -2993,7 +3025,7 @@ def _calculate_gap_setup(
                 **quote,
                 "premium": quote["low_15m"],
                 "target_premium": quote["strike"] * settings["premium_pct"] / 100,
-                "two_day_high": quote["high_15m"],
+                "two_day_high": quote.get("high_2d"),
                 "option_type": option_type,
             }
             for quote in candidates
@@ -3013,25 +3045,88 @@ def _calculate_gap_setup(
                 1 - settings["entry_discount_pct"] / 100
             )
             main_stop = entry * (1 + settings["main_stop_pct"] / 100)
-            high_15m = recommendation["high_15m"]
-            trailing_stop = (
-                high_15m * (1 + settings["trailing_stop_pct"] / 100)
-                if high_15m is not None
-                else None
-            )
-            stops = [
-                level for level in (main_stop, trailing_stop)
-                if level is not None
-            ]
             recommendation["levels"] = {
                 "entry": entry,
                 "target": entry * (1 - settings["target_pct"] / 100),
                 "main_stop": main_stop,
-                "trailing_stop": trailing_stop,
-                "stop_loss": min(stops),
+                "trailing_stop": None,
+                "stop_loss": main_stop,
             }
+            high_2d = recommendation["two_day_high"]
+            if high_2d is not None:
+                _set_gap_tsl(recommendation, high_2d, settings)
             return recommendation, strikes
     return None, strikes
+
+
+def _set_gap_tsl(
+    recommendation: dict[str, Any], high: float, settings: dict[str, Any]
+) -> None:
+    recommendation["high_2d"] = recommendation["two_day_high"] = high
+    recommendation["tsl_basis"] = "selected_contract_high_2d"
+    levels = recommendation["levels"]
+    levels["trailing_stop"] = high * (1 + settings["trailing_stop_pct"] / 100)
+    levels["stop_loss"] = min(levels["main_stop"], levels["trailing_stop"])
+
+
+def _saved_gap_high(
+    db: sqlite3.Connection, session_date: str, recommendation: dict[str, Any]
+) -> float | None:
+    quote = db.execute(
+        """
+        SELECT high_2d FROM session_option_quotes
+        WHERE session_date = ? AND expiry = ? AND option_type = ? AND strike = ?
+          AND security_id = ?
+        """,
+        (session_date, recommendation["expiry"], recommendation["option_type"],
+         recommendation["strike"], str(recommendation["security_id"])),
+    ).fetchone()
+    high = quote["high_2d"] if quote else None
+    return high if high is not None and math.isfinite(high) and high > 0 else None
+
+
+def _complete_gap_tsl(
+    path: Path, api: DhanApi, session_day: date,
+    recommendation: dict[str, Any], settings: dict[str, Any],
+) -> None:
+    if recommendation.get("tsl_basis") == "selected_contract_high_2d":
+        return
+    with connect_db(path) as db:
+        high = _saved_gap_high(db, session_day.isoformat(), recommendation)
+        session = db.execute(
+            "SELECT data_as_of FROM trade_sessions WHERE session_date = ?",
+            (session_day.isoformat(),),
+        ).fetchone()
+        holidays = {
+            date.fromisoformat(row["holiday_date"])
+            for row in db.execute("SELECT holiday_date FROM holidays")
+        }
+    if high is None:
+        if session is None:
+            raise RequestError("The gap setup has no saved session for its two-day reference.")
+        as_of = date.fromisoformat(session["data_as_of"])
+        previous = _previous_trading_day(as_of, holidays)
+        security_id = recommendation["security_id"]
+        candles = _dhan_daily_candles(
+            api, security_id=security_id, segment="NSE_FNO", instrument="OPTIDX",
+            start=previous, end=as_of,
+        )
+        for day in (previous, as_of):
+            if day not in candles:
+                time.sleep(0.21)
+                candles.update(_dhan_intraday_daily_candles(
+                    api, security_id=security_id, segment="NSE_FNO",
+                    instrument="OPTIDX", session_date=day,
+                ))
+        if any(day not in candles for day in (previous, as_of)):
+            raise DhanApiError(
+                f"The selected gap contract {security_id} is missing two-day high data "
+                f"for {previous} and {as_of}. The gap check will retry."
+            )
+        high = max(candles[day]["high"] for day in (previous, as_of))
+        if not math.isfinite(high) or high <= 0:
+            raise DhanApiError("Dhan returned an invalid selected-contract two-day high.")
+    _set_gap_tsl(recommendation, high, settings)
 
 
 def _history_contract_label(contract: dict[str, Any], side: str) -> str:
@@ -3360,6 +3455,8 @@ def _refresh_gap_scenarios(
                 recommendation, _ = _calculate_gap_setup(
                     side, reference, expiries, gap_quotes[side], settings
                 )
+                if recommendation is not None:
+                    _complete_gap_tsl(path, api, session_day, recommendation, settings)
                 gap_recommendations[side] = recommendation
                 trigger_results[side]["status"] = (
                     "triggered" if recommendation is not None else "unavailable"
@@ -3532,7 +3629,7 @@ def _replay_backtest_gap_scenarios(
                     for row in db.execute(
                         """
                         SELECT expiry, option_type, strike, security_id,
-                               open_interest, last_price
+                               open_interest, last_price, high_2d
                         FROM session_option_quotes
                         WHERE session_date = ?
                         """,
@@ -3694,6 +3791,7 @@ def _replay_backtest_gap_scenarios(
                         side, reference, [expiry], expiry_quotes, settings
                     )
                     if selected is not None:
+                        _complete_gap_tsl(path, api, session_day, selected, settings)
                         break
                 results[side]["status"] = (
                     "triggered" if selected is not None else "unavailable"

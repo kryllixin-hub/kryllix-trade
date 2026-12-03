@@ -2436,6 +2436,7 @@ class StrategyTests(unittest.TestCase):
                 "open_interest": 50000,
                 "low_15m": 241.05,
                 "high_15m": 423.95,
+                "high_2d": 530.25,
             },
             {
                 "expiry": "2026-12-08",
@@ -2467,7 +2468,8 @@ class StrategyTests(unittest.TestCase):
         self.assertAlmostEqual(recommendation["levels"]["entry"], 216.945)
         self.assertAlmostEqual(recommendation["levels"]["target"], 54.23625)
         self.assertAlmostEqual(recommendation["levels"]["main_stop"], 379.65375)
-        self.assertAlmostEqual(recommendation["levels"]["trailing_stop"], 466.345)
+        self.assertAlmostEqual(recommendation["two_day_high"], 530.25)
+        self.assertAlmostEqual(recommendation["levels"]["trailing_stop"], 583.275)
         self.assertAlmostEqual(recommendation["levels"]["stop_loss"], 379.65375)
         no_match, _ = app._calculate_gap_setup(
             "PUT",
@@ -2477,6 +2479,127 @@ class StrategyTests(unittest.TestCase):
             settings,
         )
         self.assertIsNone(no_match)
+
+    def test_gap_tsl_uses_selected_contract_high_and_repairs_saved_levels(self) -> None:
+        selected = {
+            "expiry": "2026-12-08", "option_type": "CALL", "strike": 25650,
+            "security_id": "42747", "high_15m": 261.35, "low_15m": 225,
+            "two_day_high": 261.35,
+            "levels": {"entry": 202.5, "target": 50.625, "main_stop": 354.375,
+                       "trailing_stop": 287.485, "stop_loss": 287.485},
+        }
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO trade_sessions VALUES "
+                "('2026-12-02', '2026-12-01', 'x', 'complete', '', '[]')"
+            )
+            for strike, security_id, high in ((25650, "42747", 530.25), (25750, "original", 900)):
+                db.execute(
+                    "INSERT INTO session_option_quotes "
+                    "(session_date, expiry, option_type, strike, security_id, high_2d, updated_at) "
+                    "VALUES ('2026-12-02', '2026-12-08', 'CALL', ?, ?, ?, 'x')",
+                    (strike, security_id, high),
+                )
+            db.execute(
+                "INSERT INTO session_gap_scenarios VALUES "
+                "('2026-12-02', 'CALL', 'triggered', ?, '', 'x')",
+                (json.dumps({"recommendation": selected}),),
+            )
+            db.execute(
+                "INSERT INTO session_gap_scenarios VALUES "
+                "('2026-12-02', 'PUT', 'triggered', ?, '', 'x')",
+                (json.dumps({"recommendation": {**selected, "option_type": "PUT"}}),),
+            )
+            db.execute(
+                """INSERT INTO market_entries
+                (session_date, option_type, expiry, strike, security_id, lot_size, entry_level,
+                 target, stop, entry_time, entry_price, outcome, pnl_points, pnl, created_at, updated_at)
+                VALUES ('2026-12-02', 'CALL', '2026-12-08', 25650, '42747', 65, 202.5,
+                        50.625, 287.485, '2026-12-02T10:09:00+05:30', 202.5,
+                        'stop_loss', -85, -5524, 'x', 'x')"""
+            )
+            db.execute(
+                "INSERT INTO market_entry_tsl_history VALUES "
+                "('2026-12-02', 'CALL', '2026-12-02', 287.485, 287.485, 'x')"
+            )
+            app._repair_gap_two_day_stops(db)
+            repaired = app._read_gap_scenarios(db, "2026-12-02")["CALL"]["recommendation"]
+            missing = app._read_gap_scenarios(db, "2026-12-02")["PUT"]
+            self.assertEqual(missing["status"], "pending")
+            self.assertIn("two-day high data", missing["error_message"])
+            self.assertEqual(repaired["security_id"], "42747")
+            self.assertEqual(repaired["two_day_high"], 530.25)
+            self.assertEqual(repaired["high_15m"], 261.35)
+            self.assertAlmostEqual(repaired["levels"]["trailing_stop"], 583.275)
+            self.assertEqual(repaired["levels"]["stop_loss"], 354.375)
+            self.assertEqual(repaired["levels"]["entry"], 202.5)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM market_entries").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM market_entry_tsl_history").fetchone()[0], 0)
+            app._repair_gap_two_day_stops(db)
+            self.assertEqual(
+                repaired, app._read_gap_scenarios(db, "2026-12-02")["CALL"]["recommendation"]
+            )
+        api = MagicMock()
+        app._complete_gap_tsl(
+            self.db_path, api, date(2026, 12, 2), selected, app.DEFAULT_SETTINGS
+        )
+        api.post.assert_not_called()
+        self.assertAlmostEqual(selected["levels"]["trailing_stop"], 583.275)
+        days = {
+            date(2026, 12, 2): [
+                {"time": "2026-12-02T10:09:00+05:30", "open": 200, "high": 203,
+                 "low": 199, "close": 201},
+            ],
+            date(2026, 12, 3): [
+                {"time": "2026-12-03T09:15:00+05:30", "open": 255.6, "high": 295.6,
+                 "low": 250, "close": 280},
+                {"time": "2026-12-03T09:30:00+05:30", "open": 280, "high": 283.4,
+                 "low": 190, "close": 193.3},
+            ],
+        }
+        holding = app._simulate_first_entry_holding(
+            days, date(2026, 12, 2), entry=202.5, target=50.625,
+            stop=repaired["levels"]["stop_loss"], lot_size=65,
+        )
+        self.assertEqual(holding["outcome"], "open")
+        self.assertEqual(holding["active_stop"], 354.375)
+        self.assertEqual(holding["stop_adjustments"], [])
+
+    def test_gap_tsl_fetches_missing_selected_contract_high_without_future_candles(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO trade_sessions VALUES "
+                "('2026-12-02', '2026-12-01', 'x', 'complete', '', '[]')"
+            )
+        for side in ("PUT", "CALL"):
+            with self.subTest(side=side):
+                selected = {
+                    "expiry": "2026-12-08", "option_type": side, "strike": 25650,
+                    "security_id": "new-strike",
+                    "levels": {"main_stop": 354.375},
+                }
+                with patch.object(app, "_dhan_daily_candles", return_value={
+                    date(2026, 11, 30): {"high": 530.05},
+                }) as daily, patch.object(app, "_dhan_intraday_daily_candles", return_value={
+                    date(2026, 12, 1): {"high": 530.25},
+                }) as intraday, patch.object(app.time, "sleep"):
+                    app._complete_gap_tsl(
+                        self.db_path, MagicMock(), date(2026, 12, 2), selected, app.DEFAULT_SETTINGS
+                    )
+                self.assertEqual(daily.call_args.kwargs["security_id"], "new-strike")
+                self.assertEqual(daily.call_args.kwargs["end"], date(2026, 12, 1))
+                self.assertEqual(intraday.call_args.kwargs["session_date"], date(2026, 12, 1))
+                self.assertEqual(selected["two_day_high"], 530.25)
+                self.assertAlmostEqual(selected["levels"]["trailing_stop"], 583.275)
+                selected.pop("tsl_basis")
+                with patch.object(app, "_dhan_daily_candles", return_value={}), \
+                        patch.object(app, "_dhan_intraday_daily_candles", return_value={}), \
+                        patch.object(app.time, "sleep"):
+                    with self.assertRaisesRegex(app.DhanApiError, "missing two-day high"):
+                        app._complete_gap_tsl(
+                            self.db_path, MagicMock(), date(2026, 12, 2), selected,
+                            app.DEFAULT_SETTINGS,
+                        )
 
     def test_gap_generated_records_cannot_enter_before_the_gap_window_closes(self) -> None:
         dashboard = {
@@ -2646,6 +2769,10 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(scenarios["PUT"]["status"], "triggered")
         self.assertEqual(
             scenarios["PUT"]["recommendation"]["security_id"], "gap-put"
+        )
+        self.assertEqual(scenarios["PUT"]["recommendation"]["two_day_high"], 400)
+        self.assertAlmostEqual(
+            scenarios["PUT"]["recommendation"]["levels"]["trailing_stop"], 440
         )
         self.assertEqual(scenarios["CALL"]["status"], "not_triggered")
         self.assertEqual(
