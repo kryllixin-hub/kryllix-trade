@@ -659,7 +659,8 @@
             <h3 class="docs-subheading">Gap handling is separate from TSL recalculation</h3>
             <ul class="rule-list">
               <li><strong>Gap down:</strong> if a later session opens at or below target, exit at the market open and label it Market exit. For example, with target 52.45 and an open of 40, the exit is 40 rather than 52.45.</li>
-              <li><strong>Gap up:</strong> if it opens above the active stop, do not apply the stop during 09:15-09:30. Track the highest price in that window; calculate <code>round(window high &times; 1.10, 2)</code> and apply the new stop from 09:30. For example, an opening-window high of 450 produces a new stop of 495. Target checks still apply during the opening window.</li>
+              <li><strong>Gap up:</strong> if it opens above the active stop, or the 09:15-09:30 high reaches the active stop, track the highest price in the 09:15-09:30 window; calculate <code>round(window high &times; 1.10, 2)</code> and apply the new stop from 09:30. For example, an opening-window high of 450 produces a new stop of 495; a stop of 287.49 with an opening-window high of 295.60 becomes 325.16. If the window stays below the stop, it is unchanged.</li>
+              <li><strong>Opening window:</strong> a stop loss is never executed on the 09:15-09:30 candles, on any day and whether or not the day gapped; the stop applies from 09:30. A target can be executed at any time from 09:15 until the market closes. This applies to Holdings, the Backtest, the Live Test and alerts.</li>
             </ul>
           </article>
 

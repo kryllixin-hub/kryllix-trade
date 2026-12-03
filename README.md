@@ -118,13 +118,20 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   Calculation rules**, counted as a target exit, and labelled **Market exit** in
   the Holdings table, chart chips and Market Report.
 - **Holdings gap-up stop loss.** If a later day opens above a holding's stop
-  loss, the stop is not applied from 09:15 to 09:30. The highest price in that
-  window plus a fixed 10% (listed as **Holdings gap-up stop loss** under
+  loss, or its 09:15–09:30 high reaches the stop loss, the highest price in the
+  09:15–09:30 window plus a fixed 10% (listed as
+  **Holdings gap-up stop loss** under
   **Strategy rules → Calculation rules**) becomes the new stop loss
   from 09:30 on. Example: stop loss 367.30, open 400, 09:15–09:30 high 450 →
-  new stop loss 495. The new level is highlighted (with the original shown as
+  new stop loss 495; stop loss 287.49, open 255.60, 09:15–09:30 high 295.60 →
+  new stop loss 325.16. If the window stays below the stop loss, it is unchanged.
+  The new level is highlighted (with the original shown as
   "was") in the Holdings table, the chart chips and the chart (**NEW STOP LOSS**
   line), and in the Market Report.
+- **No stop loss in the opening window.** A stop loss is never executed on the
+  09:15–09:30 candles, on any day and whether or not the day gapped; it applies
+  from 09:30. A target can be executed at any time from 09:15 until the market
+  closes. This applies to Holdings, the Backtest, the Live Test and alerts.
 - **Saved entries and Market Report.** Every first entry is saved in the local
   SQLite table `market_entries` (one row per session and PUT/CALL) with its
   levels, entry, outcome, exit and P&L. A background job (no page needed)

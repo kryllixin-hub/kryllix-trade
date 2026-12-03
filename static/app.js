@@ -1231,7 +1231,9 @@ function stopLevel(row) {
   if (!row.stop_adjusted) return amount(row.stop);
   const last = row.stop_adjustments?.at(-1);
   const detail = last
-    ? `Gap-up on ${dateLabel(last.date, SHORT_DATE)}: opened ${amount(last.open)}, 09:15–09:30 high ${amount(last.window_high)}`
+    ? (last.reason === "window_high"
+      ? `Stop reached in the 09:15–09:30 window on ${dateLabel(last.date, SHORT_DATE)}: high ${amount(last.window_high)} (opened ${amount(last.open)})`
+      : `Gap-up on ${dateLabel(last.date, SHORT_DATE)}: opened ${amount(last.open)}, 09:15–09:30 high ${amount(last.window_high)}`)
     : "Raised after a gap-up open";
   return `<mark class="stop-adjusted" title="${h(`${detail}. Original stop loss ${amount(row.planned_stop)}`)}">${amount(row.stop)}</mark><small class="sub">was <s>${amount(row.planned_stop)}</s></small>`;
 }
@@ -1543,6 +1545,24 @@ function isBuilding() {
   return Boolean(state.generating || state.automation?.session_building);
 }
 
+// A preview can come from the page's own dashboard or from the background generator, so the
+// button follows whichever one exists and always saves that preview's own date.
+function syncSaveButton() {
+  const button = document.querySelector("#save-session");
+  const shown = state.dashboard?.trade_session;
+  const background = state.automation?.session_for_next;
+  const target = shown?.status === "preview"
+    ? shown.session_date
+    : background?.status === "preview" ? background.session_date : null;
+  const calendar = state.dashboard?.calendar;
+  const notTradingDay = Boolean(
+    target && shown?.session_date === target && calendar && !calendar.is_trading_day
+  );
+  state.savePreviewDate = target;
+  button.hidden = !target;
+  button.disabled = !target || isBuilding() || notTradingDay;
+}
+
 function renderAutomation() {
   const status = state.automation;
   if (!status) return;
@@ -1569,9 +1589,9 @@ function renderAutomation() {
         ? "Generate next session"
         : "Generate today's session";
   if (building) {
-    document.querySelector("#save-session").disabled = true;
     document.querySelector("#export-pdf").disabled = true;
   }
+  syncSaveButton();
   connection.textContent = status.access_token_valid
     ? `${status.auto_authorization ? "Auto-authorized" : "Token valid"} · ${status.access_token_expiry}`
     : status.auto_authorization
@@ -1840,8 +1860,6 @@ function renderDashboard() {
     setText("#calendar-warning-title", `${dateLabel(data.as_of)} is not a trading day`);
     setText("#calendar-warning-detail", `${calendar.reason}. No session can be created, saved or live-tested for this date.`);
   }
-  document.querySelector("#save-session").hidden = session?.status !== "preview";
-  document.querySelector("#save-session").disabled = session?.status !== "preview" || isBuilding() || notTradingDay;
   document.querySelector("#export-pdf").disabled = !market || isBuilding();
   const syncedAt = data.holiday_last_sync_at;
   document.querySelector("#holiday-sync-status").textContent = syncedAt
@@ -2399,7 +2417,7 @@ document.querySelector("#create-session").addEventListener("click", async (event
 });
 document.querySelector("#save-session").addEventListener("click", async (event) => {
   const button = event.currentTarget;
-  const sessionDate = document.querySelector("#session-date").value;
+  const sessionDate = state.savePreviewDate || document.querySelector("#session-date").value;
   if (!window.confirm(`Save the generated Dhan data for ${dateLabel(sessionDate)} to this app's database?`)) return;
   button.disabled = true;
   try {
@@ -2626,6 +2644,7 @@ document.querySelector(".main-area").addEventListener("click", () => {
   document.querySelector("#menu-toggle").setAttribute("aria-expanded", "false");
 });
 let wasBuilding = false;
+let lastBackgroundSession = null;
 // Today's gap check can finish (or recover from a Dhan error) after the page loaded.
 function gapCheckIsOpen(data) {
   const sessionDate = data?.trade_session?.session_date;
@@ -2641,7 +2660,12 @@ window.setInterval(async () => {
   try {
     await refreshAutomation();
     const building = isBuilding();
-    if (wasBuilding && !building) {
+    // The background generator can finish at any moment, including while this page loads.
+    const next = state.automation.session_for_next;
+    const sessionKey = next ? `${next.session_date}|${next.status}` : "";
+    const sessionChanged = lastBackgroundSession !== null && sessionKey !== lastBackgroundSession;
+    lastBackgroundSession = sessionKey;
+    if ((wasBuilding && !building) || sessionChanged) {
       await refreshDashboard();
       await refreshHome();
     }

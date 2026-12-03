@@ -636,14 +636,14 @@ class StrategyTests(unittest.TestCase):
     def test_intraday_backtest_records_entry_and_stop_times(self) -> None:
         candles = [
             {
-                "time": "2026-11-18T09:16:00+05:30",
+                "time": "2026-11-18T09:31:00+05:30",
                 "open": 65,
                 "high": 80,
                 "low": 55,
                 "close": 70,
             },
             {
-                "time": "2026-11-18T09:17:00+05:30",
+                "time": "2026-11-18T09:32:00+05:30",
                 "open": 70,
                 "high": 100,
                 "low": 35,
@@ -755,7 +755,7 @@ class StrategyTests(unittest.TestCase):
     def test_every_reentry_is_recorded_with_its_own_pnl(self) -> None:
         def candle(minute: int, open_: float, high: float, low: float, close: float) -> dict:
             return {
-                "time": f"2026-11-18T09:{minute:02d}:00+05:30",
+                "time": f"2026-11-18T09:{minute + 16:02d}:00+05:30",
                 "open": open_, "high": high, "low": low, "close": close,
             }
 
@@ -896,7 +896,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(expired["exit_price"], 240)
 
         stopped = app._simulate_first_entry_holding(
-            {monday: days[monday], tuesday: [candle("2026-11-24T09:20:00", 150, 320, 205, 310)]},
+            {monday: days[monday], tuesday: [candle("2026-11-24T09:40:00", 150, 320, 205, 310)]},
             monday, **kwargs,
         )
         self.assertEqual((stopped["outcome"], stopped["exit_price"], stopped["pnl"]), ("stop_loss", 300, -1000))
@@ -1455,7 +1455,8 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(stopped["active_stop"], 495)
         self.assertEqual(
             stopped["stop_adjustments"],
-            [{"date": "2026-11-27", "previous_stop": 367.3, "open": 400, "window_high": 450, "stop": 495.0}],
+            [{"date": "2026-11-27", "previous_stop": 367.3, "open": 400, "window_high": 450,
+              "stop": 495.0, "reason": "gap_open"}],
         )
 
         carried = app._simulate_first_entry_holding(
@@ -1465,16 +1466,69 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(carried["outcome"], "open")
         self.assertEqual(carried["active_stop"], 495)
 
-        no_gap = app._simulate_first_entry_holding(
-            {**base, gap_day: [candle("2026-11-27T09:15:00", 300, 380, 290, 370)]},
+        # Without a gap-up open, a 09:15-09:30 high reaching the stop also re-bases it.
+        no_gap_days = {**base, gap_day: [
+            candle("2026-11-27T09:15:00", 300, 380, 290, 370),
+            candle("2026-11-27T09:29:00", 370, 390, 360, 365),
+        ]}
+        paused = app._simulate_first_entry_holding(no_gap_days, entry_day, **kwargs)
+        self.assertEqual((paused["outcome"], paused["stop_adjustments"]), ("open", []))
+        no_gap_days[gap_day].append(candle("2026-11-27T09:30:00", 365, 370, 360, 368))
+        breached = app._simulate_first_entry_holding(no_gap_days, entry_day, **kwargs)
+        self.assertEqual((breached["outcome"], breached["active_stop"]), ("open", 429.0))
+        self.assertEqual(
+            breached["stop_adjustments"],
+            [{"date": "2026-11-27", "previous_stop": 367.3, "open": 300, "window_high": 390,
+              "stop": 429.0, "reason": "window_high"}],
+        )
+
+        # The window staying below the stop leaves it unchanged; it executes after 09:30.
+        quiet = app._simulate_first_entry_holding(
+            {**base, gap_day: [
+                candle("2026-11-27T09:15:00", 300, 340, 290, 330),
+                candle("2026-11-27T09:30:00", 330, 370, 320, 368),
+            ]},
             entry_day, **kwargs,
         )
-        self.assertEqual((no_gap["outcome"], no_gap["exit_price"], no_gap["stop_adjustments"]), ("stop_loss", 367.3, []))
+        self.assertEqual((quiet["outcome"], quiet["exit_price"], quiet["stop_adjustments"]),
+                         ("stop_loss", 367.3, []))
+        self.assertEqual(quiet["exit_time"], "2026-11-27T09:30:00+05:30")
+
+        target_in_window = app._simulate_first_entry_holding(
+            {**base, gap_day: [
+                candle("2026-11-27T09:15:00", 300, 380, 290, 370),
+                candle("2026-11-27T09:20:00", 120, 125, 50, 60),
+            ]},
+            entry_day, **kwargs,
+        )
+        self.assertEqual((target_in_window["exit_reason"], target_in_window["exit_price"]), ("Target", 52.45))
 
         forming = app._simulate_first_entry_holding(
             {**base, gap_day: days[gap_day][:2]}, entry_day, **kwargs
         )
         self.assertEqual((forming["outcome"], forming["active_stop"]), ("open", 367.3))
+
+    def test_intraday_replay_never_executes_stop_loss_before_0930(self) -> None:
+        def candle(stamp: str, open_: float, high: float, low: float, close: float) -> dict:
+            return {"time": f"2026-11-27T{stamp}+05:30", "open": open_, "high": high, "low": low, "close": close}
+
+        kwargs = dict(entry=200, target=50, stop=350, lot_size=65, entry_start=datetime_time(9, 15))
+        early = [
+            candle("09:15:00", 190, 205, 185, 200),  # entry
+            candle("09:20:00", 200, 400, 195, 380),  # above the stop, but paused
+        ]
+        paused = app._simulate_short_option_intraday(early, session_over=False, **kwargs)["entries"]
+        self.assertEqual(paused[0]["status"], "open")
+
+        stopped = app._simulate_short_option_intraday(
+            [*early, candle("09:30:00", 380, 390, 370, 385)], **kwargs
+        )["entries"]
+        self.assertEqual((stopped[0]["exit_reason"], stopped[0]["exit_time"]), ("Stop loss", "2026-11-27T09:30:00+05:30"))
+
+        target = app._simulate_short_option_intraday(
+            [*early, candle("09:25:00", 100, 110, 45, 60)], **kwargs
+        )["entries"]
+        self.assertEqual((target[0]["exit_reason"], target[0]["exit_price"]), ("Target", 50))
 
     def test_holding_gap_down_open_exits_at_the_market_open(self) -> None:
         def candle(stamp: str, open_: float, high: float, low: float, close: float) -> dict:
@@ -2626,6 +2680,8 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(candles[date(2026, 11, 18)][1]["volume"], 35)
         self.assertEqual(api.post.call_args.args[0], "/charts/intraday")
         self.assertEqual(api.post.call_args.args[1]["interval"], 1)
+        # Dhan's fromDate is exclusive, so the request must start before 09:15.
+        self.assertEqual(api.post.call_args.args[1]["fromDate"], "2026-11-18 00:00:00")
         self.assertEqual(api.post.call_args.args[1]["toDate"], "2026-11-19 00:00:00")
 
     def test_dhan_intraday_option_bars_exclude_out_of_session_candles(self) -> None:
@@ -3459,7 +3515,7 @@ class StrategyTests(unittest.TestCase):
             sorted((event["option_type"], event["outcome"]) for event in gap_history),
             [("", "failed"), ("CALL", "not_triggered"), ("PUT", "not_triggered")],
         )
-        self.assertTrue(all(event["message"].startswith("Due 09:31.") for event in gap_history))
+        self.assertTrue(all(event["message"].startswith("Due 09:31") for event in gap_history))
 
     def test_gap_scheduler_keeps_running_the_check_after_an_unexpected_error(self) -> None:
         stop = MagicMock()
@@ -3502,6 +3558,139 @@ class StrategyTests(unittest.TestCase):
         with app.connect_db(self.db_path) as db:
             self.assertEqual(len(app._automation_history_payload(db)["gap"]), 1)
 
+    def test_gap_check_catches_up_a_past_session_missed_while_the_app_was_off(self) -> None:
+        app.GAP_OPTION_WINDOWS.clear()
+        self.addCleanup(app.GAP_OPTION_WINDOWS.clear)
+        missed_day = date(2026, 12, 1)
+        now = datetime(2026, 12, 2, 8, 0, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO trade_sessions (session_date, data_as_of, created_at, status, error_message, expiries_json)"
+                " VALUES ('2026-12-01', '2026-11-30', 'x', 'complete', '', '[\"2026-12-08\"]')"
+            )
+            app._ensure_gap_scenario_rows(db, "2026-12-01", now)
+            # A side already decided stays final when the other side is caught up.
+            db.execute(
+                "UPDATE session_gap_scenarios SET status = 'triggered', result_json = '{\"kept\":true}'"
+                " WHERE option_type = 'CALL'"
+            )
+
+        def window_bars(low: float) -> dict:
+            candles = []
+            for minute in range(15, 30):
+                stamp = datetime(2026, 12, 1, 9, minute, tzinfo=app.IST)
+                candles.append({
+                    "time": stamp.isoformat(), "timestamp": int(stamp.timestamp()),
+                    "open": low, "high": low + 5, "low": low, "close": low, "volume": 1,
+                })
+            return {missed_day: candles}
+
+        def recommendation(security_id: str) -> dict:
+            return {
+                "security_id": security_id, "expiry": "2026-12-08", "strike": 25700.0,
+                "levels": {"entry": 100.0},
+            }
+
+        dashboard = {
+            "recommendations": {"PUT": recommendation("PUT-ID"), "CALL": recommendation("CALL-ID")},
+            "expiries": ["2026-12-08"],
+        }
+        with patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "x"}), \
+                patch.object(app, "DhanApi"), patch.object(app, "_load_profile"), \
+                patch.object(app, "_build_dashboard", return_value=dashboard), \
+                patch.object(app, "_dhan_intraday_bars", return_value=window_bars(25800.0)) as index, \
+                patch.object(app, "_dhan_intraday_option_bars", return_value=window_bars(150.0)):
+            app._refresh_missed_gap_scenarios(self.db_path, now)
+            self.assertEqual(index.call_args.args[2:4], (missed_day, missed_day))
+            self.assertEqual(
+                index.call_args.kwargs["end_time"],
+                datetime(2026, 12, 1, 15, 30, tzinfo=app.IST),
+            )
+            app._refresh_missed_gap_scenarios(self.db_path, now)
+        self.assertEqual(index.call_count, 1)
+        with app.connect_db(self.db_path) as db:
+            statuses = {
+                row["option_type"]: (row["status"], row["result_json"])
+                for row in db.execute("SELECT option_type, status, result_json FROM session_gap_scenarios")
+            }
+            gap_history = app._automation_history_payload(db)["gap"]
+        self.assertEqual(statuses["PUT"][0], "not_triggered")
+        self.assertEqual(statuses["CALL"], ("triggered", '{"kept":true}'))
+        self.assertEqual([event.get("option_type") for event in gap_history], ["PUT"])
+        self.assertTrue(all("late (caught up)" in event["message"] for event in gap_history))
+
+    def test_background_schedulers_survive_an_unexpected_error(self) -> None:
+        stop = MagicMock()
+        stop.is_set.side_effect = [False, False, True]
+        with patch.object(app, "_background_license_active", return_value=True), \
+                patch.object(app, "_session_scheduler_tick", side_effect=[KeyError("x"), None]) as tick, \
+                patch.object(app, "_console_log"):
+            app._session_scheduler(stop)
+        self.assertEqual(tick.call_count, 2)
+
+    def test_repair_resets_recent_gap_checks_missing_the_open_candle_once(self) -> None:
+        now = datetime(2026, 12, 3, 16, 0, tzinfo=app.IST)
+        # (session, option, gap status, window candles, holding exit time)
+        rows = [
+            ("2026-12-02", "CALL", "triggered", 14, "2026-12-03T09:15:00+05:30"),
+            ("2026-12-02", "PUT", "not_triggered", 14, None),
+            ("2026-12-01", "CALL", "not_triggered", 15, "2026-12-02T10:05:00+05:30"),
+            ("2026-11-20", "CALL", "triggered", 14, "2026-11-21T09:20:00+05:30"),
+        ]
+        with app.connect_db(self.db_path) as db:
+            db.execute("DELETE FROM settings WHERE key = ?", (app.GAP_OPEN_CANDLE_REPAIR_KEY,))
+            for session_date in ("2026-12-02", "2026-12-01", "2026-11-20"):
+                db.execute(
+                    "INSERT INTO trade_sessions VALUES (?, ?, ?, 'complete', '', '[]')",
+                    (session_date, session_date, now.isoformat()),
+                )
+            for session_date, option_type, status, candles, exit_time in rows:
+                db.execute(
+                    "INSERT INTO session_gap_scenarios VALUES (?, ?, ?, ?, '', ?)",
+                    (session_date, option_type, status,
+                     json.dumps({"option_window": {"candles": candles}}), now.isoformat()),
+                )
+                if exit_time is None:
+                    continue
+                db.execute(
+                    """
+                    INSERT INTO market_entries (session_date, option_type, expiry, strike,
+                        security_id, lot_size, entry_level, target, stop, entry_time,
+                        entry_price, outcome, exit_time, pnl_points, pnl, created_at, updated_at)
+                    VALUES (?, ?, '2026-12-08', 25650, '42747', 65, 202.5, 50.6, 287.49,
+                        '2026-12-02T10:09:00+05:30', 202.5, 'stop_loss', ?, -85, -5524, ?, ?)
+                    """,
+                    (session_date, option_type, exit_time, now.isoformat(), now.isoformat()),
+                )
+            app._repair_gap_windows_missing_open_candle(db, now)
+            gaps = {
+                (row[0], row[1]): (row[2], row[3])
+                for row in db.execute(
+                    "SELECT session_date, option_type, status, result_json FROM session_gap_scenarios"
+                )
+            }
+            entries = {
+                (row[0], row[1])
+                for row in db.execute("SELECT session_date, option_type FROM market_entries")
+            }
+            db.execute(
+                "UPDATE session_gap_scenarios SET status = 'not_triggered' WHERE session_date = '2026-12-02'"
+            )
+            app._repair_gap_windows_missing_open_candle(db, now)
+            rerun = db.execute(
+                "SELECT status FROM session_gap_scenarios WHERE session_date = '2026-12-02' AND option_type = 'PUT'"
+            ).fetchone()[0]
+
+        # Triggered levels are kept; a stop executed in the opening window is re-followed.
+        self.assertEqual(gaps[("2026-12-02", "CALL")][0], "triggered")
+        self.assertIn('"candles": 14', gaps[("2026-12-02", "CALL")][1])
+        self.assertNotIn(("2026-12-02", "CALL"), entries)
+        self.assertEqual(gaps[("2026-12-02", "PUT")], ("pending", "{}"))
+        self.assertEqual(gaps[("2026-12-01", "CALL")][0], "not_triggered")
+        self.assertIn(("2026-12-01", "CALL"), entries)
+        self.assertEqual(gaps[("2026-11-20", "CALL")][0], "triggered")
+        self.assertIn(("2026-11-20", "CALL"), entries)
+        self.assertEqual(rerun, "not_triggered")
     def test_dhan_api_renews_and_retries_once_after_invalid_token(self) -> None:
         expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
         client = app.DhanApi(
@@ -4357,7 +4546,7 @@ class StrategyTests(unittest.TestCase):
             "instrument": "INDEX",
             "interval": 1,
             "oi": False,
-            "fromDate": "2026-11-19 09:15:00",
+            "fromDate": "2026-11-19 00:00:00",
             "toDate": "2026-11-20 00:00:00",
         })
         self.assertEqual(option_history_requests, [{
@@ -4366,7 +4555,7 @@ class StrategyTests(unittest.TestCase):
             "instrument": "OPTIDX",
             "interval": 1,
             "oi": False,
-            "fromDate": "2026-11-19 09:15:00",
+            "fromDate": "2026-11-19 00:00:00",
             "toDate": "2026-11-20 00:00:00",
         }])
         self.assertEqual(result["bars"][1]["high"], 25395)

@@ -57,7 +57,7 @@ DHAN_CALLBACK_URI = (
 )
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
 SESSION_MORNING_CUTOFF = datetime_time(9, 15)
-SESSION_RETRY_MINUTES = 5
+SESSION_RETRY_MINUTES = 1
 STRATEGY_ID = "nifty-two-day-premium"
 STRATEGY_NAME = "NIFTY 2-Day Premium"
 DEFAULT_SESSION_CUTOFF = "15:45"
@@ -966,6 +966,73 @@ def initialize_db(path: Path = DB_PATH) -> None:
         )
         db.execute("DELETE FROM holidays WHERE source = 'Workbook 2026'")
         db.execute("DELETE FROM settings WHERE key = 'seeded_workbook_holidays'")
+        _repair_gap_windows_missing_open_candle(db)
+
+
+GAP_OPEN_CANDLE_REPAIR_KEY = "gap_open_candle_repair_v2"
+
+
+def _repair_gap_windows_missing_open_candle(
+    db: sqlite3.Connection, now: datetime | None = None
+) -> None:
+    """One-time repair for gap checks computed while Dhan candles skipped 09:15.
+
+    Recent untriggered checks whose 09:15-09:30 window holds fewer than 15 candles are
+    set back to pending so the catch-up recomputes them. Triggered checks keep their
+    levels (holdings were entered on them). Recent holdings stopped out on a
+    09:15-09:30 candle are cleared so they are followed again under the opening-window
+    rules.
+    """
+    if db.execute(
+        "SELECT 1 FROM settings WHERE key = ?", (GAP_OPEN_CANDLE_REPAIR_KEY,)
+    ).fetchone():
+        return
+    current = (now or datetime.now(IST)).astimezone(IST)
+    since = (current.date() - timedelta(days=GAP_CATCH_UP_DAYS)).isoformat()
+    stamp = current.isoformat(timespec="seconds")
+    for row in db.execute(
+        """
+        SELECT session_date, option_type, exit_time FROM market_entries
+        WHERE session_date >= ? AND outcome = 'stop_loss' AND exit_time IS NOT NULL
+        """,
+        (since,),
+    ).fetchall():
+        try:
+            paused = _stop_loss_paused(row["exit_time"])
+        except ValueError:
+            continue
+        if paused:
+            db.execute(
+                "DELETE FROM market_entries WHERE session_date = ? AND option_type = ?",
+                (row["session_date"], row["option_type"]),
+            )
+    stale = db.execute(
+        """
+        SELECT session_date, option_type FROM session_gap_scenarios
+        WHERE session_date >= ?
+          AND status != 'triggered'
+          AND json_valid(result_json)
+          AND json_extract(result_json, '$.option_window.candles') < 15
+        """,
+        (since,),
+    ).fetchall()
+    for row in stale:
+        db.execute(
+            """
+            UPDATE session_gap_scenarios
+            SET status = 'pending', result_json = '{}', error_message = '', updated_at = ?
+            WHERE session_date = ? AND option_type = ?
+            """,
+            (stamp, row["session_date"], row["option_type"]),
+        )
+        db.execute(
+            "DELETE FROM market_entries WHERE session_date = ? AND option_type = ?",
+            (row["session_date"], row["option_type"]),
+        )
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?)",
+        (GAP_OPEN_CANDLE_REPAIR_KEY, json.dumps(stamp)),
+    )
 
 
 def _read_settings(db: sqlite3.Connection) -> dict[str, Any]:
@@ -1785,7 +1852,8 @@ def _dhan_intraday_daily_candles(
             "instrument": instrument,
             "interval": 1,
             "oi": False,
-            "fromDate": f"{session_date.isoformat()} 09:15:00",
+            # Dhan's fromDate is exclusive: starting at 09:15:00 drops the 09:15 candle.
+            "fromDate": f"{session_date.isoformat()} 00:00:00",
             "toDate": f"{(session_date + timedelta(days=1)).isoformat()} 00:00:00",
         },
     )
@@ -2012,7 +2080,7 @@ def create_next_trade_session(
     try:
         try:
             result = _create_next_trade_session(path, now)
-        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        except Exception as exc:
             if trigger == "automatic":
                 _record_automation_event(
                     path, "cutoff", "session_generated", "failed", str(exc)[:300],
@@ -2783,7 +2851,8 @@ def _dhan_intraday_bars(
                 "instrument": instrument,
                 "interval": 1,
                 "oi": False,
-                "fromDate": f"{chunk_start.isoformat()} 09:15:00",
+                # Dhan's fromDate is exclusive: starting at 09:15:00 drops the 09:15 candle.
+                "fromDate": f"{chunk_start.isoformat()} 00:00:00",
                 "toDate": to_datetime,
             },
         )
@@ -2846,6 +2915,9 @@ def _dhan_intraday_bars(
 
 GAP_SCENARIO_LOCK = threading.Lock()
 GAP_SCENARIO_RETRY_SECONDS = 15
+GAP_PAST_RETRY_SECONDS = 600
+GAP_LATE_NOTICE = timedelta(minutes=3)
+GAP_CATCH_UP_DAYS = 7
 GAP_SCHEDULER_SECONDS = 5
 # Completed 09:15-09:30 option windows never change, so a retry reuses what it already fetched.
 GAP_OPTION_WINDOWS: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -2967,8 +3039,18 @@ def _history_contract_label(contract: dict[str, Any], side: str) -> str:
     return f"NIFTY {expiry} {float(contract['strike']):,.0f} {side}"
 
 
-def _gap_event_message(side: str, result: dict[str, Any], due: datetime_time) -> str:
+def _gap_event_message(
+    side: str,
+    result: dict[str, Any],
+    due: datetime_time,
+    *,
+    late: timedelta = timedelta(0),
+) -> str:
     prefix = f"Due {due:%H:%M}. "
+    if late > GAP_LATE_NOTICE:
+        minutes = int(late.total_seconds() // 60)
+        delay = f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes}m"
+        prefix = f"Due {due:%H:%M}; ran {delay} late (caught up). "
     normal = result.get("normal_contract")
     if result["status"] == "no_normal_setup":
         return prefix + "There was no normal setup to compare with the 09:15–09:30 window."
@@ -2993,17 +3075,33 @@ def _gap_event_message(side: str, result: dict[str, Any], due: datetime_time) ->
 
 
 def _refresh_gap_scenarios(
-    path: Path = DB_PATH, now: datetime | None = None
+    path: Path = DB_PATH,
+    now: datetime | None = None,
+    session_day: date | None = None,
 ) -> None:
+    """Evaluates one session's first-15-minute gap check; `session_day` defaults to today.
+
+    A past `session_day` is a catch-up for a day the app was off or offline, so it is
+    evaluated from that day's full candles instead of waiting for the configured time.
+    """
     current = (now or datetime.now(IST)).astimezone(IST)
+    session_day = session_day or current.date()
+    is_today = session_day == current.date()
     with connect_db(path) as db:
         gap_check_time = datetime_time.fromisoformat(
             _read_strategy_settings(db)["gap_regeneration_time"]
         )
-    if current.time() < gap_check_time or not GAP_SCENARIO_LOCK.acquire(blocking=False):
+    if (is_today and current.time() < gap_check_time) or not GAP_SCENARIO_LOCK.acquire(
+        blocking=False
+    ):
         return
+    # Today's candles are read up to now; a past day is read through its market close.
+    data_end = current if is_today else datetime.combine(
+        session_day, datetime_time(15, 30), tzinfo=IST
+    )
+    due_at = datetime.combine(session_day, gap_check_time, tzinfo=IST)
     try:
-        session_date = current.date().isoformat()
+        session_date = session_day.isoformat()
         with connect_db(path) as db:
             session = db.execute(
                 """
@@ -3029,15 +3127,18 @@ def _refresh_gap_scenarios(
                 ),
                 default=None,
             )
+            retry_seconds = (
+                GAP_SCENARIO_RETRY_SECONDS if is_today else GAP_PAST_RETRY_SECONDS
+            )
             if recent_failure and (
                 current - recent_failure
-            ).total_seconds() < GAP_SCENARIO_RETRY_SECONDS:
+            ).total_seconds() < retry_seconds:
                 return
             credentials = _ensure_dhan_credentials(db, current)
             if credentials is None:
                 raise RequestError("Authorize Dhan to evaluate the first-15-minute gap scenario.")
             settings = _read_settings(db)
-            dashboard = _build_dashboard(db, current.date())
+            dashboard = _build_dashboard(db, session_day)
             normal_recommendations = dashboard["recommendations"]
             expiries = json.loads(session["expiries_json"])
             if not expiries:
@@ -3050,12 +3151,12 @@ def _refresh_gap_scenarios(
         index_bars = _dhan_intraday_bars(
             api,
             str(settings["underlying_security_id"]),
-            current.date(),
-            current.date(),
+            session_day,
+            session_day,
             exchange_segment="IDX_I",
             instrument="INDEX",
-            end_time=current,
-        ).get(current.date(), [])
+            end_time=data_end,
+        ).get(session_day, [])
         nifty_window = _first_15m_extremes(index_bars)
         if nifty_window is None:
             raise DhanApiError(
@@ -3091,10 +3192,10 @@ def _refresh_gap_scenarios(
             option_bars = _dhan_intraday_option_bars(
                 api,
                 security_id,
-                current.date(),
-                current.date(),
-                end_time=current,
-            ).get(current.date(), [])
+                session_day,
+                session_day,
+                end_time=data_end,
+            ).get(session_day, [])
             window = _first_15m_extremes(option_bars)
             if window is not None and _gap_window_is_complete(option_bars):
                 GAP_OPTION_WINDOWS[(str(path), session_date, security_id)] = window
@@ -3272,13 +3373,16 @@ def _refresh_gap_scenarios(
                         "This side is disabled for trading and tests."
                     )
 
+        updated_sides: list[str] = []
         with connect_db(path) as db:
             for side, result in trigger_results.items():
-                db.execute(
+                # A side already decided is final; only pending or failed sides are written.
+                cursor = db.execute(
                     """
                     UPDATE session_gap_scenarios
                     SET status = ?, result_json = ?, error_message = '', updated_at = ?
                     WHERE session_date = ? AND option_type = ?
+                      AND status IN ('pending', 'failed')
                     """,
                     (
                         result["status"],
@@ -3288,22 +3392,25 @@ def _refresh_gap_scenarios(
                         side,
                     ),
                 )
-        for side, result in trigger_results.items():
+                if cursor.rowcount:
+                    updated_sides.append(side)
+        for side in updated_sides:
+            result = trigger_results[side]
             _record_automation_event(
                 path, "gap", "gap_check", result["status"],
-                _gap_event_message(side, result, gap_check_time),
+                _gap_event_message(side, result, gap_check_time, late=current - due_at),
                 session_date=session_date, option_type=side, now=current,
             )
-    except (DhanApiError, RequestError, sqlite3.Error, OSError, ValueError) as exc:
+    except Exception as exc:
         message = str(exc)
         _record_automation_event(
             path, "gap", "gap_check", "failed",
             f"Due {gap_check_time:%H:%M}. Will retry automatically: {message}"[:400],
-            session_date=current.date().isoformat(), now=current,
+            session_date=session_day.isoformat(), now=current,
         )
         try:
             with connect_db(path) as db:
-                _ensure_gap_scenario_rows(db, current.date().isoformat(), current)
+                _ensure_gap_scenario_rows(db, session_day.isoformat(), current)
                 db.execute(
                     """
                     UPDATE session_gap_scenarios
@@ -3313,14 +3420,41 @@ def _refresh_gap_scenarios(
                     (
                         message[:500],
                         current.isoformat(timespec="seconds"),
-                        current.date().isoformat(),
+                        session_day.isoformat(),
                     ),
                 )
         except sqlite3.Error as database_error:
             _console_log(f"Could not persist gap-scenario error: {database_error}")
-        _console_log(f"Gap-scenario generation failed for {current.date()}: {message}")
+        _console_log(f"Gap-scenario generation failed for {session_day}: {message}")
     finally:
         GAP_SCENARIO_LOCK.release()
+
+
+def _refresh_missed_gap_scenarios(
+    path: Path = DB_PATH, now: datetime | None = None
+) -> None:
+    """Catches up recent past sessions whose gap check never finished (app off or offline)."""
+    current = (now or datetime.now(IST)).astimezone(IST)
+    with connect_db(path) as db:
+        missed = [
+            row["session_date"]
+            for row in db.execute(
+                """
+                SELECT DISTINCT g.session_date FROM session_gap_scenarios g
+                JOIN trade_sessions t
+                  ON t.session_date = g.session_date AND t.status = 'complete'
+                WHERE g.session_date < ? AND g.session_date >= ?
+                  AND g.status IN ('pending', 'failed')
+                ORDER BY g.session_date
+                """,
+                (
+                    current.date().isoformat(),
+                    (current.date() - timedelta(days=GAP_CATCH_UP_DAYS)).isoformat(),
+                ),
+            )
+        ]
+    for session_date in missed:
+        _refresh_gap_scenarios(path, current, date.fromisoformat(session_date))
 
 
 def _replay_backtest_gap_scenarios(
@@ -3891,6 +4025,11 @@ def _close_entry(
     )
 
 
+def _stop_loss_paused(candle_time: str) -> bool:
+    """Stop losses are never executed on the 09:15-09:30 candles; targets always are."""
+    return GAP_WINDOW_START <= datetime.fromisoformat(candle_time).time() < GAP_WINDOW_END
+
+
 def _simulate_short_option_intraday(
     candles: list[dict[str, Any]],
     *,
@@ -3945,7 +4084,7 @@ def _simulate_short_option_intraday(
             # A candle opening below the entry level crossed it mid-candle, so a
             # target in that same candle cannot be ordered after the entry.
             can_target = candle["open"] >= entry
-        if candle["high"] >= stop:
+        if candle["high"] >= stop and not _stop_loss_paused(candle["time"]):
             _close_entry(position, candle["time"], stop, "Stop loss")
         elif candle["low"] <= target and can_target:
             _close_entry(position, candle["time"], target, "Target")
@@ -4468,9 +4607,11 @@ def _simulate_first_entry_holding(
     When a following day opens at or below the target, the holding exits at that open
     ("Market exit") instead of waiting for the target level.
 
-    When a following day opens above the stop loss, the stop is not applied to the
-    9:15-9:30 candles. The highest price in that window plus HOLDINGS_GAP_STOP_PCT percent
-    becomes the new stop loss from 9:30 onwards (and for the days after).
+    When a following day opens above the stop loss, or its 9:15-9:30 high reaches the
+    stop loss, the highest price in that window plus HOLDINGS_GAP_STOP_PCT percent
+    becomes the new stop loss from 9:30 onwards (and for the days after). On every day,
+    a stop loss is never executed on the 9:15-9:30 candles; a target can be reached at
+    any time.
     """
     first_day = _simulate_short_option_intraday(
         days.get(session_day, []),
@@ -4517,25 +4658,31 @@ def _simulate_first_entry_holding(
                 _close_entry(holding, opening["time"], opening["open"], MARKET_EXIT_REASON)
                 break
             gap_open = opening["open"] if opening is not None and opening["open"] > active_stop else None
-            window_high = gap_open
+            window_high: float | None = None
+            window_done = False
             for candle in days[day]:
-                if window_high is not None:
-                    if GAP_WINDOW_START <= datetime.fromisoformat(candle["time"]).time() < GAP_WINDOW_END:
-                        window_high = max(window_high, candle["high"])
-                        if candle["low"] <= target:
-                            _close_entry(holding, candle["time"], target, "Target")
-                            break
-                        continue
-                    new_stop = round(window_high * (1 + HOLDINGS_GAP_STOP_PCT / 100), 2)
-                    adjustments.append({
-                        "date": day.isoformat(),
-                        "previous_stop": active_stop,
-                        "open": gap_open,
-                        "window_high": window_high,
-                        "stop": new_stop,
-                    })
-                    active_stop = new_stop
-                    window_high = None
+                if _stop_loss_paused(candle["time"]):
+                    window_high = max(window_high or candle["high"], candle["high"])
+                    if candle["low"] <= target:
+                        _close_entry(holding, candle["time"], target, "Target")
+                        break
+                    continue
+                if not window_done:
+                    window_done = True
+                    # A gap-up open, or a 09:15-09:30 high reaching the stop, re-bases it.
+                    if window_high is not None and (
+                        gap_open is not None or window_high >= active_stop
+                    ):
+                        new_stop = round(window_high * (1 + HOLDINGS_GAP_STOP_PCT / 100), 2)
+                        adjustments.append({
+                            "date": day.isoformat(),
+                            "previous_stop": active_stop,
+                            "open": opening["open"] if opening is not None else None,
+                            "window_high": window_high,
+                            "stop": new_stop,
+                            "reason": "gap_open" if gap_open is not None else "window_high",
+                        })
+                        active_stop = new_stop
                 if candle["high"] >= active_stop:
                     _close_entry(holding, candle["time"], active_stop, "Stop loss")
                 elif candle["low"] <= target:
@@ -6448,14 +6595,14 @@ def _live_monitor(stop_event: threading.Event) -> None:
     entries_logged = ""
     orders_logged = ""
     while not stop_event.is_set():
-        if _refresh_license_status()["active"]:
+        if _background_license_active():
             try:
                 _live_monitor_tick()
                 LIVE_MONITOR_STATE.update(
                     last_error="", last_run=datetime.now(IST).isoformat(timespec="seconds")
                 )
                 last_logged = ""
-            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            except Exception as exc:  # one bad tick must not stop the monitor
                 message = str(exc)
                 # "no session yet" is the normal state before the morning session exists.
                 if "has not been created yet" not in message:
@@ -6465,7 +6612,7 @@ def _live_monitor(stop_event: threading.Event) -> None:
                         _console_log(f"Live monitor: {message}")
             try:
                 _market_entries_tick()
-            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            except Exception as exc:
                 message = f"Saving entries: {exc}"
                 if message != entries_logged:
                     entries_logged = message
@@ -6474,7 +6621,7 @@ def _live_monitor(stop_event: threading.Event) -> None:
                 entries_logged = ""
             try:
                 _dhan_orders_tick()
-            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            except Exception as exc:
                 message = f"Dhan orders: {exc}"
                 if message != orders_logged:
                     orders_logged = message
@@ -7109,7 +7256,10 @@ def _session_scheduler_tick(
     "auto save" is on; otherwise it waits for the user's confirmation.
     """
     current = (current or datetime.now(IST)).astimezone(IST)
-    _refresh_gap_scenarios(path, current)
+    try:
+        _refresh_gap_scenarios(path, current)
+    except Exception as exc:  # the gap scheduler retries; session creation must still run
+        _console_log(f"Gap check: {exc}")
     with connect_db(path) as db:
         strategy = _read_strategy_settings(db)
         cutoff = _parse_session_cutoff(strategy["session_cutoff_time"])
@@ -7150,7 +7300,7 @@ def _session_scheduler_tick(
             SESSION_LAST_ATTEMPT[key] = current
         try:
             result = create_next_trade_session(path, current, trigger="automatic")
-        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        except Exception as exc:
             with SESSION_PREVIEW_LOCK:
                 SESSION_LAST_ERROR[key] = str(exc)[:500]
             _console_log(f"Automatic Dhan session preview failed: {exc}")
@@ -7189,6 +7339,7 @@ def _gap_scheduler(stop_event: threading.Event) -> None:
         if _license_snapshot()["active"]:
             try:
                 _refresh_gap_scenarios()
+                _refresh_missed_gap_scenarios()
                 last_logged = ""
             except Exception as exc:  # the check must keep retrying until it succeeds
                 message = f"Gap check: {exc}"
@@ -7198,22 +7349,36 @@ def _gap_scheduler(stop_event: threading.Event) -> None:
         stop_event.wait(GAP_SCHEDULER_SECONDS)
 
 
+def _background_license_active() -> bool:
+    """The scheduler loops must outlive any error, including a failed license check."""
+    try:
+        return bool(_refresh_license_status()["active"])
+    except Exception as exc:
+        _console_log(f"License check failed: {exc}")
+        return False
+
+
 def _session_scheduler(stop_event: threading.Event) -> None:
+    last_logged = ""
     while not stop_event.is_set():
-        if not _refresh_license_status()["active"]:
+        if not _background_license_active():
             stop_event.wait(30)
             continue
         try:
             _session_scheduler_tick()
-        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
-            _console_log(f"Automatic Dhan session creation failed: {exc}")
+            last_logged = ""
+        except Exception as exc:  # a missed run must be retried, never end this loop
+            message = f"Automatic Dhan session creation failed: {exc}"
+            if message != last_logged:
+                last_logged = message
+                _console_log(message)
         stop_event.wait(30)
 
 
 def _dhan_token_scheduler(stop_event: threading.Event) -> None:
     last_logged = ""
     while not stop_event.is_set():
-        if _refresh_license_status()["active"]:
+        if _background_license_active():
             try:
                 with connect_db() as db:
                     credentials = _load_dhan_credentials(db)
@@ -7227,7 +7392,7 @@ def _dhan_token_scheduler(stop_event: threading.Event) -> None:
                         _ensure_dhan_credentials(db)
                         _console_log("Dhan access token renewed automatically.")
                 last_logged = ""
-            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+            except Exception as exc:
                 if str(exc) != last_logged:
                     last_logged = str(exc)
                     _console_log(str(exc))
@@ -7236,7 +7401,7 @@ def _dhan_token_scheduler(stop_event: threading.Event) -> None:
 
 def _holiday_scheduler(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
-        if not _refresh_license_status()["active"]:
+        if not _background_license_active():
             stop_event.wait(60)
             continue
         try:
@@ -7254,8 +7419,10 @@ def _holiday_scheduler(stop_event: threading.Event) -> None:
                 _console_log(
                     f"Refreshed {result['count']} holidays from {result['source']}."
                 )
-        except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        except Exception as exc:
             _console_log(f"Automatic holiday refresh failed: {exc}")
+            stop_event.wait(300)
+            continue
         stop_event.wait(3600)
 
 
