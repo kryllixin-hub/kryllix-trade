@@ -3655,6 +3655,7 @@ class StrategyTests(unittest.TestCase):
                 raise KeyError("unexpected")
 
         with patch.object(app, "_refresh_gap_scenarios", side_effect=refresh), \
+                patch.object(app, "_strategy_enabled_at", return_value=True), \
                 patch.object(app, "_license_snapshot", return_value={"active": True}), \
                 patch.object(app, "_console_log"):
             app._gap_scheduler(stop)
@@ -3750,6 +3751,7 @@ class StrategyTests(unittest.TestCase):
         stop = MagicMock()
         stop.is_set.side_effect = [False, False, True]
         with patch.object(app, "_background_license_active", return_value=True), \
+                patch.object(app, "_strategy_enabled_at", return_value=True), \
                 patch.object(app, "_session_scheduler_tick", side_effect=[KeyError("x"), None]) as tick, \
                 patch.object(app, "_console_log"):
             app._session_scheduler(stop)
@@ -3965,6 +3967,131 @@ class StrategyTests(unittest.TestCase):
         secret = base64.b32encode(b"12345678901234567890").decode()
         self.assertEqual(app._generate_totp(secret, now=59), "287082")
 
+    def test_forced_token_renewal_respects_cooldown_and_recovers(self) -> None:
+        credentials = {
+            "client_id": "1234567890",
+            "pin": "123456",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+        }
+        authorized = {
+            **credentials,
+            "access_token": "new-token",
+            "access_token_expiry": (
+                datetime.now(app.IST) + timedelta(hours=24)
+            ).isoformat(),
+        }
+        with (
+            patch.dict(app.DHAN_TOKEN_STATE, last_attempt=None, last_error=""),
+            patch.object(app, "_load_dhan_credentials", return_value=credentials),
+            patch.object(app, "_save_dhan_credentials") as save,
+            patch.object(app.time, "monotonic", return_value=1000) as clock,
+            patch.object(
+                app, "_generate_dhan_token_with_totp",
+                side_effect=[
+                    app.DhanApiError("Token can be generated once every 2 minutes."),
+                    authorized,
+                ],
+            ) as generate,
+        ):
+            db = MagicMock()
+            with self.assertRaisesRegex(app.DhanApiError, "2 minutes"):
+                app._ensure_dhan_credentials(db, force=True)
+            clock.return_value = 1119
+            for force in (False, True):
+                with self.assertRaisesRegex(app.DhanApiError, "2 minutes"):
+                    app._ensure_dhan_credentials(db, force=force)
+            self.assertEqual(generate.call_count, 1)
+            save.assert_not_called()
+            clock.return_value = 1120
+            self.assertEqual(app._ensure_dhan_credentials(db, force=True), authorized)
+            self.assertEqual(generate.call_count, 2)
+            self.assertEqual(app.DHAN_TOKEN_STATE["last_error"], "")
+            save.assert_called_once_with(db, authorized)
+
+    def test_successful_token_generation_also_starts_cooldown(self) -> None:
+        credentials = {
+            "client_id": "1234567890",
+            "pin": "123456",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "access_token": "recent-token",
+            "access_token_expiry": (
+                datetime.now(app.IST) + timedelta(minutes=2)
+            ).isoformat(),
+        }
+        with (
+            patch.dict(app.DHAN_TOKEN_STATE, last_attempt=None, last_error=""),
+            patch.object(app.time, "monotonic", return_value=1000) as clock,
+            patch.object(app, "_load_dhan_credentials", return_value=credentials),
+            patch.object(app, "_save_dhan_credentials"),
+            patch.object(
+                app, "_generate_dhan_token_with_totp", return_value=credentials
+            ) as generate,
+        ):
+            def complete_generation(saved: dict[str, str]) -> dict[str, str]:
+                clock.return_value = 1020
+                return saved
+
+            generate.side_effect = complete_generation
+            db = MagicMock()
+            self.assertEqual(app._ensure_dhan_credentials(db, force=True), credentials)
+            clock.return_value = 1139
+            self.assertEqual(app._ensure_dhan_credentials(db), credentials)
+            with self.assertRaisesRegex(app.DhanApiError, "cooldown"):
+                app._ensure_dhan_credentials(db, force=True)
+            self.assertEqual(app.DHAN_TOKEN_STATE["last_attempt"], 1020)
+            generate.assert_called_once()
+
+    def test_forced_renewal_reuses_token_updated_while_waiting_for_lock(self) -> None:
+        credentials = {
+            "client_id": "1234567890",
+            "pin": "123456",
+            "totp_secret": "JBSWY3DPEHPK3PXP",
+            "access_token": "rejected-token",
+        }
+        authorized = {
+            **credentials,
+            "access_token": "new-token",
+            "access_token_expiry": (
+                datetime.now(app.IST) + timedelta(hours=24)
+            ).isoformat(),
+        }
+        with (
+            patch.dict(app.DHAN_TOKEN_STATE, last_attempt=1000, last_error=""),
+            patch.object(app.time, "monotonic", return_value=1001),
+            patch.object(
+                app, "_load_dhan_credentials", side_effect=[credentials, authorized]
+            ),
+            patch.object(app, "_generate_dhan_token_with_totp") as generate,
+        ):
+            self.assertEqual(
+                app._ensure_dhan_credentials(MagicMock(), force=True), authorized
+            )
+            generate.assert_not_called()
+
+    def test_resaving_unchanged_dhan_credentials_preserves_token(self) -> None:
+        with patch.object(
+            app, "_dpapi_transform", side_effect=lambda data, *, protect: data
+        ):
+            with app.connect_db(self.db_path) as db:
+                payload = {
+                    "client_id": "1234567890",
+                    "pin": "123456",
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                }
+                app.save_dhan_credentials(db, payload)
+                credentials = app._load_dhan_credentials(db)
+                credentials.update(
+                    access_token="saved-token",
+                    access_token_expiry=(
+                        datetime.now(app.IST) + timedelta(hours=24)
+                    ).isoformat(),
+                )
+                app._save_dhan_credentials(db, credentials)
+                app.save_dhan_credentials(db, {"client_id": payload["client_id"]})
+                self.assertEqual(app._load_dhan_credentials(db), credentials)
+                app.save_dhan_credentials(db, {**payload, "pin": "654321"})
+                self.assertNotIn("access_token", app._load_dhan_credentials(db))
+
     def test_expired_token_is_regenerated_from_saved_pin_and_totp(self) -> None:
         with patch.object(
             app, "_dpapi_transform", side_effect=lambda data, *, protect: data
@@ -4134,6 +4261,7 @@ class StrategyTests(unittest.TestCase):
             patch.object(app, "_APP_MUTEX_HANDLE", None),
             patch.object(app, "APP_SHUTDOWN_TOKEN", ""),
             patch.object(app, "initialize_db"),
+            patch.object(app, "_recover_interrupted_backtests"),
             patch.object(app, "ThreadingHTTPServer", return_value=server) as factory,
             patch.object(app, "_app_network_url", return_value=url),
             patch.object(app, "_write_runtime_state") as write_state,

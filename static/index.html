@@ -714,6 +714,232 @@
           <p class="disclaimer">This reference explains software behavior, not a recommendation to trade. Options involve substantial risk.</p>
         </section>
 
+        <section class="view" id="view-stock-overview">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-layers"/></svg></span><div><div class="eyebrow">GAINZALGO STOCK INTRADAY</div><h1>Overview</h1><p id="stock-overview-sub">The day's selected stocks and paper trades.</p></div></div>
+            <div class="heading-actions">
+              <button class="secondary-button" id="stock-refresh" type="button"><svg class="icon"><use href="#i-refresh"/></svg>Refresh now</button>
+              <button class="secondary-button" id="stock-rerank" type="button"><svg class="icon"><use href="#i-target"/></svg>Re-rank now</button>
+            </div>
+          </div>
+          <article class="panel stock-notice"><svg class="icon"><use href="#i-info"/></svg><p><strong>Independent strategy, paper trading only.</strong> This uses a 9/21 EMA crossover with ATR stop and target on Dhan stock candles. It is <em>not</em> the proprietary GainzAlgo V2 Alpha indicator, whose rules are not public. No orders are ever sent to Dhan.</p></article>
+          <div class="kpi-strip" id="stock-overview-kpis"></div>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-target"/></svg></span><div><h2>Stocks in play</h2><p id="stock-active-sub">Top-ranked stocks plus your manual watchlist.</p></div></div><span class="count-badge" id="stock-active-count">0 stocks</span></div>
+            <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Stock</th><th>Source</th><th class="num">Rank</th><th class="num">Turnover</th><th class="num">Volatility</th><th class="num">Last price</th><th class="num">Trades</th><th>Position</th><th class="num">P&amp;L · INR</th><th></th></tr></thead><tbody id="stock-active-body"></tbody></table></div>
+          </article>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-candles"/></svg></span><div><h2>Paper trades</h2><p>Every entry and exit for this session, with gross P&amp;L for the configured share quantity.</p></div></div><span class="count-badge" id="stock-trades-count">0 trades</span></div>
+            <div class="table-wrap"><table class="holdings-table"><thead><tr><th>Entry</th><th>Stock</th><th>Side</th><th class="num">Entry price</th><th class="num">Stop</th><th class="num">Target</th><th>Exit</th><th class="num">Exit / mark</th><th>Outcome</th><th class="num">P&amp;L · INR</th></tr></thead><tbody id="stock-overview-trades"></tbody></table></div>
+          </article>
+          <p class="disclaimer">Paper results are gross of brokerage, taxes and slippage and are for research only. Past performance does not predict future results.</p>
+        </section>
+
+        <section class="view" id="view-stock-picks">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-target"/></svg></span><div><div class="eyebrow">GAINZALGO STOCK INTRADAY</div><h1>Stock selection</h1><p>The system ranks a stock universe at the selection time and keeps the best few for the session. Add your own stocks to trade them as well.</p></div></div>
+            <div class="run-field"><label for="stock-picks-date">Session</label><input id="stock-picks-date" type="date"></div>
+          </div>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-chart"/></svg></span><div><h2>Ranked universe</h2><p id="stock-picks-sub">Liquidity (traded value) and volatility (day range) up to the selection time; the average of the two ranks decides the order.</p></div></div><span class="count-badge" id="stock-picks-count">0 ranked</span></div>
+            <div class="table-wrap"><table class="holdings-table"><thead><tr><th class="num">Rank</th><th>Stock</th><th>Selection</th><th class="num">Liquidity rank</th><th class="num">Volatility rank</th><th class="num">Turnover</th><th class="num">Range</th><th class="num">Price at selection</th></tr></thead><tbody id="stock-picks-body"></tbody></table></div>
+          </article>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-check"/></svg></span><div><h2>Manual watchlist</h2><p>These stocks are always paper-traded in addition to the automatic picks. Symbols are checked against Dhan's NSE equity list.</p></div></div><span class="count-badge" id="stock-manual-count">0 stocks</span></div>
+            <form id="stock-watchlist-form" class="stock-inline-form">
+              <input id="stock-watchlist-symbol" name="symbol" type="text" placeholder="e.g. TATAPOWER" maxlength="20" autocomplete="off" required>
+              <button class="primary-button" type="submit">Add stock</button>
+            </form>
+            <div class="stock-chips" id="stock-manual-list"></div>
+            <p class="form-help" id="stock-missing-note" hidden></p>
+          </article>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-database"/></svg></span><div><h2>Stock universe</h2><p>The stocks ranked each day. The default is the Nifty 50; replace it with any NSE symbols.</p></div></div><span class="count-badge" id="stock-universe-count">0 symbols</span></div>
+            <form id="stock-universe-form" class="cutoff-form stock-wide-form">
+              <label for="stock-universe-symbols">Symbols <span>comma, space or one per line</span></label>
+              <textarea id="stock-universe-symbols" rows="5" spellcheck="false"></textarea>
+              <div class="stock-button-row">
+                <button class="primary-button" type="submit">Save universe</button>
+                <button class="secondary-button" type="button" id="stock-universe-nse">Load Nifty 50 from NSE</button>
+                <button class="secondary-button" type="button" id="stock-universe-default">Reset to built-in Nifty 50</button>
+              </div>
+              <p class="form-help">A changed universe applies from the next ranking. Use <strong>Re-rank now</strong> on the Overview to rank today again; open paper positions of a stock that drops out are squared off at their last price.</p>
+            </form>
+          </article>
+        </section>
+
+        <section class="view" id="view-stock-trades">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-candles"/></svg></span><div><div class="eyebrow">GAINZALGO STOCK INTRADAY · PAPER TRADING</div><h1>Paper trades</h1><p>Everything the strategy has paper-traded, with the trade chart, entries, exits and totals. Nothing here places a real order.</p></div></div>
+          </div>
+          <article class="panel run-bar">
+            <form id="stock-paper-form" class="run-form">
+              <div class="run-field"><label for="stock-paper-from">From</label><input id="stock-paper-from" type="date" required></div>
+              <div class="run-field"><label for="stock-paper-to">To</label><input id="stock-paper-to" type="date" required></div>
+              <div class="chip-group" id="stock-paper-ranges" role="group" aria-label="Quick date ranges">
+                <button type="button" data-range="1">Today</button>
+                <button type="button" data-range="7">Last 7 days</button>
+                <button type="button" data-range="30">Last 30 days</button>
+              </div>
+              <button class="primary-button" type="submit"><svg class="icon"><use href="#i-refresh"/></svg>Load trades</button>
+            </form>
+          </article>
+          <div id="stock-paper-explorer"></div>
+        </section>
+
+        <section class="view" id="view-stock-backtest">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-flask"/></svg></span><div><div class="eyebrow">GAINZALGO STOCK INTRADAY · HISTORY</div><h1>Backtest</h1><p>Replays past sessions on Dhan 1-minute candles: it ranks the universe at the selection time each day, then paper-trades the picks with your current rules.</p></div></div>
+          </div>
+          <article class="panel run-bar">
+            <form id="stock-backtest-form" class="run-form">
+              <div class="run-field"><label for="stock-backtest-from">From</label><input id="stock-backtest-from" type="date" required></div>
+              <div class="run-field"><label for="stock-backtest-to">To</label><input id="stock-backtest-to" type="date" required></div>
+              <div class="run-field"><label for="stock-backtest-profile">Research settings</label><select id="stock-backtest-profile"><option value="current">Current saved rules</option><option value="research">Preview: 09:35 · 3-minute · both directions</option></select></div>
+              <div class="chip-group" id="stock-backtest-ranges" role="group" aria-label="Quick date ranges">
+                <button type="button" data-range="5">Last 5 days</button>
+                <button type="button" data-range="10">Last 10 days</button>
+                <button type="button" data-range="30">Last 30 days</button>
+              </div>
+              <button class="primary-button" type="submit" id="stock-run-backtest"><svg class="icon"><use href="#i-play"/></svg>Run backtest</button>
+              <span class="count-badge" id="stock-backtest-limit">Up to 31 days</span>
+            </form>
+            <div class="run-progress" id="stock-backtest-bar" hidden><span id="stock-backtest-fill"></span></div>
+            <p class="run-note" id="stock-backtest-note" role="status">No backtest run yet. It downloads 1-minute candles for the whole stock universe, so a run can take a minute or two. Results use today's strategy rules and are gross of costs.</p>
+            <p class="form-help">The research preview uses top 5, 1.5× ATR stop / 2.5× ATR target and the starting capital/risk defaults below. It does not save or enable live rules.</p>
+          </article>
+          <article class="panel" id="stock-comparison" hidden>
+            <div class="panel-heading"><div><h2>Baseline vs improved mode</h2><p>Same dates and market data, different selection, execution and sizing. No settings are changed by a backtest.</p></div></div>
+            <div class="table-wrap"><table><thead><tr><th>Mode</th><th class="num">Trades</th><th class="num">Net win rate</th><th class="num">Estimated net P&amp;L</th><th class="num">Daily net drawdown</th><th class="num">Profit-target days</th></tr></thead><tbody id="stock-comparison-body"></tbody></table></div>
+            <p class="form-help">Estimated fees: 0.05% per side; slippage: 0.02% per side. Actual brokerage, taxes and fills can differ. Target days include all requested trading sessions, including zero-trade days. Higher profit from larger positions is not proof of better signals.</p>
+            <div class="run-field"><label for="stock-backtest-mode">Inspect trades</label><select id="stock-backtest-mode"><option value="baseline">Baseline (fixed shares)</option><option value="improved">Improved (risk-sized)</option></select></div>
+          </article>
+          <div id="stock-backtest-explorer"></div>
+        </section>
+
+        <section class="view" id="view-stock-rules">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-sliders"/></svg></span><div><div class="eyebrow">GAINZALGO STOCK INTRADAY</div><h1>Strategy rules</h1><p>Candle size, position size, timing and indicator settings for this strategy. Changes re-apply to today's session on save.</p></div></div>
+          </div>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-sliders"/></svg></span><div><h2>Trading rules</h2><p>All times are IST. Paper trading only.</p></div></div></div>
+            <form id="stock-rules-form" class="stock-rules-grid">
+              <div class="run-field"><label for="stock-timeframe">Candle timeframe</label><select id="stock-timeframe" name="timeframe_minutes"></select></div>
+              <div class="run-field"><label for="stock-quantity">Shares per paper trade</label><input id="stock-quantity" name="quantity" type="number" min="1" max="100000" step="1" required></div>
+              <div class="run-field"><label for="stock-direction">Trade direction</label><select id="stock-direction" name="direction"><option value="both">Long and short</option><option value="long">Long only</option><option value="short">Short only</option></select></div>
+              <div class="run-field"><label for="stock-selection-time">Stock selection time</label><input id="stock-selection-time" name="selection_time" type="time" min="09:20" max="14:30" required></div>
+              <div class="run-field"><label for="stock-top-n">Stocks picked automatically</label><input id="stock-top-n" name="top_n" type="number" min="1" max="20" step="1" required></div>
+              <div class="run-field"><label for="stock-square-off">Square-off time</label><input id="stock-square-off" name="square_off_time" type="time" min="09:30" max="15:29" required></div>
+              <div class="run-field"><label for="stock-fast">Fast EMA period</label><input id="stock-fast" name="fast_period" type="number" min="2" max="200" step="1" required></div>
+              <div class="run-field"><label for="stock-slow">Slow EMA period</label><input id="stock-slow" name="slow_period" type="number" min="2" max="200" step="1" required></div>
+              <div class="run-field"><label for="stock-atr">ATR period</label><input id="stock-atr" name="atr_period" type="number" min="2" max="200" step="1" required></div>
+              <div class="run-field"><label for="stock-stop-mult">Stop loss · × ATR</label><input id="stock-stop-mult" name="stop_atr_mult" type="number" min="0.1" max="20" step="0.1" required></div>
+              <div class="run-field"><label for="stock-target-mult">Target · × ATR</label><input id="stock-target-mult" name="target_atr_mult" type="number" min="0.1" max="20" step="0.1" required></div>
+              <label class="switch-row stock-switch"><input type="checkbox" name="improved_mode"><span class="switch"></span><span><strong>Improved research mode</strong><small>Trend/volume filters, quality ranking, shared risk sizing and daily cutoffs. Backtest both modes before enabling. Saving replays today's session.</small></span></label>
+              <div class="run-field"><label for="stock-capital">Paper capital · ₹</label><input id="stock-capital" name="paper_capital" type="number" min="1" max="100000000" step="1" required></div>
+              <div class="run-field"><label for="stock-risk">Risk per trade · ₹</label><input id="stock-risk" name="risk_per_trade" type="number" min="1" max="100000000" step="1" required></div>
+              <div class="run-field"><label for="stock-daily-loss">Daily loss cutoff · ₹</label><input id="stock-daily-loss" name="daily_loss_limit" type="number" min="1" max="100000000" step="1" required></div>
+              <div class="run-field"><label for="stock-daily-profit">Daily profit lock · ₹</label><input id="stock-daily-profit" name="daily_profit_target" type="number" min="1" max="100000000" step="1" required></div>
+              <label class="switch-row stock-switch"><input type="checkbox" id="stock-auto-run" name="auto_run"><span class="switch"></span><span><strong>Paper-trade automatically</strong><small>Rank at the selection time and follow the session by itself while the app is running. When off, use Refresh now on the Overview.</small></span></label>
+              <div class="stock-button-row stock-form-actions">
+                <button class="primary-button" type="submit">Save rules</button>
+                <button class="secondary-button" type="button" id="stock-rules-reset">Restore defaults</button>
+                <button class="secondary-button" type="button" id="stock-rules-preview">Fill research profile (not saved)</button>
+              </div>
+            </form>
+            <p class="form-help">Defaults: 1-minute candles, 10 shares, long and short, selection at 09:30, 5 stocks, square-off at 15:15, 9/21 EMA, 14-period ATR, stop 1× ATR and target 2× ATR. Entries start from the selection time. The fast EMA must be shorter than the slow EMA, and the selection time earlier than the square-off time.</p>
+            <p class="form-help">Improved mode ignores fixed share quantity. Starting risk defaults: ₹1,00,000 capital without leverage, ₹250 per trade, ₹750 daily loss cutoff, ₹1,000 profit lock, at most 6 entries/day across all stocks and 25% capital per position. A target is not a minimum guaranteed profit; gaps can exceed loss limits.</p>
+          </article>
+          <article class="panel">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-target"/></svg></span><div><h2>Trade management</h2><p>How each paper trade is opened and closed.</p></div></div></div>
+            <ul class="rule-list">
+              <li>A signal forms when the fast EMA crosses the slow EMA on a closed candle. The paper entry is that candle's close; a half-formed candle never trades.</li>
+              <li>The stop is the entry minus (long) or plus (short) the stop multiple of the ATR at the signal; the target uses the target multiple on the other side. Levels are rounded to the ₹0.05 tick.</li>
+              <li>Exits fill at the planned level. A candle that touches both levels is booked as a stop loss. A gap through a level still books that level.</li>
+              <li>An opposite crossover closes an open trade at that candle's close and opens the reverse trade when the direction setting allows it.</li>
+              <li>Open trades are squared off at the last candle that closes by the square-off time. No entries are taken at or after it.</li>
+              <li>The previous trading day's candles warm up the indicators, so the first signals of the day are not delayed.</li>
+              <li>The rules above describe baseline mode. Improved mode requires EMA50 trend/slope, session VWAP, volume confirmation and directional efficiency; entries use the next candle's open with adverse slippage. Gap stops fill at the open, stops tighten after a 1R close for subsequent candles, and daily limits use estimated net P&amp;L across the portfolio.</li>
+            </ul>
+          </article>
+          <p class="disclaimer">Strategy calculations are for research and planning only. They do not place orders or provide financial advice.</p>
+        </section>
+
+        <section class="view" id="view-stock-docs">
+          <div class="page-heading">
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-info"/></svg></span><div><div class="eyebrow">GAINZALGO STOCK INTRADAY · REFERENCE</div><h1>Docs</h1><p>How stocks are picked, how signals and trades are formed, and what this strategy is and is not.</p></div></div>
+          </div>
+          <article class="panel docs-intro">
+            <strong>Read this first</strong>
+            <p>The name refers to the style of strategy: buy and sell signals with a stop and target. It is an <strong>independent approximation</strong>. The proprietary <em>GainzAlgo V2 Alpha</em> indicator does not publish its rules or an API, so it is not reproduced here and results will differ from it. Everything below is paper trading on Dhan market data; the app never sends orders for this strategy.</p>
+            <nav class="docs-toc" aria-label="Docs contents">
+              <a href="#stock-docs-flow">Daily flow</a>
+              <a href="#stock-docs-selection">Stock selection</a>
+              <a href="#stock-docs-signals">Signals</a>
+              <a href="#stock-docs-trades">Entries &amp; exits</a>
+              <a href="#stock-docs-pnl">P&amp;L</a>
+              <a href="#stock-docs-limits">Limits</a>
+            </nav>
+          </article>
+          <article class="panel docs-panel" id="stock-docs-flow">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-calendar"/></svg></span><div><h2>1. Daily flow</h2><p>Everything runs in IST on NSE trading days only.</p></div></div></div>
+            <ol>
+              <li>At the selection time (default 09:30) the app downloads each universe stock's candles since 09:15 and ranks them.</li>
+              <li>The top-ranked stocks (default 5) and your manual watchlist become the day's stocks.</li>
+              <li>The app replays the session from Dhan's 1-minute candles about every 30 seconds, so entries and exits appear as candles close. A desktop alert is shown for fresh entries, targets and stop losses.</li>
+              <li>At the square-off time (default 15:15) any open paper trade is closed and the day is final.</li>
+            </ol>
+            <p>If the app starts late, it ranks and replays the session from the candles already on file, so the result matches a run that was open all day.</p>
+          </article>
+          <article class="panel docs-panel" id="stock-docs-selection">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-target"/></svg></span><div><h2>2. Stock selection</h2><p>Liquid stocks that are actually moving.</p></div></div></div>
+            <ul>
+              <li><strong>Liquidity</strong> is traded value: the sum of close × volume of every 1-minute candle from 09:15 to the selection time.</li>
+              <li><strong>Volatility</strong> is the day range so far: (highest high − lowest low) ÷ the opening price, as a percentage.</li>
+              <li>Each stock gets a rank for each measure (1 is best). The two ranks are averaged; the lowest average wins and ties go to the more liquid stock.</li>
+              <li>Symbols that Dhan has no data for are skipped. Symbols not found in Dhan's NSE equity list are reported on the Stock selection page.</li>
+              <li>The pick is fixed for the session. <strong>Re-rank now</strong> repeats it on demand; open paper trades of a stock that drops out are closed at their last price.</li>
+              <li><strong>Improved mode:</strong> candidates need at least 5 closed minutes, ₹1 crore traded value, a 0.3–4% opening range, directional efficiency ≥0.25 and volume ≥0.8× the previous available session's same opening window. Missing prior volume disqualifies automatic selection. Weights: liquidity 30%, volatility 20%, efficiency 30%, relative volume 20%. Direction-only mode also screens opening momentum. Fewer than the configured number may qualify; manual stocks still face entry and risk filters.</li>
+            </ul>
+          </article>
+          <article class="panel docs-panel" id="stock-docs-signals">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-trend-up"/></svg></span><div><h2>3. Signals</h2><p>EMA crossover with an ATR volatility measure.</p></div></div></div>
+            <ul>
+              <li>Candles of the chosen timeframe (1, 3, 5 or 15 minutes) are built from 1-minute data and aligned to the 09:15 open.</li>
+              <li>The EMAs start from a simple average of their first candles. <strong>ATR</strong> uses Wilder smoothing of the true range.</li>
+              <li>A <strong>long</strong> signal is the fast EMA crossing above the slow EMA; a <strong>short</strong> signal is the reverse. Signals are evaluated only on closed candles and never change afterwards.</li>
+              <li>No signal is raised while the ATR is zero or still warming up.</li>
+              <li><strong>Improved mode:</strong> crossover direction must agree with EMA50 and its 5-bar slope, and price must be on the correct side of session VWAP within 2 ATR. Current volume must be ≥1.2× the previous 20 session bars' average, ATR must be 0.1–2% of price, directional body ≥0.25 ATR, and 10-bar directional efficiency ≥0.3. Inputs use only that candle and earlier data. These filters may reduce trades; a higher win rate is not assured.</li>
+            </ul>
+          </article>
+          <article class="panel docs-panel" id="stock-docs-trades">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-check"/></svg></span><div><h2>4. Entries and exits</h2><p>One open paper position per stock at a time.</p></div></div></div>
+            <ul>
+              <li><strong>Entry:</strong> at the signal candle's close, from the selection time until the square-off time.</li>
+              <li><strong>Stop and target:</strong> entry ∓ stop multiple × ATR and entry ± target multiple × ATR (defaults 1× and 2×). Short trades mirror long trades.</li>
+              <li><strong>Exit:</strong> stop loss, target, an opposite signal, or the square-off. Both levels in one candle count as a stop loss.</li>
+              <li><strong>Direction:</strong> long and short, long only, or short only. A signal against an open trade always closes it.</li>
+            </ul>
+          </article>
+          <article class="panel docs-panel" id="stock-docs-pnl">
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-chart"/></svg></span><div><h2>5. P&amp;L</h2><p>Gross points × the configured number of shares.</p></div></div></div>
+            <ul>
+              <li>Long: exit − entry. Short: entry − exit. Open trades are marked at the last closed candle.</li>
+              <li>Results exclude brokerage, taxes, exchange charges and slippage. Real fills would differ.</li>
+              <li>Win rate counts closed trades only. Profit factor is gross profit divided by gross loss. Drawdown is the largest peak-to-trough fall of the running P&amp;L.</li>
+            </ul>
+          </article>
+          <article class="panel docs-panel" id="stock-docs-limits">
+            <div class="panel-heading"><div><span class="panel-icon mint"><svg class="icon"><use href="#i-shield"/></svg></span><div><h2>6. Limits</h2><p>What to keep in mind before trusting a result.</p></div></div></div>
+            <ul>
+              <li>This is paper trading. It needs a Dhan account with an active Data API plan, an authorized token, and an internet connection.</li>
+              <li>Backtests apply today's rules and watchlist to every past day, and fills at the planned levels are optimistic; they are not a promise of future results.</li>
+              <li>Changing a rule re-applies to the whole current session on the next refresh, including trades already shown.</li>
+              <li>Intraday trading in equities carries a high risk of loss. This is not financial advice.</li>
+            </ul>
+          </article>
+        </section>
+
         <section class="view" id="view-settings">
           <div class="page-heading">
             <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-settings"/></svg></span><div><div class="eyebrow">SHARED APP SETTINGS</div><h1>Settings &amp; data</h1><p>Activate your license to unlock the workspace. Dhan, alerts and the holiday calendar are shared by every strategy.</p></div></div>
@@ -721,6 +947,7 @@
           <div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Settings sections">
             <button type="button" class="active" role="tab" data-settings-tab="license"><svg class="icon"><use href="#i-key"/></svg>License</button>
             <button type="button" role="tab" data-settings-tab="dhan"><svg class="icon"><use href="#i-link"/></svg>Dhan</button>
+            <button type="button" role="tab" data-settings-tab="strategies"><svg class="icon"><use href="#i-sliders"/></svg>Strategies</button>
             <button type="button" role="tab" data-settings-tab="alerts"><svg class="icon"><use href="#i-bell"/></svg>Alerts</button>
             <button type="button" role="tab" data-settings-tab="calendar"><svg class="icon"><use href="#i-calendar"/></svg>Holiday calendar</button>
             <button type="button" role="tab" data-settings-tab="backup"><svg class="icon"><use href="#i-database"/></svg>Backup</button>
@@ -777,6 +1004,11 @@
             <p class="integration-note" id="dhan-help">With PIN and TOTP saved, the access token is renewed automatically whenever the app is running. No order-placement endpoints are used.</p>
           </article>
 
+          <article class="panel" data-settings-panel="strategies" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-sliders"/></svg></span><div><h2>Strategy master switches</h2><p>Control each strategy independently. These switches do not overwrite its saved rules.</p></div></div></div>
+            <div id="strategy-controls"></div>
+            <p class="form-help">Off stops strategy-specific browser polling, background data calls, backtests and manual trading actions. Open paper/live-test positions, tracked Dhan positions and pending orders must be resolved first. Active work must finish before switching Off. Shared licensing, calendar and connection checks are separate; automatic Dhan token renewal pauses when all strategies are Off.</p>
+          </article>
           <article class="panel" data-settings-panel="alerts" hidden>
             <div class="panel-heading">
               <div><span class="panel-icon blue"><svg class="icon"><use href="#i-bell"/></svg></span><div><h2>Desktop alerts</h2><p>Native notifications for live trading days.</p></div></div>
@@ -846,5 +1078,6 @@
     <script src="/static/vendor/lightweight-charts.js"></script>
     <script src="/static/trading-chart.js"></script>
     <script src="/static/app.js" defer></script>
+    <script src="/static/stock.js" defer></script>
   </body>
 </html>

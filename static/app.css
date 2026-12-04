@@ -568,6 +568,31 @@ form + .integration-note { margin-top: 16px; }
 .leg-pill { min-width: 46px; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; text-align: center; }
 .leg-pill.put { color: var(--success); background: var(--success-bg); }
 .leg-pill.call { color: var(--accent-text); background: var(--accent-bg); }
+.leg-pill.long { color: var(--success); background: var(--success-bg); }
+.leg-pill.short { color: var(--danger); background: var(--danger-bg); }
+.stock-notice { display: flex; align-items: flex-start; gap: 12px; border-left: 4px solid var(--accent); background: var(--accent-bg); }
+.stock-notice .icon { width: 18px; height: 18px; flex: 0 0 18px; margin-top: 2px; color: var(--accent-text); }
+.stock-notice p { margin: 0; color: var(--text); font-size: 13px; line-height: 1.6; }
+.stock-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.stock-chip { padding: 5px 12px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border-strong); border-radius: 15px; color: var(--text); background: var(--surface-2); font-size: 12px; font-weight: 650; }
+.stock-chip.open { border-color: var(--accent); color: var(--accent-text); background: var(--accent-bg); }
+.stock-chip button { width: 18px; height: 18px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 50%; color: var(--text-2); background: transparent; }
+.stock-chip button:hover { color: var(--danger); background: var(--danger-bg); }
+.stock-chip .icon { width: 12px; height: 12px; }
+.stock-inline-form { margin-bottom: 14px; display: flex; align-items: center; gap: 10px; }
+.stock-inline-form input { width: 240px; max-width: 100%; height: 36px; padding: 0 11px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); outline: 0; color: var(--text); background: var(--surface); text-transform: uppercase; }
+.stock-wide-form { max-width: 760px; }
+.stock-wide-form textarea { width: 100%; padding: 10px 11px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); outline: 0; color: var(--text); background: var(--surface); font: 12px/1.6 Consolas, "Courier New", monospace; resize: vertical; }
+.stock-wide-form textarea:focus, .stock-inline-form input:focus, .run-field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+.stock-button-row { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+.stock-rules-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px 18px; }
+.run-field select, .run-field input[type="number"], .run-field input[type="time"] { width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); outline: 0; color: var(--text); background: var(--surface); }
+.stock-switch { grid-column: 1 / -1; margin: 4px 0 0; }
+.stock-form-actions { grid-column: 1 / -1; margin-top: 0; }
+.stock-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+.stock-two-col .panel { margin-bottom: 0; }
+.holdings-table small.sub { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 900px) { .stock-two-col { grid-template-columns: 1fr; } }
 .tone { font-style: normal; }
 .tone.win { color: var(--success); }
 .tone.loss { color: var(--danger); }

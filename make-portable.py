@@ -20,6 +20,7 @@ def _files(root: Path, version: str) -> list[tuple[str, bytes, int]]:
     """Returns (path inside the zip, content, unix mode) for everything that ships."""
     entries: list[tuple[str, bytes, int]] = [
         ("app.py", (root / "app.py").read_bytes(), 0o644),
+        ("stock_intraday.py", (root / "stock_intraday.py").read_bytes(), 0o644),
         ("version.txt", f"{version}\n".encode("ascii"), 0o644),
     ]
     for path in sorted((root / "static").rglob("*")):

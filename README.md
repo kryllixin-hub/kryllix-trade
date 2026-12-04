@@ -179,8 +179,13 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
    minute, and renews it automatically (also on app start and before any
    Dhan request), so you never authorize again. If renewal fails the error is
    shown in Settings and the Overview banner, and it is retried every two
-   minutes. If Dhan invalidates a token early, the app renews it and retries
-   the failed request once. Leaving the PIN/TOTP fields blank on a later save
+   minutes. All token-generation attempts, including forced renewal after an
+   invalid token, respect a two-minute cooldown after the previous attempt
+   finishes. During that cooldown a still-valid token remains usable for
+   ordinary requests. If Dhan invalidates a token early, renewal waits for
+   the cooldown; after successful renewal the failed request is retried once.
+   Saving unchanged credentials preserves the existing token rather than
+   generating another. Leaving the PIN/TOTP fields blank on a later save
    keeps the saved values.
 3. **Alternative: browser consent.** Under *Alternative: browser consent with
    API key*, enter an API key/secret registered with the Redirect URL
@@ -308,6 +313,111 @@ tick timestamps. Ambiguous candles use conservative stop-first handling, and
 the entry candle cannot claim a target reached before the entry. If Dhan has no
 intraday history for an exact saved contract, that trade is reported as a data
 gap rather than estimated from daily candles.
+
+## Strategy master switches
+
+**Settings & data → Strategies** independently enables or disables each
+strategy. Both default to On, preserving existing behavior; the switches are
+stored in SQLite and included in backups. They are separate from automatic
+paper trading, desktop alerts and the options strategy's individual order switches.
+
+When Off, that strategy's navigation/actions, browser polling, background data
+requests and manual API routes are blocked. Disabled routes return HTTP 409.
+Shared licensing, holiday/calendar and connection checks remain available;
+automatic Dhan token renewal pauses when every strategy is Off. Re-enabling
+does not change saved trading rules and lets normal processing resume.
+
+Switching Off is refused while requests/backtests are active or locally recorded
+stock, holdings or live-test positions are open. For the options strategy's
+tracked Dhan contracts/orders, the app also checks live net positions and pending
+orders **before** disabling. A failed or malformed broker check leaves it On.
+Untracked, externally placed positions cannot be attributed to this strategy.
+No position is closed and no broker order is placed/cancelled by a master switch.
+The app refuses the change instead; resolve positions/orders and retry.
+
+## Gainzalgo Stock Intraday (paper trading)
+
+A second strategy in the sidebar, for NSE **stocks, intraday, paper trading
+only**; it never sends an order. It is an **independent approximation**: the
+proprietary GainzAlgo V2 Alpha indicator publishes neither its rules nor an
+API, so it is not reproduced and results will differ from it. Pages:
+
+- **Overview** – the day's stocks, status, paper trades and gross P&L, with
+  *Refresh now* and *Re-rank now*.
+- **Stock selection** – the ranked universe for any session, the **manual
+  watchlist** (always traded in addition to the automatic picks; symbols are
+  checked against Dhan's NSE EQ list) and the **universe** (default Nifty 50,
+  editable; load the current list from NSE or reset to the built-in one).
+- **Paper trades** – every trade over a date range with a trade chart, entry
+  and exit markers, totals by session and by stock, an equity curve and CSV.
+- **Backtest** – replays up to 31 calendar days on Dhan 1-minute candles,
+  ranking the universe each day at the selection time, using today's rules.
+- **Strategy rules** and **Docs**.
+
+How it works, with the defaults (all configurable under **Strategy rules**):
+
+- At the **selection time (09:30 IST)** each universe stock is ranked by the
+  average of its liquidity rank (traded value, close × volume, since 09:15) and
+  its volatility rank (day range ÷ open). The top **5** and the manual
+  watchlist are paper-traded for the session.
+- Candles are **1 minute** (1, 3, 5 or 15). A **9/21 EMA crossover** on a
+  closed candle opens a long or short paper trade of **10 shares** at that
+  candle's close, with the stop at **1× ATR(14)** and the target at **2× ATR**.
+  A candle touching both levels books the stop; an opposite crossover reverses;
+  open trades are squared off at **15:15**. The previous trading day warms up
+  the indicators. P&L is gross of fees and slippage.
+- While the app runs, it refreshes about every 30 seconds, shows desktop alerts
+  for entries, targets and stop losses, and catches up from candle history if
+  it starts late. Rule changes re-apply to the current session on save.
+
+It needs an authorized Dhan token with a Data API plan. Paper trades, picks and
+backtest runs (the latest 10) are stored in the local database and included in
+backups.
+
+### Improved stock research mode
+
+This is opt-in under **Strategy rules**; existing settings remain in baseline
+mode. Backtests automatically compare baseline and improved mode on the same
+downloaded data without changing live rules. The trade inspector can switch
+between both results, including their separate picks and quantities.
+Choose **Preview: 09:35 · 3-minute · both directions** to compare the research
+profile without saving it (top 5, 1.5× ATR stop, 2.5× ATR target and the starting
+risk defaults). **Fill research profile** on Strategy rules only edits the form;
+it requires an explicit Save to affect paper trading.
+
+- Ranking screens for at least 5 closed minutes, ₹1 crore turnover, 0.3–4%
+  opening range, directional efficiency at least 0.25 and relative volume
+  at least 0.8 against the previous available session's same opening window.
+  Missing prior volume fails this screen. Rank weights are liquidity 30%,
+  volatility 20%, efficiency 30%, relative volume 20%; direction-only settings
+  also require matching opening momentum. Fewer than `top_n` may qualify.
+- Entries require a crossover aligned with EMA50 and its 5-bar slope, session
+  VWAP within 2 ATR, volume at least 1.2 times the previous 20 session bars'
+  average, ATR/price 0.1–2%, directional body at least 0.25 ATR, and 10-bar
+  directional efficiency at least 0.3. The next candle's open fills the entry;
+  only completed candles are replayed, so live reporting can lag that entry.
+- Shares are sized using the actual rounded stop distance plus estimated
+  costs, with no leverage. Starting defaults are ₹100,000 paper capital,
+  ₹250 risk/trade, ₹750 daily loss cutoff and ₹1,000 daily profit lock.
+  Capital and outstanding stop risk are shared across automatic and manual
+  stocks, with at most 25% capital per position and six entries per day.
+  Entries also require estimated net reward at least 1.2 times cost-buffered risk.
+- Estimated net marked P&L triggers daily cutoffs, closing positions and
+  blocking later entries. Stop gaps fill at the open; both-level candles
+  use the stop. After a 1R favorable close, the stop tightens to a
+  cost-buffered entry level for subsequent candles only. Slippage is 0.02%
+  adverse per side, estimated fees 0.05% per side, not actual broker charges.
+- Comparison includes estimated net P&L, net win rate, end-of-day net
+  drawdown and target-hit days over **all** requested trading sessions.
+  Baseline net estimates deduct the same fee/slippage assumptions; improved
+  fills already include slippage. Gross figures still exclude estimated fees.
+
+These are research hypotheses, not proven performance improvements. Larger
+positions can increase both profit and loss. ₹700–₹1,000 is not a guaranteed
+daily minimum, cutoffs may overshoot on gaps or delayed data, and fewer trades
+may mean zero-profit days. Validate several date ranges, especially a later
+out-of-sample period, before explicitly enabling improved mode. Saving rules
+replays today's session; it does not preserve an immutable live execution log.
 
 The **Live test · Today** tab tracks the current saved or previewed PUT/CALL
 setups using Dhan option quotes and 1-minute candles while the page is open. It

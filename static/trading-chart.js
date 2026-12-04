@@ -338,11 +338,12 @@
           : [];
       const many = entries.length > 1;
       for (const entry of entries) {
+        const long = (entry.side || trade?.side) === "long";
         const entryTime = snapTime(this.data, toChartTime(entry.entry_time), this.timeframe);
         if (entryTime !== null) {
           markers.push({
-            time: entryTime, position: "aboveBar", shape: "arrowDown", color: "#2962ff",
-            text: `${many ? `#${entry.sequence} ` : ""}Sell ${entry.entry_price != null ? price.format(entry.entry_price) : ""}`.trim(),
+            time: entryTime, position: long ? "belowBar" : "aboveBar", shape: long ? "arrowUp" : "arrowDown", color: "#2962ff",
+            text: `${many ? `#${entry.sequence} ` : ""}${long ? "Buy" : "Sell"} ${entry.entry_price != null ? price.format(entry.entry_price) : ""}`.trim(),
           });
         }
         if (entry.status === "closed" && entry.exit_time) {
@@ -350,7 +351,7 @@
           if (exitTime !== null) {
             const profit = Number(entry.pnl) > 0;
             markers.push({
-              time: exitTime, position: "belowBar", shape: "arrowUp", color: profit ? "#089981" : "#f23645",
+              time: exitTime, position: long ? "aboveBar" : "belowBar", shape: long ? "arrowDown" : "arrowUp", color: profit ? "#089981" : "#f23645",
               text: `${many ? `#${entry.sequence} ` : ""}${entry.exit_reason || "Exit"} ${entry.exit_price != null ? price.format(entry.exit_price) : ""}`.trim(),
             });
           }

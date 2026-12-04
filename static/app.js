@@ -9,6 +9,8 @@ const state = {
   automation: null,
   integrationSettings: null,
   strategySettings: null,
+  strategyControls: null,
+  holidays: [],
   license: null,
   backtest: null,
   backtestAvailability: null,
@@ -52,6 +54,22 @@ const STRATEGIES = [
       ["report", "Market Report", "trend-up"],
       ["rules", "Strategy rules", "sliders"],
       ["docs", "Docs", "info"],
+    ],
+  },
+  {
+    id: "gainzalgo-stock-intraday",
+    name: "Gainzalgo Stock Intraday",
+    icon: "G",
+    tagline: "Stock intraday · paper trading",
+    description: "Ranks a stock universe each morning, then paper-trades the best few with an EMA crossover and ATR stop and target. Independent of the proprietary GainzAlgo V2 Alpha indicator; no real orders.",
+    usesSession: false,
+    views: [
+      ["stock-overview", "Overview", "layers"],
+      ["stock-picks", "Stock selection", "target"],
+      ["stock-trades", "Paper trades", "candles"],
+      ["stock-backtest", "Backtest", "flask"],
+      ["stock-rules", "Strategy rules", "sliders"],
+      ["stock-docs", "Docs", "info"],
     ],
   },
 ];
@@ -102,7 +120,7 @@ let sessionCalendarMonth = "";
 
 function sessionDateContext() {
   const today = state.automation?.current_ist?.slice(0, 10) || todayString();
-  const holidayEntries = state.dashboard?.holidays || [];
+  const holidayEntries = state.holidays.length ? state.holidays : state.dashboard?.holidays || [];
   const holidays = new Map(holidayEntries.map((holiday) => [holiday.date, holiday.description]));
   const next = new Date(`${today}T12:00:00`);
   do {
@@ -235,6 +253,10 @@ function notify(message, type = "success") {
 }
 
 async function request(path, options = {}) {
+  const owner = strategyApiOwner(path);
+  if (owner && !strategyEnabled(owner)) {
+    throw new Error("This strategy is Off. Enable it under Settings & data → Strategies.");
+  }
   const response = await fetch(path, {
     ...options,
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -246,6 +268,13 @@ async function request(path, options = {}) {
     throw new Error(`Unexpected server response (${response.status}).`);
   }
   if (!response.ok) {
+    if (result.strategy_disabled && state.strategyControls) {
+      const strategy = state.strategyControls.strategies.find((item) => item.id === result.strategy_disabled);
+      if (strategy) {
+        strategy.enabled = false;
+        applyStrategyControls(state.strategyControls);
+      }
+    }
     if (response.status === 403 && result.license_required) {
       applyLicenseStatus({ active: false, message: result.error });
     }
@@ -256,6 +285,63 @@ async function request(path, options = {}) {
 
 /* ───────── Navigation ───────── */
 
+function strategyEnabled(id) {
+  return state.strategyControls?.strategies.some((item) => item.id === id && item.enabled) === true;
+}
+
+function strategyApiOwner(path) {
+  const route = path.split("?")[0];
+  if (route.startsWith("/api/stock/")) return "gainzalgo-stock-intraday";
+  if (["/api/dashboard", "/api/strategy-settings", "/api/automation-history", "/api/dhan-orders",
+    "/api/nifty-live", "/api/dhan/create-session", "/api/dhan/save-session"].includes(route)
+    || ["/api/backtest", "/api/live-test", "/api/market-holdings", "/api/market-report", "/api/sessions"]
+      .some((prefix) => route === prefix || route.startsWith(`${prefix}/`))) return "nifty-two-day-premium";
+  return null;
+}
+
+function applyStrategyControls(data) {
+  const changed = !state.strategyControls || data.strategies.some((item) =>
+    item.enabled !== state.strategyControls.strategies.find((previous) => previous.id === item.id)?.enabled);
+  state.strategyControls = data;
+  if (changed) {
+    renderNavigation();
+    const view = document.querySelector(".view.active")?.id.replace("view-", "");
+    document.querySelectorAll("#sidebar [data-view]").forEach((button) =>
+      button.classList.toggle("active", button.dataset.view === view));
+    const owner = strategyForView(view);
+    document.querySelectorAll(".nav-group").forEach((group) =>
+      group.classList.toggle("current", group.dataset.strategy === owner?.id));
+  }
+  setHtml("#strategy-controls", data.strategies.map((strategy) => `
+    <label class="switch-row">
+      <input type="checkbox" data-strategy-enabled="${h(strategy.id)}"${strategy.enabled ? " checked" : ""}>
+      <span class="switch"></span>
+      <span><strong>${h(strategy.name)} · ${strategy.enabled ? "On" : "Off"}</strong>
+        <small>${strategy.open_positions ? `${integer(strategy.open_positions)} locally recorded open position(s); cannot switch Off.` : "Off blocks strategy polling, data downloads and trade actions."}</small></span>
+    </label>`).join(""));
+  if (!strategyEnabled("nifty-two-day-premium")) {
+    window.clearInterval(state.backtestTimer);
+    state.backtestTimer = null;
+  }
+  if (!strategyEnabled("gainzalgo-stock-intraday") && typeof stockState !== "undefined") {
+    window.clearInterval(stockState.backtestTimer);
+    stockState.backtestTimer = null;
+  }
+  const active = document.querySelector(".view.active")?.id.replace("view-", "");
+  const owner = strategyForView(active);
+  if (owner && !strategyEnabled(owner.id)) {
+    navigate("settings");
+    selectSettingsTab("strategies");
+  }
+  renderHome();
+}
+
+async function refreshStrategyControls() {
+  const data = await request("/api/strategies");
+  applyStrategyControls(data);
+  return data;
+}
+
 function strategyForView(view) {
   return STRATEGIES.find((strategy) => strategy.views.some(([id]) => id === view));
 }
@@ -265,10 +351,10 @@ function renderNavigation() {
     <div class="nav-group" data-strategy="${h(strategy.id)}">
       <button class="strategy-card" type="button" data-strategy-toggle="${h(strategy.id)}" aria-expanded="true">
         <span class="strategy-icon">${h(strategy.icon)}</span>
-        <span><strong>${h(strategy.name)}</strong><small>${h(strategy.tagline)}</small></span>
+        <span><strong>${h(strategy.name)}</strong><small>${strategyEnabled(strategy.id) ? h(strategy.tagline) : "Off · enable in Settings"}</small></span>
         ${icon("chevron", "strategy-arrow")}
       </button>
-      <div class="strategy-subnav" aria-label="${h(strategy.name)} pages">
+      <div class="strategy-subnav" aria-label="${h(strategy.name)} pages"${strategyEnabled(strategy.id) ? "" : " hidden"}>
         ${strategy.views.map(([view, label, glyph]) =>
           `<button class="nav-subitem" data-view="${h(view)}" type="button">${icon(glyph)}${h(label)}</button>`).join("")}
       </div>
@@ -282,7 +368,7 @@ function viewTitle(view) {
   const label = strategy?.views.find(([id]) => id === view)?.[1] || "";
   const sessionDate = document.querySelector("#session-date")?.value;
   return strategy
-    ? `${strategy.name} › ${label}${sessionDate ? ` › ${dateLabel(sessionDate)}` : ""}`
+    ? `${strategy.name} › ${label}${sessionDate && strategy.usesSession !== false ? ` › ${dateLabel(sessionDate)}` : ""}`
     : "Dashboard";
 }
 
@@ -309,7 +395,14 @@ function navigate(view) {
 }
 
 function showView(view) {
+  const owner = strategyForView(view);
+  if (owner && !strategyEnabled(owner.id)) {
+    navigate("settings");
+    selectSettingsTab("strategies");
+    return;
+  }
   navigate(view);
+  if (view.startsWith("stock-") && typeof stockShowView === "function") stockShowView(view);
   if (view === "dashboard") {
     refreshAutomation().catch(() => {});
     refreshHome().catch((error) => notify(error.message, "error"));
@@ -402,6 +495,12 @@ function renderNseLiveQuote() {
 }
 
 async function refreshNseLiveQuote() {
+  if (!strategyEnabled("nifty-two-day-premium")) {
+    state.niftyLiveQuote = null;
+    state.niftyLiveError = "NIFTY strategy is Off.";
+    renderNseLiveQuote();
+    return;
+  }
   const status = state.automation;
   const { minutes } = istClock();
   const marketOpen = status?.is_market_day && minutes >= 555 && minutes < 930;
@@ -580,6 +679,7 @@ async function refreshLicenseStatus() {
 }
 
 async function refreshDashboard() {
+  if (!strategyEnabled("nifty-two-day-premium")) return;
   const selectedDate = document.querySelector("#session-date").value || todayString();
   state.dashboard = await request(`/api/dashboard?date=${encodeURIComponent(selectedDate)}`);
   renderDashboard();
@@ -587,8 +687,14 @@ async function refreshDashboard() {
 
 async function refreshHome() {
   const date = state.automation?.preferred_session_date || todayString();
-  state.home = await request(`/api/dashboard?date=${encodeURIComponent(date)}`);
-  state.liveTest = await request("/api/live-test").catch(() => state.liveTest);
+  if (strategyEnabled("nifty-two-day-premium")) {
+    state.home = await request(`/api/dashboard?date=${encodeURIComponent(date)}`);
+    state.liveTest = await request("/api/live-test").catch(() => state.liveTest);
+  } else {
+    state.home = null;
+    state.liveTest = null;
+  }
+  if (strategyEnabled("gainzalgo-stock-intraday") && typeof refreshStockOverview === "function") await refreshStockOverview().catch(() => {});
   renderHome();
 }
 
@@ -600,6 +706,10 @@ async function refreshAutomation() {
 
 async function refreshIntegrationSettings() {
   state.integrationSettings = await request("/api/integration-settings");
+  if (state.integrationSettings.holidays) {
+    state.holidays = state.integrationSettings.holidays;
+    renderHolidays(state.holidays);
+  }
   const holidayForm = document.querySelector("#holiday-source-form");
   if (document.activeElement !== holidayForm.elements.holiday_source_url) {
     holidayForm.elements.holiday_source_url.value =
@@ -624,6 +734,7 @@ function syncSessionAutomationToggles() {
 }
 
 async function refreshStrategySettings() {
+  if (!strategyEnabled("nifty-two-day-premium")) return;
   state.strategySettings = await request("/api/strategy-settings");
   document.querySelector("#session-cutoff-time").value =
     state.strategySettings.session_cutoff_time;
@@ -1499,6 +1610,10 @@ function applyReportRange(range) {
 }
 
 async function downloadReport(format, button) {
+  if (!strategyEnabled("nifty-two-day-premium")) {
+    notify("This strategy is Off. Enable it in Settings before exporting its report.", "error");
+    return;
+  }
   const query = new URLSearchParams({ format, outcome: state.reportFilter });
   const from = document.querySelector("#report-from").value;
   const to = document.querySelector("#report-to").value;
@@ -1599,6 +1714,11 @@ function renderAutomation() {
       : status.credentials_configured ? "Authorization required" : "Not connected";
   renderHome();
   updateTopChips();
+  if (!strategyEnabled("nifty-two-day-premium")) {
+    title.textContent = "NIFTY strategy is Off";
+    detail.textContent = "Enable it under Settings & data → Strategies. No strategy requests are running.";
+    return;
+  }
   if (building) {
     title.textContent = `Fetching Dhan data · ${dateLabel(status.preferred_session_date)}`;
     detail.textContent = "Downloading NIFTY candles and option-chain data from Dhan. This can take a few minutes; the page updates when it finishes.";
@@ -1697,13 +1817,15 @@ async function initializeApp() {
     // so a refresh never flashes Settings before the real landing page.
     const license = await refreshLicenseStatus();
     if (license.active) {
+      await refreshStrategyControls();
       await refreshAutomation();
       await refreshIntegrationSettings();
       await refreshStrategySettings();
       setSessionDate(initialSessionDate(state.automation));
       await refreshDashboard();
       state.home = state.dashboard;
-      state.liveTest = await request("/api/live-test").catch(() => null);
+      if (strategyEnabled("nifty-two-day-premium")) state.liveTest = await request("/api/live-test").catch(() => null);
+      if (strategyEnabled("gainzalgo-stock-intraday") && typeof refreshStockOverview === "function") await refreshStockOverview().catch(() => {});
       renderHome();
       // The tray menu opens pages with a #view link.
       const linked = window.location.hash.slice(1);
@@ -1735,7 +1857,9 @@ function renderHomeStatus() {
   const license = state.license;
   if (!status) return "";
   const live = state.liveTest;
-  const liveTile = live?.status === "running"
+  const liveTile = !strategyEnabled("nifty-two-day-premium")
+    ? ["Off", "Enable this strategy in Settings", "idle"]
+    : live?.status === "running"
     ? [money(live.legs.reduce((sum, leg) => sum + Number(leg.pnl || 0), 0)), `Live monitor running · ${live.alerts?.length || 0} alert${live.alerts?.length === 1 ? "" : "s"}`, "ok"]
     : status.desktop_alerts
       ? ["Armed", status.is_market_day ? "Starts when today's session exists" : "Market closed today", "idle"]
@@ -1748,7 +1872,9 @@ function renderHomeStatus() {
         ? ["Authorization required", "Open Settings & data", "bad"]
         : ["Not connected", "Add Dhan credentials in Settings", "bad"];
   const session = status.session_for_next;
-  const sessionTile = isBuilding()
+  const sessionTile = !strategyEnabled("nifty-two-day-premium")
+    ? ["Off", "No option-strategy data requests", "idle"]
+    : isBuilding()
     ? ["Fetching data", `Session ${dateLabel(status.preferred_session_date)}`, "wait"]
     : session?.status === "complete"
       ? [dateLabel(status.preferred_session_date), "Saved session ready", "ok"]
@@ -1814,7 +1940,11 @@ function renderHome() {
   setHtml("#dashboard-status", renderHomeStatus());
   setHtml(
     "#dashboard-strategies",
-    STRATEGIES.map((strategy) => strategyCardMarkup(strategy, state.home, status)).join(""),
+    STRATEGIES.map((strategy) => !strategyEnabled(strategy.id)
+      ? `<section class="strategy-panel"><header class="strategy-panel-head"><span class="strategy-icon large">${h(strategy.icon)}</span><div class="strategy-title"><h2>${h(strategy.name)}</h2><p>Off · strategy API requests and trading actions are disabled.</p></div></header><footer class="strategy-actions"><button class="secondary-button" data-enable-strategy="${h(strategy.id)}">Manage in Settings</button></footer></section>`
+      : strategy.id === "gainzalgo-stock-intraday" && typeof stockStrategyCardMarkup === "function"
+      ? stockStrategyCardMarkup(strategy)
+      : strategyCardMarkup(strategy, state.home, status)).join(""),
   );
 }
 
@@ -2130,9 +2260,19 @@ renderNavigation();
 document.addEventListener("click", (event) => {
   const toggle = event.target.closest("[data-strategy-toggle]");
   if (toggle) {
+    if (!strategyEnabled(toggle.dataset.strategyToggle)) {
+      showView("settings");
+      selectSettingsTab("strategies");
+      return;
+    }
     const expanded = toggle.getAttribute("aria-expanded") === "true";
     toggle.setAttribute("aria-expanded", String(!expanded));
     toggle.parentElement.querySelector(".strategy-subnav").hidden = expanded;
+    return;
+  }
+  if (event.target.closest("[data-enable-strategy]")) {
+    showView("settings");
+    selectSettingsTab("strategies");
     return;
   }
   const target = event.target.closest("[data-view], [data-navigate]");
@@ -2167,7 +2307,30 @@ document.querySelector("#alert-open-settings").addEventListener("click", () => {
 });
 document.querySelector("#settings-tabs").addEventListener("click", (event) => {
   const tab = event.target.closest("[data-settings-tab]");
-  if (tab) selectSettingsTab(tab.dataset.settingsTab);
+  if (tab) {
+    selectSettingsTab(tab.dataset.settingsTab);
+    if (tab.dataset.settingsTab === "strategies") refreshStrategyControls().catch((error) => notify(error.message, "error"));
+  }
+});
+document.querySelector("#strategy-controls").addEventListener("change", async (event) => {
+  const toggle = event.target.closest("[data-strategy-enabled]");
+  if (!toggle) return;
+  const id = toggle.dataset.strategyEnabled;
+  toggle.disabled = true;
+  try {
+    const data = await request("/api/strategies", {
+      method: "POST", body: JSON.stringify({ strategy_id: id, enabled: toggle.checked }),
+    });
+    applyStrategyControls(data);
+    if (strategyEnabled(id)) {
+      if (id === "nifty-two-day-premium") await refreshStrategySettings();
+      await refreshHome();
+    }
+    notify(`${STRATEGIES.find((item) => item.id === id).name} ${strategyEnabled(id) ? "On" : "Off"}.`);
+  } catch (error) {
+    toggle.checked = strategyEnabled(id);
+    notify(error.message, "error");
+  } finally { toggle.disabled = false; }
 });
 document.querySelector("#alerts-toggle").addEventListener("change", async (event) => {
   const toggle = event.currentTarget;
@@ -2657,7 +2820,7 @@ function gapCheckIsOpen(data) {
   );
 }
 window.setInterval(async () => {
-  if (!state.license?.active || document.hidden) return;
+  if (!state.license?.active || document.hidden || !strategyEnabled("nifty-two-day-premium")) return;
   try {
     await refreshAutomation();
     const building = isBuilding();
@@ -2679,6 +2842,7 @@ window.setInterval(async () => {
   try {
     const license = await refreshLicenseStatus();
     if (!license.active) return;
+    await refreshStrategyControls();
     await refreshAutomation();
     const session = state.automation.session_for_next;
     const dashboardSession = state.dashboard?.trade_session;
@@ -2692,7 +2856,7 @@ window.setInterval(async () => {
   } catch (error) { notify(error.message, "error"); }
 }, 30000);
 window.setInterval(() => {
-  if (state.liveTest?.active
+  if (strategyEnabled("nifty-two-day-premium") && state.liveTest?.active
     && document.querySelector("#view-backtest").classList.contains("active")
     && !document.querySelector("#live-test-panel").hidden) {
     refreshLiveTest().catch((error) => notify(error.message, "error"));
@@ -2701,7 +2865,7 @@ window.setInterval(() => {
 window.setInterval(updateTopChips, 15000);
 window.setInterval(refreshNseLiveQuote, 30000);
 window.setInterval(() => {
-  if (state.holdings?.market_open && !document.hidden
+  if (strategyEnabled("nifty-two-day-premium") && state.holdings?.market_open && !document.hidden
     && document.querySelector("#view-holdings").classList.contains("active")) {
     refreshHoldings(true);
   }

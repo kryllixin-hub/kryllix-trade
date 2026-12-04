@@ -29,6 +29,8 @@ import urllib.request
 import webbrowser
 import zipfile
 import zlib
+from contextlib import contextmanager
+from functools import wraps
 from http.cookiejar import CookieJar
 import ctypes
 try:  # only needed for the Windows-specific code paths below
@@ -40,9 +42,10 @@ from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Generator, ParamSpec, TypeVar
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
+import stock_intraday as stock
 
 APP_NAME = "Kryllix Trade"
 HOLIDAY_CALENDAR_PAGE = "https://www.nseindia.com/resources/exchange-communication-holidays"
@@ -144,6 +147,190 @@ class RequestError(ValueError):
 
 class DhanApiError(RequestError):
     pass
+
+
+class StrategyDisabledError(RequestError):
+    pass
+
+
+STRATEGY_NAMES = {STRATEGY_ID: STRATEGY_NAME, stock.STRATEGY_ID: stock.STRATEGY_NAME}
+STRATEGY_ACTIVITY_LOCK = threading.RLock()
+STRATEGY_ACTIVITY: dict[tuple[str, str], int] = {}
+STRATEGY_CONTEXT = threading.local()
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _strategy_enabled(db: sqlite3.Connection, strategy_id: str) -> bool:
+    row = db.execute("SELECT enabled FROM strategy_controls WHERE strategy_id = ?", (strategy_id,)).fetchone()
+    return row is None or bool(row["enabled"])
+
+
+def _strategy_enabled_at(path: Path, strategy_id: str) -> bool:
+    with connect_db(path) as db:
+        return _strategy_enabled(db, strategy_id)
+
+
+def _strategy_key(path: Path, strategy_id: str) -> tuple[str, str]:
+    return (os.path.normcase(str(path.resolve())), strategy_id)
+
+
+@contextmanager
+def _strategy_activity(path: Path, strategy_id: str) -> Generator[None, None, None]:
+    key = _strategy_key(path, strategy_id)
+    with STRATEGY_ACTIVITY_LOCK:
+        if not _strategy_enabled_at(path, strategy_id):
+            raise StrategyDisabledError(f"{STRATEGY_NAMES[strategy_id]} is Off. Enable it under Settings & data → Strategies.")
+        STRATEGY_ACTIVITY[key] = STRATEGY_ACTIVITY.get(key, 0) + 1
+    previous = getattr(STRATEGY_CONTEXT, "current", None)
+    STRATEGY_CONTEXT.current = (path, strategy_id)
+    try:
+        yield
+    finally:
+        STRATEGY_CONTEXT.current = previous
+        with STRATEGY_ACTIVITY_LOCK:
+            STRATEGY_ACTIVITY[key] -= 1
+            if not STRATEGY_ACTIVITY[key]:
+                del STRATEGY_ACTIVITY[key]
+
+
+def _strategy_job(strategy_id: str, path_index: int = 0) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    def decorate(work: Callable[P, R]) -> Callable[P, R]:
+        @wraps(work)
+        def run(*args: P.args, **kwargs: P.kwargs) -> R:
+            path = kwargs.get("path", args[path_index] if len(args) > path_index else DB_PATH)
+            if not isinstance(path, Path):
+                raise RequestError("A strategy task requires a database path.")
+            with _strategy_activity(path, strategy_id):
+                return work(*args, **kwargs)
+        return run
+    return decorate
+
+
+def _strategy_for_api(path: str) -> str | None:
+    if path.startswith("/api/stock/"):
+        return stock.STRATEGY_ID
+    if path in (
+        "/api/dashboard", "/api/strategy-settings", "/api/automation-history",
+        "/api/dhan-orders", "/api/nifty-live", "/api/dhan/create-session", "/api/dhan/save-session",
+    ) or any(path == prefix or path.startswith(prefix + "/") for prefix in (
+        "/api/backtest", "/api/live-test", "/api/market-holdings", "/api/market-report", "/api/sessions",
+    )):
+        return STRATEGY_ID
+    return None
+
+
+def _strategy_open_count(db: sqlite3.Connection, strategy_id: str) -> int:
+    if strategy_id == stock.STRATEGY_ID:
+        return db.execute("SELECT COUNT(*) FROM stock_trades WHERE status = 'open'").fetchone()[0]
+    count = db.execute("SELECT COUNT(*) FROM market_entries WHERE outcome = 'open'").fetchone()[0]
+    row = db.execute("SELECT legs_json FROM live_tests WHERE test_id = 1").fetchone()
+    if row:
+        try:
+            legs = json.loads(row["legs_json"])
+        except ValueError as exc:
+            raise RequestError("Cannot verify live-test positions: invalid saved legs.") from exc
+        if not isinstance(legs, list):
+            raise RequestError("Cannot verify live-test positions: invalid saved legs.")
+        for leg in legs:
+            if not isinstance(leg, dict) or not isinstance(leg.get("entries", []), list):
+                raise RequestError("Cannot verify live-test positions: invalid saved entries.")
+            for entry in leg.get("entries", []):
+                if not isinstance(entry, dict):
+                    raise RequestError("Cannot verify live-test positions: invalid saved entries.")
+                count += entry.get("status") == "open"
+            count += leg.get("status") == "open" and not leg.get("entries")
+    return count
+
+
+def _strategy_controls_payload(path: Path = DB_PATH) -> dict[str, Any]:
+    with connect_db(path) as db:
+        return {"strategies": [
+            {"id": strategy_id, "name": name, "enabled": _strategy_enabled(db, strategy_id),
+             "open_positions": _strategy_open_count(db, strategy_id)}
+            for strategy_id, name in STRATEGY_NAMES.items()
+        ]}
+
+
+def _verify_no_broker_positions(db: sqlite3.Connection) -> None:
+    tracked = db.execute("""
+        SELECT security_id, order_id, created_at FROM dhan_orders
+        UNION SELECT security_id, order_id, created_at FROM dhan_api_calls WHERE status = 'success'
+    """).fetchall()
+    if not tracked:
+        return
+    credentials = _ensure_dhan_credentials(db)
+    if credentials is None:
+        raise RequestError("Cannot verify tracked broker positions. Connect Dhan before switching Off.")
+    api = DhanApi(credentials)
+    securities = {str(row["security_id"]) for row in tracked}
+    order_ids = {str(row["order_id"]) for row in tracked if row["order_id"]}
+    positions = api.get("/positions").get("data")
+    orders = api.get("/super/orders").get("data")
+    if not isinstance(positions, list) or not isinstance(orders, list):
+        raise DhanApiError("Cannot verify broker positions: unexpected position/order response.")
+    for position in positions:
+        if not isinstance(position, dict) or "securityId" not in position or "netQty" not in position:
+            raise DhanApiError("Cannot verify broker positions: missing security ID or net quantity.")
+        try:
+            quantity = float(position["netQty"])
+        except (TypeError, ValueError) as exc:
+            raise DhanApiError("Cannot verify broker positions: invalid net quantity.") from exc
+        if not math.isfinite(quantity):
+            raise DhanApiError("Cannot verify broker positions: invalid net quantity.")
+        if str(position["securityId"]) in securities and quantity != 0:
+            raise RequestError("Close this strategy's tracked Dhan positions before switching Off.")
+    seen = set()
+    for order in orders:
+        if not isinstance(order, dict) or "orderId" not in order:
+            raise DhanApiError("Cannot verify broker orders: missing order ID.")
+        if str(order["orderId"]) in order_ids:
+            seen.add(str(order["orderId"]))
+            status = order.get("orderStatus")
+            # A TRADED entry can still have active target/stop legs; CLOSED settles the super order.
+            if status not in ("CLOSED", "CANCELLED", "REJECTED", "EXPIRED"):
+                raise RequestError("This strategy has a pending or unverified Dhan order. Resolve it before switching Off.")
+    today = datetime.now(IST).date().isoformat()
+    expected = {str(row["order_id"]) for row in tracked if row["order_id"] and row["created_at"].startswith(today)}
+    if expected - seen:
+        raise DhanApiError("Cannot verify today's tracked super orders: missing broker order records.")
+
+
+def _update_strategy_control(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    strategy_id, enabled = payload.get("strategy_id"), payload.get("enabled")
+    if not isinstance(strategy_id, str) or strategy_id not in STRATEGY_NAMES or not isinstance(enabled, bool):
+        raise RequestError("Choose a valid strategy and an On/Off value.")
+    with STRATEGY_ACTIVITY_LOCK:
+        with connect_db(path) as db:
+            current = _strategy_enabled(db, strategy_id)
+            if current and not enabled:
+                if STRATEGY_ACTIVITY.get(_strategy_key(path, strategy_id), 0):
+                    raise RequestError("This strategy is processing a request. Wait for it to finish before switching Off.")
+                table = "stock_backtest_runs" if strategy_id == stock.STRATEGY_ID else "backtest_runs"
+                if db.execute(f"SELECT 1 FROM {table} WHERE status = 'running' LIMIT 1").fetchone():
+                    raise RequestError("Finish this strategy's backtest before switching Off.")
+                if _strategy_open_count(db, strategy_id):
+                    raise RequestError("Close all open positions for this strategy before switching Off.")
+                if strategy_id == STRATEGY_ID:
+                    _verify_no_broker_positions(db)
+            db.execute("""
+                INSERT INTO strategy_controls (strategy_id, enabled) VALUES (?, ?)
+                ON CONFLICT(strategy_id) DO UPDATE SET enabled = excluded.enabled
+            """, (strategy_id, int(enabled)))
+    return _strategy_controls_payload(path)
+
+
+def _recover_interrupted_backtests(path: Path = DB_PATH) -> None:
+    message = "The app restarted during this backtest. Run it again."
+    with connect_db(path) as db:
+        db.execute(
+            "UPDATE stock_backtest_runs SET status = 'failed', error_message = ? WHERE status = 'running'",
+            (message,),
+        )
+        db.execute(
+            "UPDATE backtest_runs SET status = 'failed', error_message = ? WHERE status = 'running'",
+            (message,),
+        )
 
 
 class ClosingConnection(sqlite3.Connection):
@@ -674,6 +861,60 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 key TEXT NOT NULL,
                 value TEXT NOT NULL,
                 PRIMARY KEY (strategy_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS strategy_controls (
+                strategy_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1))
+            );
+            CREATE TABLE IF NOT EXISTS stock_instruments (
+                symbol TEXT PRIMARY KEY,
+                security_id TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS stock_picks (
+                session_date TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                pick_rank INTEGER NOT NULL,
+                liquidity_rank INTEGER NOT NULL,
+                volatility_rank INTEGER NOT NULL,
+                score REAL NOT NULL,
+                turnover REAL NOT NULL,
+                volatility_pct REAL NOT NULL,
+                last_price REAL NOT NULL,
+                ranked_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, symbol)
+            );
+            CREATE TABLE IF NOT EXISTS stock_trades (
+                session_date TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                side TEXT NOT NULL CHECK (side IN ('long', 'short')),
+                entry_time TEXT NOT NULL,
+                entry_price REAL NOT NULL,
+                stop REAL NOT NULL,
+                target REAL NOT NULL,
+                atr REAL NOT NULL,
+                quantity INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+                exit_time TEXT,
+                exit_price REAL,
+                exit_reason TEXT,
+                pnl_points REAL NOT NULL,
+                pnl REAL NOT NULL,
+                last_price REAL NOT NULL,
+                timeframe INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, symbol, sequence)
+            );
+            CREATE TABLE IF NOT EXISTS stock_backtest_runs (
+                run_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                from_date TEXT NOT NULL,
+                to_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                error_message TEXT NOT NULL DEFAULT '',
+                result_json TEXT
             );
             CREATE TABLE IF NOT EXISTS daily_bars (
                 session_date TEXT PRIMARY KEY,
@@ -1458,11 +1699,13 @@ def _error_message(payload: Any) -> str:
     return f"{code}: {message}" if code else message
 
 
-def _response_json(response: Any) -> dict[str, Any]:
+def _response_json(response: Any, *, allow_list: bool = False) -> dict[str, Any]:
     try:
         payload = json.loads(response.read())
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise DhanApiError("Dhan returned a response that was not valid JSON.") from exc
+    if allow_list and isinstance(payload, list):
+        return {"data": payload}
     if not isinstance(payload, dict):
         raise DhanApiError("Dhan returned an unexpected response shape.")
     status = payload.get("status")
@@ -1485,7 +1728,11 @@ def _request_dhan_json(
     method: str = "GET",
     payload: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
+    allow_list: bool = False,
 ) -> dict[str, Any]:
+    context = getattr(STRATEGY_CONTEXT, "current", None)
+    if context is not None and not _strategy_enabled_at(*context):
+        raise StrategyDisabledError("The strategy is Off; its Dhan request was blocked.")
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     request_headers = {"Accept": "application/json"}
     if body is not None:
@@ -1499,7 +1746,7 @@ def _request_dhan_json(
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             try:
-                return _response_json(response)
+                return _response_json(response, allow_list=allow_list)
             except DhanApiError as exc:
                 raise DhanApiError(
                     f"Dhan {method} {endpoint} returned an error: {exc}"
@@ -1682,9 +1929,16 @@ def _ensure_dhan_credentials(
         credentials, current + DHAN_TOKEN_REFRESH_MARGIN
     ):
         return credentials
+    previous_token = credentials.get("access_token")
     with DHAN_TOKEN_LOCK:
         credentials = _load_dhan_credentials(db)
         if not _dhan_auto_authorization_configured(credentials):
+            return credentials
+        if (
+            force
+            and credentials.get("access_token") != previous_token
+            and _dhan_token_is_valid(credentials, current)
+        ):
             return credentials
         if not force and _dhan_token_is_valid(
             credentials, current + DHAN_TOKEN_REFRESH_MARGIN
@@ -1692,19 +1946,28 @@ def _ensure_dhan_credentials(
             return credentials
         last_attempt = DHAN_TOKEN_STATE["last_attempt"]
         if (
-            not force
-            and last_attempt is not None
-            and DHAN_TOKEN_STATE["last_error"]
+            last_attempt is not None
             and time.monotonic() - last_attempt < DHAN_TOKEN_RETRY_SECONDS
         ):
-            raise DhanApiError(DHAN_TOKEN_STATE["last_error"])
+            if not force and _dhan_token_is_valid(credentials, current):
+                return credentials
+            raise DhanApiError(
+                DHAN_TOKEN_STATE["last_error"]
+                or "Dhan token generation is in its two-minute cooldown. "
+                "Authorization will retry automatically after the cooldown."
+            )
         DHAN_TOKEN_STATE["last_attempt"] = time.monotonic()
         try:
             authorized = _generate_dhan_token_with_totp(credentials)
         except RequestError as exc:
-            message = f"Automatic Dhan authorization failed: {exc}"
+            message = (
+                f"Automatic Dhan authorization failed: {exc} "
+                "Authorization will retry automatically after the two-minute cooldown."
+            )
             DHAN_TOKEN_STATE["last_error"] = message[:500]
             raise DhanApiError(message) from exc
+        finally:
+            DHAN_TOKEN_STATE["last_attempt"] = time.monotonic()
         DHAN_TOKEN_STATE["last_error"] = ""
         _save_dhan_credentials(db, authorized)
         db.commit()
@@ -1802,6 +2065,7 @@ class DhanApi:
                     "access-token": self.access_token,
                     "client-id": self.client_id,
                 },
+                **({"allow_list": True} if path in ("/positions", "/orders", "/super/orders") else {}),
             )
 
         try:
@@ -1961,6 +2225,7 @@ def _option_chain(api: DhanApi, underlying_id: int, expiry: date) -> dict[str, A
     return data["oc"]
 
 
+@_strategy_job(STRATEGY_ID)
 def _nifty_live_quote(path: Path = DB_PATH) -> dict[str, Any]:
     with connect_db(path) as db:
         credentials = _ensure_dhan_credentials(db)
@@ -2101,6 +2366,7 @@ def _automation_history_payload(db: sqlite3.Connection, limit: int = 100) -> dic
     }
 
 
+@_strategy_job(STRATEGY_ID)
 def create_next_trade_session(
     path: Path = DB_PATH,
     now: datetime | None = None,
@@ -2361,6 +2627,7 @@ def _create_next_trade_session(
     }
 
 
+@_strategy_job(STRATEGY_ID)
 def save_next_trade_session(
     path: Path = DB_PATH,
     session_date: str | None = None,
@@ -3169,6 +3436,7 @@ def _gap_event_message(
     )
 
 
+@_strategy_job(STRATEGY_ID)
 def _refresh_gap_scenarios(
     path: Path = DB_PATH,
     now: datetime | None = None,
@@ -3527,6 +3795,7 @@ def _refresh_gap_scenarios(
         GAP_SCENARIO_LOCK.release()
 
 
+@_strategy_job(STRATEGY_ID)
 def _refresh_missed_gap_scenarios(
     path: Path = DB_PATH, now: datetime | None = None
 ) -> None:
@@ -4381,6 +4650,7 @@ def _cached_backtest_candles(
     return candles
 
 
+@_strategy_job(STRATEGY_ID, path_index=1)
 def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> None:
     now = datetime.now(IST).isoformat(timespec="seconds")
     try:
@@ -5259,6 +5529,7 @@ def _load_market_entry_tsl_history(
     return history
 
 
+@_strategy_job(STRATEGY_ID)
 def _market_holdings_chart_payload(
     path: Path = DB_PATH, session_date: str = "", now: datetime | None = None
 ) -> dict[str, Any]:
@@ -5295,6 +5566,7 @@ def _market_holdings_chart_payload(
     }
 
 
+@_strategy_job(STRATEGY_ID)
 def _market_holdings_payload(
     path: Path = DB_PATH,
     lookback_days: int = HOLDINGS_DEFAULT_LOOKBACK_DAYS,
@@ -5780,6 +6052,7 @@ def _apply_recalculated_stop_orders(
         )
 
 
+@_strategy_job(STRATEGY_ID)
 def _dhan_orders_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
     """Background Dhan order automation. Does nothing unless a switch is turned on.
 
@@ -5837,6 +6110,7 @@ def _dhan_calls_payload(db: sqlite3.Connection, limit: int = 50) -> dict[str, An
     return {"calls": calls}
 
 
+@_strategy_job(STRATEGY_ID)
 def _market_entries_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
     """Background trigger check: saves entry, target and stop-loss outcomes to the database.
 
@@ -6660,6 +6934,7 @@ def _recent_alerts(db: sqlite3.Connection, limit: int = 50) -> list[dict[str, An
     ]
 
 
+@_strategy_job(STRATEGY_ID)
 def _live_monitor_tick(path: Path = DB_PATH, now: datetime | None = None) -> None:
     """Keeps today's live test fresh and starts it by itself once today's session exists."""
     current = (now or datetime.now(IST)).astimezone(IST)
@@ -6695,6 +6970,9 @@ def _live_monitor(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         if _background_license_active():
             try:
+                if not _strategy_enabled_at(DB_PATH, STRATEGY_ID):
+                    stop_event.wait(60)
+                    continue
                 _live_monitor_tick()
                 LIVE_MONITOR_STATE.update(
                     last_error="", last_run=datetime.now(IST).isoformat(timespec="seconds")
@@ -6820,6 +7098,7 @@ def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
         "alerts": [
             alert for alert in _recent_alerts(db, 30)
             if alert["session_date"] == row["session_date"]
+            and not alert["event_key"].startswith("stock|")
         ],
         "monitor_error": LIVE_MONITOR_STATE["last_error"],
         "entry_start_time": _read_strategy_settings(db)["entry_start_time"],
@@ -6827,6 +7106,7 @@ def _live_test_payload(db: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+@_strategy_job(STRATEGY_ID)
 def _start_live_test(
     path: Path = DB_PATH,
     *,
@@ -7072,6 +7352,7 @@ def _live_pnl_series(
 LIVE_TEST_LOCK = threading.Lock()
 
 
+@_strategy_job(STRATEGY_ID)
 def _refresh_live_test(
     path: Path = DB_PATH, current: datetime | None = None
 ) -> dict[str, Any]:
@@ -7258,6 +7539,10 @@ def save_dhan_credentials(db: sqlite3.Connection, payload: dict[str, Any]) -> No
         credentials.update(api_key=api_key, api_secret=api_secret)
     if auto_authorization:
         credentials.update(pin=pin, totp_secret=totp_secret)
+    if all(existing.get(name) == value for name, value in credentials.items()):
+        for name in ("access_token", "access_token_expiry"):
+            if name in existing:
+                credentials[name] = existing[name]
     _save_dhan_credentials(db, credentials)
 
 
@@ -7343,6 +7628,7 @@ def _console_log(message: str) -> None:
         print(message)
 
 
+@_strategy_job(STRATEGY_ID)
 def _session_scheduler_tick(
     path: Path = DB_PATH, current: datetime | None = None
 ) -> None:
@@ -7436,8 +7722,9 @@ def _gap_scheduler(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         if _license_snapshot()["active"]:
             try:
-                _refresh_gap_scenarios()
-                _refresh_missed_gap_scenarios()
+                if _strategy_enabled_at(DB_PATH, STRATEGY_ID):
+                    _refresh_gap_scenarios()
+                    _refresh_missed_gap_scenarios()
                 last_logged = ""
             except Exception as exc:  # the check must keep retrying until it succeeds
                 message = f"Gap check: {exc}"
@@ -7463,7 +7750,8 @@ def _session_scheduler(stop_event: threading.Event) -> None:
             stop_event.wait(30)
             continue
         try:
-            _session_scheduler_tick()
+            if _strategy_enabled_at(DB_PATH, STRATEGY_ID):
+                _session_scheduler_tick()
             last_logged = ""
         except Exception as exc:  # a missed run must be retried, never end this loop
             message = f"Automatic Dhan session creation failed: {exc}"
@@ -7478,10 +7766,11 @@ def _dhan_token_scheduler(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         if _background_license_active():
             try:
-                with connect_db() as db:
+                with STRATEGY_ACTIVITY_LOCK, connect_db() as db:
                     credentials = _load_dhan_credentials(db)
                     renewed = (
-                        _dhan_auto_authorization_configured(credentials)
+                        any(_strategy_enabled(db, strategy_id) for strategy_id in STRATEGY_NAMES)
+                        and _dhan_auto_authorization_configured(credentials)
                         and not _dhan_token_is_valid(
                             credentials, datetime.now(IST) + DHAN_TOKEN_REFRESH_MARGIN
                         )
@@ -7884,8 +8173,959 @@ APP_SHUTDOWN_TOKEN: str | None = None
 _APP_MUTEX_HANDLE: Any | None = None
 
 
+STOCK_STRATEGY_ID = stock.STRATEGY_ID
+STOCK_STRATEGY_NAME = stock.STRATEGY_NAME
+STOCK_UNIVERSE_URLS = {
+    "nifty50": "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
+}
+STOCK_WARMUP_DAYS = 7
+STOCK_TICK_SECONDS = 30
+STOCK_RANK_RETRY_SECONDS = 120
+STOCK_MASTER_RETRY_SECONDS = 3600
+STOCK_SELECTION_DELAY_SECONDS = 15
+STOCK_BACKTEST_MAX_DAYS = 31
+STOCK_BACKTEST_KEEP_RUNS = 10
+STOCK_STATE: dict[str, Any] = {
+    "last_run": "", "last_error": "", "finalized": "", "missing": [],
+    "master_at": None, "rank_retry_at": None,
+}
+STOCK_LOCK = threading.RLock()
+STOCK_BACKTESTS: dict[str, dict[str, Any]] = {}
+STOCK_TRADE_COLUMNS = (
+    "sequence", "side", "entry_time", "entry_price", "stop", "target", "atr", "quantity",
+    "status", "exit_time", "exit_price", "exit_reason", "pnl_points", "pnl", "last_price",
+)
+
+
+def _read_stock_settings(db: sqlite3.Connection) -> dict[str, Any]:
+    defaults = copy.deepcopy(stock.DEFAULT_SETTINGS)
+    stored: dict[str, Any] = {}
+    for row in db.execute(
+        "SELECT key, value FROM strategy_settings WHERE strategy_id = ?", (STOCK_STRATEGY_ID,)
+    ):
+        if row["key"] in defaults:
+            try:
+                stored[row["key"]] = json.loads(row["value"])
+            except ValueError:
+                continue
+    try:
+        return stock.validate_settings(stored, defaults)
+    except ValueError:
+        settings = defaults
+        for key, value in stored.items():
+            try:
+                settings = stock.validate_settings({key: value}, settings)
+            except ValueError:
+                continue
+        return settings
+
+
+def update_stock_settings(db: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    current = _read_stock_settings(db)
+    unknown = sorted(set(payload) - set(current))
+    if unknown:
+        raise RequestError(f"Unknown strategy setting: {', '.join(unknown)}.")
+    if not payload:
+        raise RequestError("Choose a strategy setting to save.")
+    try:
+        merged = stock.validate_settings(payload, current)
+    except ValueError as exc:
+        raise RequestError(str(exc)) from exc
+    for key in payload:
+        db.execute(
+            """
+            INSERT INTO strategy_settings (strategy_id, key, value) VALUES (?, ?, ?)
+            ON CONFLICT(strategy_id, key) DO UPDATE SET value = excluded.value
+            """,
+            (STOCK_STRATEGY_ID, key, json.dumps(merged[key])),
+        )
+    return merged
+
+
+def _stock_settings_payload(db: sqlite3.Connection) -> dict[str, Any]:
+    return {
+        "settings": _read_stock_settings(db),
+        "defaults": stock.DEFAULT_SETTINGS,
+        "research_profile": stock.RESEARCH_PROFILE,
+        "limits": {"max_manual": stock.MAX_MANUAL, "max_universe": stock.MAX_UNIVERSE},
+        "timeframes": list(stock.TIMEFRAMES),
+    }
+
+
+def _stock_load_instrument_master() -> dict[str, dict[str, str]]:
+    """NSE cash-market (EQ series) equities from Dhan's instrument master, keyed by symbol."""
+    request = urllib.request.Request(
+        DHAN_INSTRUMENT_MASTER_URL,
+        headers={"Accept": "text/csv", "User-Agent": "KryllixTrade/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=90) as response:
+            content = response.read(MAX_INSTRUMENT_MASTER_BYTES + 1)
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+        raise DhanApiError("Could not retrieve Dhan's instrument master for stock symbols.") from exc
+    if len(content) > MAX_INSTRUMENT_MASTER_BYTES:
+        raise DhanApiError("Dhan's instrument master exceeded the supported file size.")
+    instruments: dict[str, dict[str, str]] = {}
+    try:
+        for row in csv.DictReader(io.StringIO(content.decode("utf-8-sig"))):
+            if (
+                row.get("SEM_EXM_EXCH_ID") == "NSE"
+                and row.get("SEM_SEGMENT") == "E"
+                and row.get("SEM_INSTRUMENT_NAME") == "EQUITY"
+                and row.get("SEM_SERIES") == "EQ"
+            ):
+                symbol = (row.get("SEM_TRADING_SYMBOL") or "").strip().upper()
+                security_id = (row.get("SEM_SMST_SECURITY_ID") or "").strip()
+                if symbol and security_id.isdigit():
+                    instruments[symbol] = {
+                        "security_id": security_id,
+                        "name": (row.get("SM_SYMBOL_NAME") or row.get("SEM_CUSTOM_SYMBOL") or "").strip(),
+                    }
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise DhanApiError("Dhan's instrument master could not be parsed.") from exc
+    if not instruments:
+        raise DhanApiError("Dhan's instrument master lists no NSE equities.")
+    return instruments
+
+
+def _stock_security_ids(path: Path, symbols: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Dhan security IDs for NSE symbols; the instrument master is read only when one is unknown."""
+    def lookup() -> tuple[dict[str, str], list[str]]:
+        with connect_db(path) as db:
+            known = {
+                row["symbol"]: row["security_id"]
+                for row in db.execute("SELECT symbol, security_id FROM stock_instruments")
+            }
+        return (
+            {symbol: known[symbol] for symbol in symbols if symbol in known},
+            [symbol for symbol in symbols if symbol not in known],
+        )
+
+    found, missing = lookup()
+    checked = STOCK_STATE["master_at"]
+    if missing and (checked is None or time.monotonic() - checked > STOCK_MASTER_RETRY_SECONDS):
+        instruments = _stock_load_instrument_master()
+        STOCK_STATE["master_at"] = time.monotonic()
+        stamp = datetime.now(IST).isoformat(timespec="seconds")
+        with connect_db(path) as db:
+            db.execute("DELETE FROM stock_instruments")
+            db.executemany(
+                "INSERT INTO stock_instruments (symbol, security_id, name, updated_at) VALUES (?, ?, ?, ?)",
+                [(symbol, item["security_id"], item["name"], stamp) for symbol, item in instruments.items()],
+            )
+        found, missing = lookup()
+    return found, missing
+
+
+def _stock_api(path: Path, current: datetime) -> DhanApi:
+    with connect_db(path) as db:
+        credentials = _ensure_dhan_credentials(db, current)
+    if credentials is None:
+        raise DhanApiError("Save and authorize your Dhan credentials in Settings & data first.")
+    return DhanApi(credentials)
+
+
+def _stock_day_candles(
+    api: DhanApi, security_id: str, start: date, end: date
+) -> dict[date, list[dict[str, Any]]]:
+    return _dhan_intraday_bars(
+        api, security_id, start, end, exchange_segment="NSE_EQ", instrument="EQUITY"
+    )
+
+
+def _stock_series(
+    days: dict[date, list[dict[str, Any]]], session_date: date, minutes: int, *, as_of: int | None
+) -> list[stock.Candle]:
+    """Candles of the previous available session (indicator warm-up) plus the session day."""
+    earlier = [day for day in days if day < session_date and days[day]]
+    rows: list[dict[str, Any]] = list(days[max(earlier)]) if earlier else []
+    rows += days.get(session_date, [])
+    return stock.aggregate_candles(rows, minutes, as_of=as_of)
+
+
+def _stock_save_picks(path: Path, session_date: date, ranked: list[dict[str, Any]], current: datetime) -> None:
+    with connect_db(path) as db:
+        db.execute("DELETE FROM stock_picks WHERE session_date = ?", (session_date.isoformat(),))
+        db.executemany(
+            """
+            INSERT INTO stock_picks
+                (session_date, symbol, pick_rank, liquidity_rank, volatility_rank, score,
+                 turnover, volatility_pct, last_price, ranked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    session_date.isoformat(), item["symbol"], item["rank"], item["liquidity_rank"],
+                    item["volatility_rank"], item["score"], item["turnover"], item["volatility_pct"],
+                    item["last_price"], current.isoformat(timespec="seconds"),
+                )
+                for item in ranked
+            ],
+        )
+
+
+def _stock_save_trades(
+    path: Path, session_date: date, symbol: str, trades: list[dict[str, Any]], timeframe: int, stamp: str
+) -> None:
+    with connect_db(path) as db:
+        db.execute(
+            "DELETE FROM stock_trades WHERE session_date = ? AND symbol = ?",
+            (session_date.isoformat(), symbol),
+        )
+        db.executemany(
+            f"""
+            INSERT INTO stock_trades
+                (session_date, symbol, {', '.join(STOCK_TRADE_COLUMNS)}, timeframe, updated_at)
+            VALUES (?, ?, {', '.join('?' for _ in STOCK_TRADE_COLUMNS)}, ?, ?)
+            """,
+            [
+                (session_date.isoformat(), symbol, *(trade[column] for column in STOCK_TRADE_COLUMNS), timeframe, stamp)
+                for trade in trades
+            ],
+        )
+
+
+def _stock_active_symbols(
+    db: sqlite3.Connection, session_date: date, settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """The top-ranked stocks for the session plus the manual watchlist."""
+    ranked = {
+        row["symbol"]: row["pick_rank"]
+        for row in db.execute(
+            "SELECT symbol, pick_rank FROM stock_picks WHERE session_date = ? ORDER BY pick_rank",
+            (session_date.isoformat(),),
+        )
+    }
+    active = {
+        symbol: {"symbol": symbol, "source": "auto", "rank": rank}
+        for symbol, rank in ranked.items() if rank <= settings["top_n"]
+    }
+    for symbol in settings["manual_symbols"]:
+        if symbol in active:
+            active[symbol]["source"] = "both"
+        else:
+            active[symbol] = {"symbol": symbol, "source": "manual", "rank": ranked.get(symbol)}
+    return list(active.values())
+
+
+def _stock_close_orphans(
+    path: Path, session_date: date, active_symbols: set[str], current: datetime
+) -> None:
+    """Squares off paper trades of a stock that is no longer selected or on the watchlist."""
+    stamp = current.isoformat(timespec="seconds")
+    with connect_db(path) as db:
+        rows = db.execute(
+            "SELECT * FROM stock_trades WHERE session_date = ? AND status = 'open'",
+            (session_date.isoformat(),),
+        ).fetchall()
+        for row in rows:
+            if row["symbol"] in active_symbols:
+                continue
+            sign = 1 if row["side"] == "long" else -1
+            points = round(sign * (row["last_price"] - row["entry_price"]), 2)
+            db.execute(
+                """
+                UPDATE stock_trades SET status = 'closed', exit_time = ?, exit_price = ?,
+                    exit_reason = 'Removed from selection', pnl_points = ?, pnl = ?, updated_at = ?
+                WHERE session_date = ? AND symbol = ? AND sequence = ?
+                """,
+                (
+                    stamp, row["last_price"], points, round(points * row["quantity"], 2), stamp,
+                    row["session_date"], row["symbol"], row["sequence"],
+                ),
+            )
+
+
+def _stock_rank_session(
+    path: Path, api: DhanApi, settings: dict[str, Any], session_date: date, current: datetime
+) -> list[dict[str, Any]]:
+    symbols = settings["universe_symbols"]
+    ids, missing = _stock_security_ids(path, symbols)
+    STOCK_STATE["missing"] = missing
+    cutoff = stock.clock_timestamp(session_date, datetime_time.fromisoformat(settings["selection_time"]))
+    metrics: dict[str, dict[str, Any]] = {}
+    for symbol in symbols:
+        if symbol not in ids:
+            continue
+        start = session_date - timedelta(days=STOCK_WARMUP_DAYS) if settings["improved_mode"] else session_date
+        days = _stock_day_candles(api, ids[symbol], start, session_date)
+        earlier = [day for day in days if day < session_date and days[day]]
+        result = stock.selection_metrics(
+            days.get(session_date, []), cutoff, days[max(earlier)] if earlier else []
+        )
+        if result is not None:
+            metrics[symbol] = result
+    if not metrics:
+        raise DhanApiError(
+            "Dhan returned no candle data for the stock universe before the selection time."
+        )
+    ranked = stock.rank_candidates(
+        metrics, settings["top_n"], improved=settings["improved_mode"], direction=settings["direction"]
+    )
+    _stock_save_picks(path, session_date, ranked, current)
+    return ranked
+
+
+def _stock_alert_events(session_date: str, trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for trade in trades:
+        symbol, side = trade["symbol"], trade["side"]
+        prefix = f"stock|{session_date}|{symbol}|{trade['sequence']}"
+        action = "bought" if side == "long" else "sold short"
+        events.append(
+            {
+                "event_key": f"{prefix}|entry",
+                "kind": "entry",
+                "symbol": symbol,
+                "event_time": trade["entry_time"],
+                "title": f"{STOCK_STRATEGY_NAME} · {symbol} {side} entry",
+                "message": (
+                    f"{trade['quantity']} {symbol} {action} at {trade['entry_price']:.2f} (paper)\n"
+                    f"Target {trade['target']:.2f} · Stop loss {trade['stop']:.2f}"
+                ),
+            }
+        )
+        if trade["status"] != "closed":
+            continue
+        reason = trade["exit_reason"]
+        kind = "target" if reason == stock.EXIT_TARGET else "stop_loss" if reason == stock.EXIT_STOP else "close"
+        outcome = "Profit" if trade["pnl"] > 0 else "Loss" if trade["pnl"] < 0 else "P&L"
+        events.append(
+            {
+                "event_key": f"{prefix}|exit",
+                "kind": kind,
+                "symbol": symbol,
+                "event_time": trade["exit_time"],
+                "title": f"{STOCK_STRATEGY_NAME} · {symbol} {str(reason).lower()}",
+                "message": (
+                    f"{symbol} {side} closed at {trade['exit_price']:.2f} ({reason})\n"
+                    f"{outcome} {_inr(trade['pnl'])} ({trade['pnl_points']:+.2f} pts × {trade['quantity']})"
+                ),
+            }
+        )
+    events.sort(key=lambda item: item["event_time"])
+    return events
+
+
+def _record_stock_alerts(
+    path: Path, session_date: date, trades: list[dict[str, Any]], current: datetime, timeframe: int
+) -> None:
+    """Stores new paper-trade events and pops a desktop notification for the fresh ones."""
+    to_notify: list[dict[str, Any]] = []
+    with connect_db(path) as db:
+        enabled = _read_integration_settings(db)["desktop_alerts"]
+        for event in _stock_alert_events(session_date.isoformat(), trades):
+            cursor = db.execute(
+                """
+                INSERT OR IGNORE INTO alerts
+                    (event_key, session_date, option_type, kind, title, message,
+                     event_time, created_at, delivered)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    event["event_key"], session_date.isoformat(), event["symbol"], event["kind"],
+                    event["title"], event["message"], event["event_time"],
+                    current.isoformat(timespec="seconds"),
+                ),
+            )
+            if not cursor.rowcount or not enabled or event["kind"] == "close":
+                continue
+            # Event times are candle starts; the candle closed `timeframe` minutes later.
+            age = (current - datetime.fromisoformat(event["event_time"])).total_seconds() - timeframe * 60
+            if age <= ALERT_FRESH_SECONDS:
+                to_notify.append(event)
+    _dispatch_toasts(path, to_notify)
+
+
+@_strategy_job(stock.STRATEGY_ID)
+def _stock_tick(
+    path: Path = DB_PATH, now: datetime | None = None, *, force: bool = False, rerank: bool = False
+) -> dict[str, Any]:
+    """Ranks the stocks once the selection time has passed, then paper-trades the selection.
+
+    The whole session is replayed from Dhan's 1-minute candles on every pass, so a run that
+    starts late (or after the close) reaches the same trades as one that ran all day.
+    """
+    current = (now or datetime.now(IST)).astimezone(IST)
+    session_date = current.date()
+    with connect_db(path) as db:
+        settings = _read_stock_settings(db)
+        trading_day = _calendar_status(db, session_date)["is_trading_day"]
+    if not trading_day:
+        return {"state": "closed"}
+    current_ts = int(current.timestamp())
+    selection_ts = stock.clock_timestamp(
+        session_date, datetime_time.fromisoformat(settings["selection_time"])
+    )
+    if current_ts < selection_ts + STOCK_SELECTION_DELAY_SECONDS:
+        return {"state": "waiting"}
+    if not force and not settings["auto_run"]:
+        return {"state": "paused"}
+    with STOCK_LOCK:
+        if force:
+            STOCK_STATE["finalized"] = ""
+        elif STOCK_STATE["finalized"] == session_date.isoformat():
+            return {"state": "finished"}
+        retry_at = STOCK_STATE["rank_retry_at"]
+        with connect_db(path) as db:
+            ranked_today = db.execute(
+                "SELECT 1 FROM stock_picks WHERE session_date = ? LIMIT 1", (session_date.isoformat(),)
+            ).fetchone() is not None
+        if not (ranked_today or force) and retry_at is not None and time.monotonic() < retry_at:
+            return {"state": "retrying"}
+        api = _stock_api(path, current)
+        if rerank or not ranked_today:
+            try:
+                _stock_rank_session(path, api, settings, session_date, current)
+            except Exception:
+                STOCK_STATE["rank_retry_at"] = time.monotonic() + STOCK_RANK_RETRY_SECONDS
+                raise
+            STOCK_STATE["rank_retry_at"] = None
+        with connect_db(path) as db:
+            active = _stock_active_symbols(db, session_date, settings)
+        params = stock.params_from_settings(settings)
+        finalize = current_ts >= stock.clock_timestamp(session_date, params.square_off)
+        _stock_close_orphans(path, session_date, {item["symbol"] for item in active}, current)
+        ids, missing = _stock_security_ids(path, [item["symbol"] for item in active])
+        STOCK_STATE["missing"] = sorted(set(STOCK_STATE["missing"]) | set(missing))
+        stamp = current.isoformat(timespec="seconds")
+        all_trades: list[dict[str, Any]] = []
+        series: dict[str, list[stock.Candle]] = {}
+        for item in active:
+            symbol = item["symbol"]
+            if symbol not in ids:
+                continue
+            days = _stock_day_candles(
+                api, ids[symbol], session_date - timedelta(days=STOCK_WARMUP_DAYS), session_date
+            )
+            bars = _stock_series(
+                days, session_date, params.timeframe, as_of=None if finalize else current_ts
+            )
+            if not days.get(session_date):
+                raise DhanApiError(f"Dhan returned no session candles for {symbol}; paper replay was not saved.")
+            series[symbol] = bars
+        simulated = stock.simulate_portfolio(series, session_date, params, finalize=finalize)
+        for symbol, trades in simulated.items():
+            _stock_save_trades(path, session_date, symbol, trades, params.timeframe, stamp)
+            all_trades.extend(trades)
+        _record_stock_alerts(path, session_date, all_trades, current, params.timeframe)
+        if finalize:
+            STOCK_STATE["finalized"] = session_date.isoformat()
+        STOCK_STATE["last_run"] = stamp
+        STOCK_STATE["last_error"] = ""
+        return {"state": "finished" if finalize else "running", "symbols": len(active), "trades": len(all_trades)}
+
+
+def _stock_refresh_after_change(path: Path = DB_PATH, *, rerank: bool = False) -> str:
+    """Re-applies a settings/watchlist change to today's session; returns an error text if it fails."""
+    try:
+        _stock_tick(path, force=True, rerank=rerank)
+    except (DhanApiError, RequestError, sqlite3.Error, OSError) as exc:
+        return str(exc)
+    return ""
+
+
+def _stock_scheduler(stop_event: threading.Event) -> None:
+    last_logged = ""
+    while not stop_event.is_set():
+        if _background_license_active():
+            try:
+                if _strategy_enabled_at(DB_PATH, stock.STRATEGY_ID):
+                    _stock_tick()
+                last_logged = ""
+            except Exception as exc:  # one failed pass must not stop the paper-trading loop
+                message = str(exc)[:300]
+                STOCK_STATE["last_error"] = message
+                if message != last_logged:
+                    last_logged = message
+                    _console_log(f"Stock intraday: {message}")
+        stop_event.wait(STOCK_TICK_SECONDS)
+
+
+def _stock_update_watchlist(path: Path, action: Any, symbol_text: Any) -> dict[str, Any]:
+    if action not in ("add", "remove"):
+        raise RequestError("Choose whether to add or remove a stock.")
+    try:
+        symbols = stock.normalize_symbols([symbol_text], limit=1, label="The stock", minimum=1)
+    except ValueError as exc:
+        raise RequestError(str(exc)) from exc
+    symbol = symbols[0]
+    with connect_db(path) as db:
+        manual = _read_stock_settings(db)["manual_symbols"]
+    if action == "add":
+        if symbol in manual:
+            raise RequestError(f"{symbol} is already on the manual watchlist.")
+        _found, missing = _stock_security_ids(path, [symbol])
+        if missing:
+            raise RequestError(f"{symbol} is not an NSE EQ stock in Dhan's instrument master.")
+        manual = [*manual, symbol]
+    else:
+        if symbol not in manual:
+            raise RequestError(f"{symbol} is not on the manual watchlist.")
+        manual = [item for item in manual if item != symbol]
+    with connect_db(path) as db:
+        settings = update_stock_settings(db, {"manual_symbols": manual})
+    return {"settings": settings, "refresh_error": _stock_refresh_after_change(path)}
+
+
+def _stock_update_universe(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    action = payload.get("action")
+    if action == "default":
+        symbols: Any = list(stock.NIFTY_50)
+    elif action == "nse":
+        request = urllib.request.Request(
+            STOCK_UNIVERSE_URLS["nifty50"],
+            headers={"User-Agent": "Mozilla/5.0 KryllixTrade/1.0", "Accept": "text/csv"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                text = response.read(1_000_001)
+            if len(text) > 1_000_000:
+                raise RequestError("NSE's Nifty 50 file exceeded the supported size.")
+            symbols = stock.parse_index_csv(text.decode("utf-8-sig"))
+        except (urllib.error.URLError, OSError, UnicodeDecodeError) as exc:
+            raise RequestError(f"Could not download the Nifty 50 list from NSE: {exc}") from exc
+        except ValueError as exc:
+            raise RequestError(f"NSE's Nifty 50 file could not be read: {exc}") from exc
+    elif action == "set":
+        symbols = payload.get("symbols")
+    else:
+        raise RequestError("Choose a stock universe action.")
+    with connect_db(path) as db:
+        settings = update_stock_settings(db, {"universe_symbols": symbols})
+    return {"settings": settings}
+
+
+def _stock_trade_rows(db: sqlite3.Connection, start: str, end: str) -> list[dict[str, Any]]:
+    return [
+        dict(row)
+        for row in db.execute(
+            """
+            SELECT session_date, symbol, sequence, side, entry_time, entry_price, stop, target, atr,
+                   quantity, status, exit_time, exit_price, exit_reason, pnl_points, pnl, last_price,
+                   timeframe
+            FROM stock_trades WHERE session_date BETWEEN ? AND ?
+            ORDER BY session_date DESC, entry_time DESC, symbol
+            """,
+            (start, end),
+        )
+    ]
+
+
+def _stock_trades_payload(path: Path, from_text: Any, to_text: Any) -> dict[str, Any]:
+    today = datetime.now(IST).date()
+    end = _parse_iso_date(to_text, "End date") if to_text else today
+    start = _parse_iso_date(from_text, "Start date") if from_text else end - timedelta(days=29)
+    if end < start:
+        raise RequestError("The end date must be on or after the start date.")
+    if (end - start).days > 366:
+        raise RequestError("Choose a range of one year or less.")
+    with connect_db(path) as db:
+        trades = _stock_trade_rows(db, start.isoformat(), end.isoformat())
+    return {
+        "from_date": start.isoformat(),
+        "to_date": end.isoformat(),
+        "trades": trades,
+        "summary": stock.summarize_trades(trades),
+        "daily": stock.daily_totals(trades),
+        "by_symbol": stock.symbol_totals(trades),
+    }
+
+
+def _stock_overview_payload(path: Path, date_text: Any = None) -> dict[str, Any]:
+    current = datetime.now(IST)
+    today = current.date()
+    with connect_db(path) as db:
+        settings = _read_stock_settings(db)
+        holidays = {
+            date.fromisoformat(row["holiday_date"])
+            for row in db.execute("SELECT holiday_date FROM holidays")
+        }
+        calendar = _calendar_status(db, today)
+        if date_text:
+            session_date = _parse_iso_date(date_text, "Date")
+        else:
+            session_date = today if calendar["is_trading_day"] else _previous_trading_day(today, holidays)
+        picks = [
+            dict(row)
+            for row in db.execute(
+                "SELECT * FROM stock_picks WHERE session_date = ? ORDER BY pick_rank",
+                (session_date.isoformat(),),
+            )
+        ]
+        trades = _stock_trade_rows(db, session_date.isoformat(), session_date.isoformat())
+        active = _stock_active_symbols(db, session_date, settings) if picks or settings["manual_symbols"] else []
+        credentials = _load_dhan_credentials(db)
+    trades.sort(key=lambda trade: (trade["entry_time"], trade["symbol"]))
+    for pick in picks:
+        pick["picked"] = pick["pick_rank"] <= settings["top_n"]
+    by_symbol = {item["symbol"]: item for item in stock.symbol_totals(trades)}
+    for item in active:
+        totals = by_symbol.get(item["symbol"], {})
+        item["trades"] = totals.get("trades", 0)
+        item["pnl"] = totals.get("pnl", 0.0)
+        item["open"] = any(t["symbol"] == item["symbol"] and t["status"] == "open" for t in trades)
+        pick = next((entry for entry in picks if entry["symbol"] == item["symbol"]), None)
+        item["turnover"] = pick["turnover"] if pick else None
+        item["volatility_pct"] = pick["volatility_pct"] if pick else None
+        item["last_price"] = pick["last_price"] if pick else None
+    now_time = current.time()
+    market_open = (
+        calendar["is_trading_day"] and datetime_time(9, 15) <= now_time < datetime_time(15, 30)
+    )
+    selection = datetime_time.fromisoformat(settings["selection_time"])
+    square_off = datetime_time.fromisoformat(settings["square_off_time"])
+    if session_date != today:
+        phase = "history" if picks or trades else "no_data"
+    elif not calendar["is_trading_day"]:
+        phase = "closed"
+    elif now_time < selection:
+        phase = "pre_open" if now_time < datetime_time(9, 15) else "selecting"
+    elif not picks:
+        phase = "ranking"
+    else:
+        phase = "finished" if now_time >= square_off else "trading"
+    return {
+        "strategy": {"id": STOCK_STRATEGY_ID, "name": STOCK_STRATEGY_NAME},
+        "session_date": session_date.isoformat(),
+        "is_today": session_date == today,
+        "phase": phase,
+        "calendar_reason": calendar["reason"],
+        "market_open": market_open,
+        "settings": settings,
+        "picks": picks,
+        "active": active,
+        "trades": trades,
+        "summary": stock.summarize_trades(trades),
+        "status": {
+            "auto_run": settings["auto_run"],
+            "last_run": STOCK_STATE["last_run"],
+            "last_error": STOCK_STATE["last_error"],
+            "missing_symbols": STOCK_STATE["missing"],
+            "dhan_connected": bool(credentials and credentials.get("access_token")),
+        },
+    }
+
+
+def _stock_slim(row: dict[str, Any]) -> tuple[int, float, float, float, float, int]:
+    return (row["timestamp"], row["open"], row["high"], row["low"], row["close"], row["volume"])
+
+
+def _stock_rows(slim: list[tuple[int, float, float, float, float, int]]) -> list[dict[str, Any]]:
+    return [
+        {"timestamp": t, "open": o, "high": h, "low": l, "close": c, "volume": v}
+        for t, o, h, l, c, v in slim
+    ]
+
+
+@_strategy_job(stock.STRATEGY_ID)
+def _stock_start_backtest(
+    path: Path, start: date, end: date, preview: Any = None
+) -> dict[str, Any]:
+    if end < start:
+        raise RequestError("The backtest end date must be on or after its start date.")
+    if (end - start).days + 1 > STOCK_BACKTEST_MAX_DAYS:
+        raise RequestError(f"Choose a range of {STOCK_BACKTEST_MAX_DAYS} calendar days or fewer.")
+    if end > _backtest_through_date():
+        raise RequestError(
+            "That session is not available for backtesting yet. Today becomes available "
+            "after 3:30 PM IST; the paper-trading view follows today live."
+        )
+    with connect_db(path) as db:
+        settings = _read_stock_settings(db)
+    if preview is not None:
+        if not isinstance(preview, dict) or set(preview) - set(settings):
+            raise RequestError("Backtest preview must contain valid strategy settings.")
+        try:
+            settings = stock.validate_settings(preview, settings)
+        except ValueError as exc:
+            raise RequestError(str(exc)) from exc
+    with STOCK_LOCK:
+        if any(job["status"] == "running" for job in STOCK_BACKTESTS.values()):
+            raise RequestError("A stock backtest is already running. Wait for it to finish.")
+        run_id = uuid.uuid4().hex
+        STOCK_BACKTESTS[run_id] = {"status": "running", "done": 0, "total": 0}
+    created = datetime.now(IST).isoformat(timespec="seconds")
+    with connect_db(path) as db:
+        db.execute(
+            "INSERT INTO stock_backtest_runs (run_id, created_at, from_date, to_date, status) "
+            "VALUES (?, ?, ?, ?, 'running')",
+            (run_id, created, start.isoformat(), end.isoformat()),
+        )
+    threading.Thread(
+        target=_stock_backtest_worker, args=(run_id, path, start, end, settings),
+        name="stock-backtest", daemon=True,
+    ).start()
+    return _stock_backtest_payload(path, run_id)
+
+
+@_strategy_job(stock.STRATEGY_ID, path_index=1)
+def _stock_backtest_worker(
+    run_id: str, path: Path, start: date, end: date, settings: dict[str, Any] | None = None
+) -> None:
+    job = STOCK_BACKTESTS[run_id]
+    try:
+        current = datetime.now(IST)
+        with connect_db(path) as db:
+            if settings is None:
+                settings = _read_stock_settings(db)
+            holidays = {
+                date.fromisoformat(row["holiday_date"])
+                for row in db.execute("SELECT holiday_date FROM holidays")
+            }
+        days = [
+            day for day in (start + timedelta(days=offset) for offset in range((end - start).days + 1))
+            if day.weekday() < 5 and day not in holidays
+        ]
+        if not days:
+            raise RequestError("That range has no NSE trading days.")
+        symbols = list(dict.fromkeys([*settings["universe_symbols"], *settings["manual_symbols"]]))
+        ids, missing = _stock_security_ids(path, symbols)
+        if not ids:
+            raise RequestError("None of the stock symbols were found in Dhan's instrument master.")
+        api = _stock_api(path, current)
+        job["total"] = len(ids)
+        series: dict[str, dict[date, list[tuple[int, float, float, float, float, int]]]] = {}
+        for symbol in symbols:
+            if symbol not in ids:
+                continue
+            fetched = _stock_day_candles(
+                api, ids[symbol], start - timedelta(days=STOCK_WARMUP_DAYS), end
+            )
+            series[symbol] = {day: [_stock_slim(row) for row in rows] for day, rows in fetched.items()}
+            job["done"] += 1
+        variants = {
+            "baseline": {**settings, "improved_mode": False},
+            "improved": {**settings, "improved_mode": True},
+        }
+        results = {
+            name: _stock_replay_backtest(series, days, chosen_settings, missing)
+            for name, chosen_settings in variants.items()
+        }
+        result = {**results["improved" if settings["improved_mode"] else "baseline"], "comparison": results}
+        status, error = "complete", ""
+        serialized: str | None = json.dumps(result, separators=(",", ":"), allow_nan=False)
+    except (RequestError, DhanApiError, sqlite3.Error, OSError, ValueError) as exc:
+        status, error, serialized = "failed", str(exc)[:500], None
+    except Exception as exc:  # the run must always end in a recorded state
+        status, error, serialized = "failed", f"Unexpected error: {exc}"[:500], None
+    try:
+        with connect_db(path) as db:
+            db.execute(
+                "UPDATE stock_backtest_runs SET status = ?, error_message = ?, result_json = ? WHERE run_id = ?",
+                (status, error, serialized, run_id),
+            )
+            db.execute(
+                """
+                DELETE FROM stock_backtest_runs WHERE run_id NOT IN
+                    (SELECT run_id FROM stock_backtest_runs ORDER BY created_at DESC LIMIT ?)
+                """,
+                (STOCK_BACKTEST_KEEP_RUNS,),
+            )
+    finally:
+        job["status"] = status
+
+
+def _stock_replay_backtest(
+    series: dict[str, dict[date, list[tuple[int, float, float, float, float, int]]]],
+    days: list[date], settings: dict[str, Any], missing: list[str],
+) -> dict[str, Any]:
+    stock.validate_settings({}, settings)
+    params = stock.params_from_settings(settings)
+    universe = set(settings["universe_symbols"])
+    all_trades: list[dict[str, Any]] = []
+    session_log: list[dict[str, Any]] = []
+    for day in days:
+        cutoff = stock.clock_timestamp(day, params.entry_start)
+        metrics = {}
+        for symbol, by_day in series.items():
+            if symbol not in universe:
+                continue  # manual stocks are traded but never take part in the ranking
+            earlier = [item for item in by_day if item < day and by_day[item]]
+            result = stock.selection_metrics(
+                _stock_rows(by_day.get(day, [])), cutoff,
+                _stock_rows(by_day[max(earlier)]) if earlier else [],
+            )
+            if result is not None:
+                metrics[symbol] = result
+        if not metrics:
+            raise DhanApiError(f"No opening stock candles for {day.isoformat()}; comparison cannot be evaluated.")
+        ranked = stock.rank_candidates(
+            metrics, settings["top_n"], improved=settings["improved_mode"], direction=settings["direction"]
+        )
+        chosen = {item["symbol"]: "auto" for item in ranked if item["picked"]}
+        for symbol in settings["manual_symbols"]:
+            chosen[symbol] = "both" if symbol in chosen else "manual"
+        day_trades: list[dict[str, Any]] = []
+        candle_series: dict[str, list[stock.Candle]] = {}
+        for symbol in chosen:
+            by_day = series.get(symbol)
+            if not by_day or not by_day.get(day):
+                if symbol not in missing:
+                    raise DhanApiError(f"No session candles for {symbol} on {day.isoformat()}.")
+                continue
+            earlier = [item for item in by_day if item < day and by_day[item]]
+            rows = _stock_rows(by_day[max(earlier)]) if earlier else []
+            rows += _stock_rows(by_day[day])
+            candle_series[symbol] = stock.aggregate_candles(rows, params.timeframe)
+        simulated = stock.simulate_portfolio(candle_series, day, params, finalize=True)
+        for trades in simulated.values():
+            for trade in trades:
+                trade["session_date"] = day.isoformat()
+            day_trades.extend(trades)
+        all_trades.extend(day_trades)
+        session_log.append({
+            "date": day.isoformat(),
+            "picks": [{
+                "symbol": symbol, "source": source,
+                "rank": next((item["rank"] for item in ranked if item["symbol"] == symbol), None),
+            } for symbol, source in chosen.items()],
+            "pnl": round(sum(trade["pnl"] for trade in day_trades), 2),
+            "trades": len(day_trades),
+        })
+    net_daily = [
+        {"date": day.isoformat(), "pnl": round(sum(
+            stock.estimated_net(t, baseline=not params.improved_mode)
+            for t in all_trades if t["session_date"] == day.isoformat()), 2)}
+        for day in days
+    ]
+    equity = peak = drawdown = 0.0
+    for item in net_daily:
+        equity += item["pnl"]
+        peak = max(peak, equity)
+        drawdown = max(drawdown, peak - equity)
+    closed = [trade for trade in all_trades if trade["status"] == "closed"]
+    net_wins = sum(stock.estimated_net(trade, baseline=not params.improved_mode) > 0 for trade in closed)
+    return {
+        "settings": settings,
+        "summary": stock.summarize_trades(all_trades),
+        "daily": stock.daily_totals(all_trades),
+        "by_symbol": stock.symbol_totals(all_trades),
+        "sessions": session_log,
+        "trades": sorted(all_trades, key=lambda trade: (trade["session_date"], trade["entry_time"], trade["symbol"])),
+        "missing_symbols": missing,
+        "evaluation": {
+            "sessions": len(days),
+            "estimated_net_pnl": round(equity, 2),
+            "net_win_rate": round(net_wins / len(closed) * 100, 1) if closed else None,
+            "net_daily_drawdown": round(drawdown, 2),
+            "target_days": sum(item["pnl"] >= settings["daily_profit_target"] for item in net_daily),
+            "profitable_days": sum(item["pnl"] > 0 for item in net_daily),
+            "net_daily": net_daily,
+        },
+    }
+
+
+def _stock_backtest_payload(path: Path, run_id: Any = None) -> dict[str, Any]:
+    with connect_db(path) as db:
+        if not run_id:
+            runs = [
+                dict(row)
+                for row in db.execute(
+                    "SELECT run_id, created_at, from_date, to_date, status, error_message "
+                    "FROM stock_backtest_runs ORDER BY created_at DESC"
+                )
+            ]
+            return {
+                "runs": runs,
+                "through_date": _backtest_through_date().isoformat(),
+                "max_days": STOCK_BACKTEST_MAX_DAYS,
+            }
+        row = db.execute("SELECT * FROM stock_backtest_runs WHERE run_id = ?", (run_id,)).fetchone()
+    if row is None:
+        raise RequestError("Backtest run not found.")
+    job = STOCK_BACKTESTS.get(run_id)
+    status, error = row["status"], row["error_message"]
+    if status == "running" and job is None:
+        status, error = "failed", "The app was closed while this backtest was running. Run it again."
+    return {
+        "run_id": run_id,
+        "created_at": row["created_at"],
+        "from_date": row["from_date"],
+        "to_date": row["to_date"],
+        "status": status,
+        "error_message": error,
+        "progress": job["done"] if job else 0,
+        "total": job["total"] if job else 0,
+        "result": json.loads(row["result_json"]) if row["result_json"] else None,
+    }
+
+
+def _stock_candles_payload(path: Path, symbol_text: Any, date_text: Any, run_id: Any = None) -> dict[str, Any]:
+    try:
+        symbol = stock.normalize_symbols([symbol_text], limit=1, label="The stock", minimum=1)[0]
+    except ValueError as exc:
+        raise RequestError(str(exc)) from exc
+    day = _parse_iso_date(date_text, "Date")
+    ids, missing = _stock_security_ids(path, [symbol])
+    if missing:
+        raise RequestError(f"{symbol} is not an NSE EQ stock in Dhan's instrument master.")
+    api = _stock_api(path, datetime.now(IST))
+    candles = _stock_day_candles(api, ids[symbol], day, day).get(day, [])
+    if run_id:
+        run = _stock_backtest_payload(path, run_id)
+        source = (run["result"] or {}).get("trades", [])
+        trades = [t for t in source if t["symbol"] == symbol and t["session_date"] == day.isoformat()]
+    else:
+        with connect_db(path) as db:
+            trades = [
+                trade for trade in _stock_trade_rows(db, day.isoformat(), day.isoformat())
+                if trade["symbol"] == symbol
+            ]
+        trades.sort(key=lambda trade: trade["sequence"])
+    return {"symbol": symbol, "session_date": day.isoformat(), "candles": candles, "trades": trades}
+
+
+def _stock_post(path_name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    if path_name == "/api/stock/settings":
+        with connect_db() as db:
+            previous = _read_stock_settings(db)
+            settings = update_stock_settings(db, payload)
+        rerank = any(settings[key] != previous[key] for key in (
+            "improved_mode", "direction", "selection_time", "universe_symbols",
+        ))
+        return {"settings": settings, "refresh_error": _stock_refresh_after_change(rerank=rerank)}
+    if path_name == "/api/stock/watchlist":
+        return _stock_update_watchlist(DB_PATH, payload.get("action"), payload.get("symbol"))
+    if path_name == "/api/stock/universe":
+        return _stock_update_universe(DB_PATH, payload)
+    if path_name == "/api/stock/refresh":
+        rerank = payload.get("rerank") is True
+        result = _stock_tick(DB_PATH, force=True, rerank=rerank)
+        return {"result": result}
+    if path_name == "/api/stock/backtest":
+        start = _parse_iso_date(payload.get("from_date"), "Start date")
+        end = _parse_iso_date(payload.get("to_date"), "End date")
+        return _stock_start_backtest(DB_PATH, start, end, payload.get("settings"))
+    return None
+
+
 class AppHandler(BaseHTTPRequestHandler):
     server_version = "KryllixTrade/1.0"
+
+    def _dispatch_strategy_request(self, work: Callable[[], None]) -> None:
+        owner = _strategy_for_api(urlparse(self.path).path)
+        try:
+            if owner:
+                if not self._require_active_license():
+                    return
+                with _strategy_activity(DB_PATH, owner):
+                    work()
+            else:
+                work()
+        except StrategyDisabledError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc), "strategy_disabled": owner})
+        except sqlite3.Error as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+
+    def do_GET(self) -> None:
+        self._dispatch_strategy_request(self._do_GET)
+
+    def do_POST(self) -> None:
+        self._dispatch_strategy_request(self._do_POST)
+
+    def do_DELETE(self) -> None:
+        self._dispatch_strategy_request(self._do_DELETE)
 
     def _require_active_license(self) -> bool:
         status = _refresh_license_status()
@@ -7970,7 +9210,39 @@ class AppHandler(BaseHTTPRequestHandler):
             while chunk := backup.read(64 * 1024):
                 self.wfile.write(chunk)
 
-    def do_GET(self) -> None:
+    def _stock_get(self, parsed: Any) -> None:
+        query = parse_qs(parsed.query)
+
+        def one(name: str) -> str | None:
+            values = query.get(name, [])
+            return values[0] if values else None
+
+        try:
+            if parsed.path == "/api/stock/overview":
+                body = _stock_overview_payload(DB_PATH, one("date"))
+            elif parsed.path == "/api/stock/settings":
+                with connect_db() as db:
+                    body = _stock_settings_payload(db)
+            elif parsed.path == "/api/stock/trades":
+                body = _stock_trades_payload(DB_PATH, one("from"), one("to"))
+            elif parsed.path == "/api/stock/candles":
+                body = _stock_candles_payload(DB_PATH, one("symbol"), one("date"), one("run_id"))
+            elif parsed.path == "/api/stock/backtest":
+                body = _stock_backtest_payload(DB_PATH, one("run_id"))
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+                return
+            self._send_json(HTTPStatus.OK, body)
+        except DhanApiError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+        except (RequestError, ValueError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+        except OSError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"External data request failed: {exc}"})
+
+    def _do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path.rstrip("/") == DHAN_CALLBACK_PATH.rstrip("/"):
             if not self._require_active_license():
@@ -8014,7 +9286,13 @@ class AppHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK, _refresh_license_status(force=True)
             )
             return
-        if not self._require_active_license():
+        if not _strategy_for_api(parsed.path) and not self._require_active_license():
+            return
+        if parsed.path == "/api/strategies":
+            try:
+                self._send_json(HTTPStatus.OK, _strategy_controls_payload(DB_PATH))
+            except (RequestError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
         if parsed.path == "/api/backtest":
             run_ids = parse_qs(parsed.query).get("run_id", [])
@@ -8183,8 +9461,14 @@ class AppHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/integration-settings":
             try:
                 with connect_db() as db:
+                    settings = _read_integration_settings(db)
+                    settings["holidays"] = [
+                        dict(row) for row in db.execute(
+                            "SELECT holiday_date AS date, description, source FROM holidays ORDER BY holiday_date"
+                        )
+                    ]
                     self._send_json(
-                        HTTPStatus.OK, _read_integration_settings(db)
+                        HTTPStatus.OK, settings
                     )
             except sqlite3.Error as exc:
                 self._send_json(
@@ -8234,6 +9518,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"error": f"Database error: {exc}"},
                 )
             return
+        if parsed.path.startswith("/api/stock/"):
+            self._stock_get(parsed)
+            return
         if parsed.path != "/api/dashboard":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
             return
@@ -8268,7 +9555,7 @@ class AppHandler(BaseHTTPRequestHandler):
         except sqlite3.Error as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
 
-    def do_POST(self) -> None:
+    def _do_POST(self) -> None:
         global DHAN_AUTH_PENDING_SINCE
         path = urlparse(self.path).path
         try:
@@ -8276,7 +9563,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 result = activate_license(_json_body(self), DB_PATH)
                 self._send_json(HTTPStatus.OK, result)
                 return
-            if path != "/api/shutdown" and not self._require_active_license():
+            if path != "/api/shutdown" and not _strategy_for_api(path) and not self._require_active_license():
                 return
             if path == "/api/restore":
                 content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -8299,6 +9586,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, result)
                 return
             payload = _json_body(self)
+            if path == "/api/strategies":
+                self._send_json(HTTPStatus.OK, _update_strategy_control(DB_PATH, payload))
+                return
             if path == "/api/backtest":
                 start = _parse_iso_date(payload.get("from_date"), "Start date")
                 end = _parse_iso_date(payload.get("to_date"), "End date")
@@ -8392,7 +9682,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     )
                     if auto:
                         try:
-                            authorized = _ensure_dhan_credentials(db, force=True)
+                            authorized = _ensure_dhan_credentials(db)
                             result["authorized"] = True
                             result["access_token_expiry"] = authorized[
                                 "access_token_expiry"
@@ -8467,6 +9757,13 @@ class AppHandler(BaseHTTPRequestHandler):
                     settings = update_strategy_settings(db, payload)
                 self._send_json(HTTPStatus.OK, settings)
                 return
+            if path.startswith("/api/stock/"):
+                result = _stock_post(path, payload)
+                if result is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+                else:
+                    self._send_json(HTTPStatus.OK, result)
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
         except DhanApiError as exc:
             self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
@@ -8482,7 +9779,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 {"error": f"External data request failed: {exc}"},
             )
 
-    def do_DELETE(self) -> None:
+    def _do_DELETE(self) -> None:
         global DHAN_AUTH_PENDING_SINCE
         path = urlparse(self.path).path
         if path == "/api/license":
@@ -8496,7 +9793,7 @@ class AppHandler(BaseHTTPRequestHandler):
                     {"error": f"Database error: {exc}"},
                 )
             return
-        if not self._require_active_license():
+        if not _strategy_for_api(path) and not self._require_active_license():
             return
         session_match = re.fullmatch(r"/api/sessions/(\d{4}-\d{2}-\d{2})", path)
         if session_match:
@@ -9350,6 +10647,7 @@ def main() -> int:
             print(f"{APP_NAME} is already running at {url}")
         return 0
     initialize_db()
+    _recover_interrupted_backtests()
     server = ThreadingHTTPServer(("0.0.0.0", 0), AppHandler)
     _host, port = server.server_address
     url = _app_network_url(port)
@@ -9382,6 +10680,13 @@ def main() -> int:
     )
     live_monitor.start()
     session_scheduler.start()
+    stock_scheduler = threading.Thread(
+        target=_stock_scheduler,
+        args=(stop_scheduler,),
+        name="stock-intraday-scheduler",
+        daemon=True,
+    )
+    stock_scheduler.start()
     threading.Thread(
         target=_gap_scheduler,
         args=(stop_scheduler,),
@@ -9411,6 +10716,7 @@ def main() -> int:
         holiday_scheduler.join(timeout=3)
         token_scheduler.join(timeout=3)
         live_monitor.join(timeout=3)
+        stock_scheduler.join(timeout=3)
         _stop_dhan_callback_server()
         _remove_runtime_state(APP_SHUTDOWN_TOKEN)
     return 0
