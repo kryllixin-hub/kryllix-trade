@@ -201,8 +201,60 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
    automatically** (default off) saves it without confirmation; when off, the
    preview waits for **Confirm & save** in Overview. Auto-save needs automatic
    generation. The session page uses the actual
-   option expiries reported by Dhan. Option-chain requests are spaced to respect
-   Dhan's three-second rate limit.
+   option expiries reported by Dhan. Market-data requests share a process-wide
+   rate budget, including separate option-chain and quote spacing. Identical
+   concurrent candle requests share one response; validated option chains are
+   reused for up to three seconds for the same account and expiry. HTTP 429
+   causes a shared cooldown and bounded retries, honoring Dhan's `Retry-After`
+   header when present. Errors remain visible if retries fail. Order requests
+   are not automatically retried. Other apps using the same Dhan account do not
+   share this process's limiter and can still contribute to rate limiting.
+   If Dhan reports too many automatic authorization attempts, the app pauses
+   token generation for at least 15 minutes (longer if Dhan sends Retry-After),
+   including across restarts, then retries automatically. This is an app-side
+   safety interval, not a guarantee of when Dhan's restriction will end.
+   Concurrent rejected-token requests share a renewal, and a newly generated
+   token that Dhan rejects is not regenerated repeatedly. Dhan also allows only
+   one token generation every 2 minutes; if that interval is hit the error shows
+   the time to retry, and a Backtest waits it out once and continues. If Dhan
+   keeps rejecting a stored token, another app or device using the same Dhan
+   account probably generated a newer token, which invalidates this one. Authorization failures
+   stop the holdings fetch and show one error instead of retrying every contract.
+
+## Three-month market cache
+
+The database retains one-minute NIFTY candles and candles fetched for saved
+setups, evaluated gap candidates and holdings for the latest three calendar
+months. A background collector catches up while the app is running, licensed
+and connected to Dhan. It fills each instrument's missing days with one range
+request, waits a few seconds between batches while a backlog remains, and
+pauses between 09:10 and 09:40 IST to protect opening automation. Failed
+requests are retried after a delay. Missing or incomplete historical sessions are
+retried at most daily; current sessions are refreshed at most every five
+minutes. Saved session and gap-candidate quotes/OI remain in their session
+records; selected current setup and open-holding quotes/OI are additionally
+snapshotted approximately every five minutes during market hours. Live prices
+still require fresh data rather than using old snapshots.
+
+The Overview cache status shows complete and incomplete contract-days, days
+Dhan has no data for (usually expired contracts) and real collection failures. A complete day requires all 375 original
+09:15–15:29 one-minute candles; sparse trading or unavailable broker history
+can leave a day incomplete. New backtests mark incomplete or approximate days
+as data gaps rather than calculating P&L. Holdings and Live Test warn when
+candles are incomplete. A complete exact opening window can be reused even
+when the rest of that day is incomplete. Expired-options recovery is processed data, not proof
+of an exact contract match, and is never promoted to complete original data.
+Being offline or starting after a contract expires can leave permanent gaps;
+the cache cannot recreate data Dhan no longer supplies. A past day Dhan reports
+as empty is not requested again for an hour, and Holdings does not warn about
+contracts that expired before today because it lists only open or today's entries. Older completed
+backtest results are not retroactively recalculated.
+
+Only cache candles, coverage, snapshots and collection attempts older than the
+three-calendar-month boundary are pruned. Saved sessions, trades and backtest
+results are retained. Database backups include the cache and exclude
+credentials and the license. If a backup exceeds the existing 100 MB restore
+limit, export reports an error instead of producing an unrestorable backup.
 
 ## Appearance
 
@@ -252,7 +304,11 @@ Packaged installations do not require the request markdown file.
 The holiday calendar is shared by every strategy and uses the NSE
 trading-holiday API by default. It refreshes automatically once per day while
 the app is running; a different HTTPS API or calendar URL can be saved under
-**Settings & data** and refreshed on demand. Only dates returned by the
+**Settings & data** and refreshed on demand. NSE's website blocks non-browser
+clients (HTTP 403), so when the default NSE source fails the app falls back to
+Upstox's public market-holidays calendar, using only days when both NSE and its
+F&O segment are closed; a custom URL is never replaced by this fallback. Only
+dates returned by the
 configured source are used; static holiday dates are not bundled in the source
 code. Market bars and option quotes come from Dhan.
 
@@ -461,7 +517,14 @@ apply its reputation checks. This project does not bypass those protections.
   chain OI and contract IDs with historical 1-minute NIFTY/option candles;
   when the trigger fires, only that side is replaced. A missing required
   historical window is reported as an error rather than silently using normal
-  values. If the triggered side has no qualifying saved-chain contract, it is
+  values. Dhan stops serving a contract's intraday candles once it expires, so
+  for an expired contract the replay rebuilds the window from Dhan's
+  expired-options data (matched by the contract's real strike, expiry rank and
+  PUT/CALL). That data is processed and can differ slightly from exchange
+  candles, so such a window is marked as approximate in the saved result. A
+  later expiry is accepted only when earlier cached Backtest candles confirm the
+  match, and cached candles alone are used only if they still hold the 09:15
+  candle. If the triggered side has no qualifying saved-chain contract, it is
   disabled for that session.
 - For a saved or preview session, uses the two most recent trading-day bars
   through its `data_as_of` date (the trading day before that session). Without

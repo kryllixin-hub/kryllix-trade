@@ -6,6 +6,8 @@ import unittest
 import os
 import re
 import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta, time as datetime_time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -47,6 +49,315 @@ class StrategyTests(unittest.TestCase):
             app.add_or_update_bar(
                 db, {"date": "2026-11-17", "high": 25501.35, "low": 25267.3}
             )
+
+    def test_market_cache_reuses_complete_sessions_and_limits_window(self) -> None:
+        day = date(2026, 12, 1)
+        opening = datetime(2026, 12, 1, 9, 15, tzinfo=app.IST)
+        candles = [
+            {"timestamp": int((opening + timedelta(minutes=i)).timestamp()),
+             "time": (opening + timedelta(minutes=i)).isoformat(),
+             "open": 100, "high": 105, "low": 95, "close": 100, "volume": 1}
+            for i in range(375)
+        ]
+        with patch.object(app, "_dhan_intraday_option_bars", return_value={day: candles}) as fetch:
+            result = app._cached_market_bars(
+                self.db_path, MagicMock(), "123", day, day,
+                exchange_segment="NSE_FNO", instrument="OPTIDX"
+            )
+            window = app._cached_market_bars(
+                self.db_path, MagicMock(), "123", day, day,
+                exchange_segment="NSE_FNO", instrument="OPTIDX",
+                end_time=opening + timedelta(minutes=15)
+            )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(result[day]), 375)
+        self.assertEqual(len(window[day]), 15)
+        with app.connect_db(self.db_path) as db:
+            self.assertTrue(app._load_market_candles(db, "123", "NSE_FNO", "OPTIDX", day)[1])
+
+    def test_market_cache_retries_partial_data_without_downgrading_exact_candles(self) -> None:
+        day = date(2026, 12, 1)
+        now = datetime(2026, 12, 2, 16, tzinfo=app.IST)
+        stamp = int(datetime(2026, 12, 1, 9, 15, tzinfo=app.IST).timestamp())
+        candle = {"timestamp": stamp, "time": datetime.fromtimestamp(stamp, app.IST).isoformat(),
+                  "open": 100, "high": 105, "low": 95, "close": 100, "volume": 1}
+        with app.connect_db(self.db_path) as db:
+            app._store_market_candles(db, "123", "NSE_FNO", "OPTIDX", day, [candle], now)
+            app._store_market_candles(
+                db, "123", "NSE_FNO", "OPTIDX", day,
+                [{**candle, "high": 200}], now, source="expired_options"
+            )
+            stored, complete = app._load_market_candles(db, "123", "NSE_FNO", "OPTIDX", day)
+        self.assertFalse(complete)
+        self.assertEqual(stored[0]["high"], 105)
+        self.assertEqual(stored[0]["source"], "dhan_intraday")
+        with patch.object(app, "_dhan_intraday_option_bars", return_value={day: [candle]}) as fetch:
+            for _ in range(2):
+                app._cached_market_bars(
+                    self.db_path, MagicMock(), "123", day, day,
+                    exchange_segment="NSE_FNO", instrument="OPTIDX"
+                )
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_market_cache_does_not_rerequest_a_past_day_dhan_reported_empty(self) -> None:
+        day = date(2026, 12, 1)
+        with patch.object(app, "_dhan_intraday_option_bars", return_value={}) as fetch:
+            for _ in range(3):
+                result = app._cached_market_bars(
+                    self.db_path, MagicMock(), "47900", day, day,
+                    exchange_segment="NSE_FNO", instrument="OPTIDX"
+                )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertNotIn(day, result)
+        with app.connect_db(self.db_path) as db:
+            message = db.execute(
+                "SELECT error_message FROM market_cache_attempts WHERE security_id='47900'"
+            ).fetchone()[0]
+            db.execute("UPDATE market_cache_attempts SET attempted_at='2026-01-01T00:00:00+05:30'")
+        self.assertEqual(message, app.MARKET_NO_CANDLES)
+        with patch.object(app, "_dhan_intraday_option_bars", return_value={}) as fetch:
+            app._cached_market_bars(
+                self.db_path, MagicMock(), "47900", day, day,
+                exchange_segment="NSE_FNO", instrument="OPTIDX"
+            )
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_holdings_do_not_warn_about_contracts_expired_before_today(self) -> None:
+        current = datetime(2026, 12, 4, 16, tzinfo=app.IST)
+        record = {"security_id": "47900", "session_date": "2026-11-26", "expiry": "2026-12-01"}
+        with (
+            patch.object(app, "_resolve_contract_lot_sizes", return_value={"47900": 65}),
+            patch.object(app, "_holdings_candles", return_value={}),
+            patch.object(app, "DhanApi"),
+        ):
+            _, _, _, warnings = app._holdings_market_data(
+                self.db_path, {"client_id": "test"}, [record], current
+            )
+            live = {**record, "expiry": "2026-12-08"}
+            _, _, _, live_warnings = app._holdings_market_data(
+                self.db_path, {"client_id": "test"}, [live], current
+            )
+        self.assertEqual(warnings, [])
+        self.assertTrue(live_warnings)
+
+    def test_cache_status_separates_no_data_days_from_failures(self) -> None:
+        now = datetime(2026, 12, 4, 16, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.executemany(
+                "INSERT INTO market_cache_attempts VALUES ('NSE_FNO', 'OPTIDX', ?, ?, ?, ?)",
+                [("47900", "2026-11-26", now.isoformat(), app.MARKET_NO_CANDLES),
+                 ("47900", "2026-11-27", now.isoformat(), app.MARKET_NO_CANDLES),
+                 ("123", "2026-12-01", now.isoformat(), "HTTP 429")],
+            )
+            cache = app._automation_status(db, now)["market_cache"]
+        self.assertEqual(
+            (cache["failed_attempts"], cache["no_data_days"], cache["no_data_contracts"]),
+            (1, 2, 1),
+        )
+        self.assertEqual(cache["latest_failure"]["error_message"], "HTTP 429")
+
+    def test_market_cache_reuses_only_complete_exact_opening_window(self) -> None:
+        day = date(2026, 12, 1)
+        opening = datetime(2026, 12, 1, 9, 15, tzinfo=app.IST)
+        candles = [
+            {"timestamp": int((opening + timedelta(minutes=i)).timestamp()),
+             "open": 100, "high": 105, "low": 95, "close": 100, "volume": 1}
+            for i in range(15)
+        ]
+        with app.connect_db(self.db_path) as db:
+            app._store_market_candles(
+                db, "123", "NSE_FNO", "OPTIDX", day, candles,
+                datetime(2026, 12, 2, 16, tzinfo=app.IST)
+            )
+        with patch.object(app, "_dhan_intraday_option_bars") as fetch:
+            result = app._cached_market_bars(
+                self.db_path, MagicMock(), "123", day, day,
+                exchange_segment="NSE_FNO", instrument="OPTIDX",
+                end_time=opening + timedelta(minutes=15)
+            )
+        fetch.assert_not_called()
+        self.assertEqual(len(result[day]), 15)
+        with app.connect_db(self.db_path) as db:
+            db.execute("DELETE FROM market_candle_cache WHERE security_id='123' AND timestamp=?",
+                       (candles[5]["timestamp"],))
+        with patch.object(app, "_dhan_intraday_option_bars", return_value={}) as fetch:
+            result = app._cached_market_bars(
+                self.db_path, MagicMock(), "123", day, day,
+                exchange_segment="NSE_FNO", instrument="OPTIDX",
+                end_time=opening + timedelta(minutes=15)
+            )
+        fetch.assert_called_once()
+        self.assertNotIn(day, result)
+
+    def test_market_cache_batches_missing_days_and_filters_future_data(self) -> None:
+        now = datetime(2026, 12, 4, 10, 0, tzinfo=app.IST)
+        day = now.date()
+        def candle(minute: int) -> dict:
+            stamp = now.replace(hour=9, minute=minute)
+            return {"timestamp": int(stamp.timestamp()), "time": stamp.isoformat(),
+                    "open": 100, "high": 100, "low": 100, "close": 100, "volume": 1}
+        future = {**candle(59), "timestamp": int(now.timestamp())}
+        real_datetime = app.datetime
+        class FixedDateTime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now
+        with (
+            patch.object(app, "datetime", FixedDateTime),
+            patch.object(app, "_dhan_intraday_bars", return_value={day: [candle(59), future]}) as fetch,
+        ):
+            result = app._cached_market_bars(
+                self.db_path, MagicMock(), "13", date(2026, 12, 1), day,
+                exchange_segment="IDX_I", instrument="INDEX"
+            )
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[2:4], (date(2026, 12, 1), day))
+        self.assertEqual(len(result[day]), 1)
+
+    def test_market_cache_retention_and_backup_preserve_user_data(self) -> None:
+        now = datetime(2027, 5, 31, 16, tzinfo=app.IST)
+        self.assertEqual(app._market_cache_cutoff(now.date()), date(2027, 2, 28))
+        with app.connect_db(self.db_path) as db:
+            db.execute("INSERT INTO daily_bars VALUES ('2026-01-01', 100, 90)")
+            for day in ("2027-02-27", "2027-02-28"):
+                db.execute(
+                    "INSERT INTO market_snapshot_cache VALUES (?, ?, 'option_quote', '123', '{}')",
+                    (day, day + "T10:00:00+05:30"),
+                )
+            app._prune_market_cache(db, now.date())
+        backup = app._create_database_backup(self.db_path)
+        try:
+            with app.connect_db(backup) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM daily_bars").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT session_date FROM market_snapshot_cache").fetchone()[0],
+                                 "2027-02-28")
+        finally:
+            backup.unlink(missing_ok=True)
+
+    def test_market_collector_backfills_three_months_in_one_range_request(self) -> None:
+        now = datetime(2026, 12, 4, 16, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value={"client_id": "test"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_cached_market_bars", return_value={}) as fetch,
+        ):
+            self.assertTrue(app._market_cache_collect_tick(self.db_path, now))
+        args = fetch.call_args
+        self.assertEqual(args.args[2], "13")
+        self.assertEqual(args.args[3], date(2026, 9, 4))
+        self.assertEqual(args.args[4], date(2026, 12, 4))
+        with app.connect_db(self.db_path) as db:
+            marked = db.execute(
+                "SELECT COUNT(*) FROM market_cache_attempts WHERE error_message = ?",
+                (app.MARKET_NO_CANDLES,),
+            ).fetchone()[0]
+        self.assertGreater(marked, 55)
+
+    def test_market_collector_captures_scoped_snapshot_and_bounds_retries(self) -> None:
+        now = datetime(2026, 12, 2, 11, 0, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """INSERT INTO trade_sessions (session_date,data_as_of,created_at,status,expiries_json)
+                   VALUES ('2026-12-02','2026-12-01','now','complete','["2026-12-08"]')"""
+            )
+        contract = {"security_id": "123", "expiry": "2026-12-08", "strike": 25650,
+                    "option_type": "CALL"}
+        dashboard = {"recommendations": {"PUT": None, "CALL": contract}, "gap_scenarios": {}}
+        chain = {"25650": {"ce": {"security_id": 123, "last_price": 123.5, "oi": 50000}}}
+        with (
+            patch.object(app, "_build_dashboard", return_value=dashboard),
+            patch.object(app, "_ensure_dhan_credentials", return_value={"client_id": "test"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_option_chain", return_value=chain) as fetch_chain,
+            patch.object(app, "_cached_market_bars", return_value={}) as fetch_candles,
+        ):
+            self.assertTrue(app._market_cache_collect_tick(self.db_path, now))
+            self.assertTrue(app._market_cache_collect_tick(self.db_path, now))
+            self.assertTrue(app._market_cache_collect_tick(self.db_path, now))
+        self.assertEqual(fetch_chain.call_count, 1)
+        self.assertEqual(fetch_candles.call_count, 2)
+        self.assertNotEqual(fetch_candles.call_args_list[0].args[2],
+                            fetch_candles.call_args_list[1].args[2])
+        with app.connect_db(self.db_path) as db:
+            row = db.execute("SELECT * FROM market_snapshot_cache").fetchone()
+            self.assertEqual(row["security_id"], "123")
+            self.assertEqual(json.loads(row["payload_json"])["open_interest"], 50000)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM market_cache_attempts WHERE error_message != ''"
+            ).fetchone()[0], 67)
+
+    def test_market_collector_retries_a_network_failure_after_restart(self) -> None:
+        now = datetime(2026, 12, 2, 16, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value={"client_id": "test"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_cached_market_bars",
+                         side_effect=[app.DhanApiError("offline"), {}]) as fetch,
+        ):
+            with self.assertRaisesRegex(app.DhanApiError, "offline"):
+                app._market_cache_collect_tick(self.db_path, now)
+            self.assertTrue(app._market_cache_collect_tick(
+                self.db_path, now + timedelta(minutes=5)
+            ))
+        self.assertEqual(fetch.call_args_list[0].args[2:5], fetch.call_args_list[1].args[2:5])
+        with app.connect_db(self.db_path) as db:
+            row = db.execute(
+                "SELECT error_message FROM market_cache_attempts WHERE session_date='2026-12-02'"
+            ).fetchone()
+        self.assertEqual(row["error_message"], "Dhan returned no candles.")
+
+    def test_market_cache_concurrent_writes_preserve_exact_data(self) -> None:
+        day = date(2026, 12, 1)
+        now = datetime(2026, 12, 2, 16, tzinfo=app.IST)
+        stamp = int(datetime(2026, 12, 1, 9, 15, tzinfo=app.IST).timestamp())
+        candle = {"timestamp": stamp, "open": 100, "high": 105, "low": 95,
+                  "close": 100, "volume": 1}
+        def store(source: str) -> None:
+            with app.connect_db(self.db_path) as db:
+                app._store_market_candles(
+                    db, "123", "NSE_FNO", "OPTIDX", day,
+                    [{**candle, "high": 200 if source == "expired_options" else 105}],
+                    now, source=source,
+                )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(store, ("dhan_intraday", "expired_options")))
+        with app.connect_db(self.db_path) as db:
+            stored, complete = app._load_market_candles(db, "123", "NSE_FNO", "OPTIDX", day)
+        self.assertFalse(complete)
+        self.assertEqual((stored[0]["source"], stored[0]["high"]), ("dhan_intraday", 105))
+
+    def test_backtest_reports_partial_session_as_missing_data(self) -> None:
+        day = date(2026, 12, 1)
+        stamp = datetime(2026, 12, 1, 9, 30, tzinfo=app.IST)
+        candle = {"timestamp": int(stamp.timestamp()), "time": stamp.isoformat(),
+                  "open": 210, "high": 220, "low": 50, "close": 100, "volume": 1}
+        record = {"session_date": day.isoformat(), "security_id": "123", "option_type": "PUT",
+                  "expiry": "2026-12-08", "strike": 25650, "entry": 200,
+                  "target": 50, "stop": 350}
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                """INSERT INTO backtest_runs (run_id,status,from_date,to_date,created_at,updated_at)
+                   VALUES ('partial','running','2026-12-01','2026-12-01','now','now')"""
+            )
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value={"client_id": "test"}),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_load_profile"),
+            patch.object(app, "_replay_backtest_gap_scenarios"),
+            patch.object(app, "_prepare_backtest_records", return_value=[record]),
+            patch.object(app, "_resolve_contract_lot_sizes", return_value={"123": 50}),
+            patch.object(app, "_cached_market_bars", return_value={day: [candle]}),
+        ):
+            app._run_backtest_worker("partial", self.db_path, day, day)
+        with app.connect_db(self.db_path) as db:
+            result = app._backtest_run_payload(db, "partial")
+        trade = result["result"]["trades"][0]
+        self.assertEqual(trade["status"], "missing_data")
+        self.assertIsNone(trade["pnl"])
+        self.assertIn("incomplete", trade["exit_reason"])
 
     def test_reference_strikes_and_holiday_adjusted_expiries(self) -> None:
         self.save_market_sample()
@@ -2720,12 +3031,15 @@ class StrategyTests(unittest.TestCase):
             }
 
         def candle(minute: int, high: float, low: float) -> dict:
+            stamp = datetime(2026, 11, 18, 9, minute, tzinfo=app.IST)
             return {
-                "time": datetime(
-                    2026, 11, 18, 9, minute, tzinfo=app.IST
-                ).isoformat(),
+                "time": stamp.isoformat(),
+                "timestamp": int(stamp.timestamp()),
+                "open": low,
                 "high": high,
                 "low": low,
+                "close": low,
+                "volume": 1,
             }
 
         bars_by_security = {
@@ -2838,6 +3152,116 @@ class StrategyTests(unittest.TestCase):
             ["2026-11-18T09:15:00+05:30", "2026-11-18T15:29:00+05:30"],
         )
 
+    def test_expired_option_candles_are_assembled_from_rows_with_the_contract_strike(self) -> None:
+        day = date(2026, 11, 26)
+        stamps = [int(datetime(2026, 11, 26, 9, minute, tzinfo=app.IST).timestamp()) for minute in (15, 16)]
+        # label -> strike at each of the two minutes; spot moving up shifts which ATM offset holds 26000
+        strikes = {
+            "ATM": [25800, 25850], "ATM+4": [26000, 26050], "ATM+3": [25950, 26000],
+            "ATM-4": [25600, 25650],
+        }
+
+        def row(label: str) -> dict:
+            base = 100.0 if label == "ATM+4" else 200.0
+            return {"timestamp": stamps, "open": [base, base + 1], "high": [base + 5, base + 6],
+                    "low": [base - 5, base - 4], "close": [base + 1, base + 2],
+                    "volume": [3, 4], "strike": strikes.get(label, [0, 0])}
+
+        api = MagicMock()
+        api.post.side_effect = lambda path, payload: {
+            "data": {"pe": row(payload["strike"])}
+        }
+        candles = app._dhan_expired_option_bars(
+            api, underlying_id=13, session_day=day, expiry_code=1, strike=26000.0,
+            option_type="PUT", strike_step=50,
+        )
+
+        self.assertEqual([c["time"][11:16] for c in candles], ["09:15", "09:16"])
+        self.assertEqual(candles[0]["low"], 95.0)    # from ATM+4, where 26000 sat at 09:15
+        self.assertEqual(candles[1]["low"], 196.0)   # from ATM+3, where 26000 sat at 09:16
+        self.assertTrue(all(c["source"] == "expired_options" for c in candles))
+        self.assertEqual(
+            {call.args[1]["strike"] for call in api.post.call_args_list}, {"ATM", "ATM+3", "ATM+4"}
+        )
+        self.assertEqual(api.post.call_args_list[0].args[1]["expiryCode"], 1)
+        self.assertEqual(api.post.call_args_list[0].args[1]["drvOptionType"], "PUT")
+
+        api.post.side_effect = lambda path, payload: {"data": {"pe": None}}
+        self.assertEqual(
+            app._dhan_expired_option_bars(
+                api, underlying_id=13, session_day=day, expiry_code=1, strike=26000.0,
+                option_type="PUT", strike_step=50,
+            ),
+            [],
+        )
+
+    def test_expired_contract_recovery_checks_expiry_rank_against_cached_candles(self) -> None:
+        day = date(2026, 11, 26)
+        settings = {"underlying_security_id": 13, "strike_step": 50}
+        contract = {"expiry": "2026-12-01", "strike": 26000, "option_type": "PUT"}
+        expiries = ["2026-12-01", "2026-12-08"]
+
+        def candle(minute: int, close: float) -> dict:
+            stamp = datetime(2026, 11, 26, 9, minute, tzinfo=app.IST)
+            return {"timestamp": int(stamp.timestamp()), "time": stamp.isoformat(timespec="seconds"),
+                    "open": close, "high": close, "low": close, "close": close, "volume": 1}
+
+        rolling = [candle(15, 300), candle(16, 290), candle(17, 280)]
+        with patch.object(app, "_dhan_expired_option_bars", return_value=rolling) as fetch:
+            self.assertEqual(
+                app._recover_expired_option_candles(
+                    self.db_path, MagicMock(), "47900", day, contract, expiries, settings
+                ),
+                rolling,
+            )
+            self.assertEqual(fetch.call_args.kwargs["expiry_code"], 1)
+            # A later expiry is only trusted when cached candles confirm the rank.
+            later = {**contract, "expiry": "2026-12-08"}
+            fetch.reset_mock()
+            self.assertEqual(
+                app._recover_expired_option_candles(
+                    self.db_path, MagicMock(), "47900", day, later, expiries, settings
+                ),
+                [],
+            )
+            fetch.assert_not_called()
+
+            def cache(candles: list[dict]) -> None:
+                with app.connect_db(self.db_path) as db:
+                    db.execute("DELETE FROM backtest_runs")
+                    db.execute(
+                        "INSERT INTO backtest_runs (run_id, status, from_date, to_date, created_at, updated_at) "
+                        "VALUES ('old', 'complete', '2026-11-26', '2026-11-26', 'x', 'x')"
+                    )
+                    db.executemany(
+                        "INSERT INTO backtest_candles VALUES ('old', '2026-11-26', '47900', ?, ?, ?, ?, ?, 1)",
+                        [(c["timestamp"], c["open"], c["high"], c["low"], c["close"]) for c in candles],
+                    )
+
+            # Close but not identical prices confirm the expiry; far-off prices reject it.
+            cache([candle(16, 289), candle(17, 281)])
+            self.assertEqual(
+                app._recover_expired_option_candles(
+                    self.db_path, MagicMock(), "47900", day, later, expiries, settings
+                ),
+                rolling,
+            )
+            cache([candle(16, 400), candle(17, 390)])
+            self.assertEqual(
+                app._recover_expired_option_candles(
+                    self.db_path, MagicMock(), "47900", day, later, expiries, settings
+                ),
+                [],
+            )
+            # Cached candles are used alone only when they still contain the 09:15 candle.
+            cache([candle(15, 400), candle(16, 400)])
+            self.assertEqual(
+                [c["time"][11:16] for c in app._recover_expired_option_candles(
+                    self.db_path, MagicMock(), "47900", day, later, expiries, settings
+                )],
+                ["09:15", "09:16"],
+            )
+
     def test_dhan_http_errors_include_endpoint_and_status(self) -> None:
         error = HTTPError(
             "https://api.dhan.co/v2/charts/intraday",
@@ -2856,6 +3280,29 @@ class StrategyTests(unittest.TestCase):
                     method="POST",
                     payload={},
                 )
+
+    def test_dhan_429_retry_after_is_shared_with_other_data_requests(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
+        client = app.DhanApi(
+            {"client_id": "1234567890", "access_token": "token", "access_token_expiry": expiry}
+        )
+        error = HTTPError(
+            "https://api.dhan.co/v2/charts/intraday", 429, "Too Many Requests",
+            {"Retry-After": "12"}, io.BytesIO(b'{"errorMessage":"DH-904"}'),
+        )
+        with patch.object(app.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(app.DhanApiError) as caught:
+                app._request_dhan_json(
+                    "https://api.dhan.co/v2/charts/intraday", method="POST", payload={}
+                )
+        self.assertEqual(caught.exception.retry_after, 12)
+        with patch.object(app, "_pace_dhan_data_request"), patch.object(
+            app, "_defer_dhan_data_requests"
+        ) as defer, patch.object(
+            app, "_request_dhan_json", side_effect=[caught.exception, {"timestamp": []}]
+        ):
+            self.assertEqual(client.post("/charts/intraday", {}), {"timestamp": []})
+        defer.assert_called_once_with(12)
 
     def test_dhan_intraday_option_requests_stay_within_90_days(self) -> None:
         api = MagicMock()
@@ -3011,9 +3458,14 @@ class StrategyTests(unittest.TestCase):
                 INSERT INTO backtest_candles
                     (run_id, session_date, security_id, timestamp, open, high, low,
                      close, volume)
-                VALUES ('cached-run', '2026-11-18', ?, ?, 230, 300, 50, 100, 500)
+                VALUES ('cached-run', '2026-11-18', ?, ?, ?, ?, ?, ?, 500)
                 """,
-                [("put-id", cached_timestamp), ("call-id", cached_timestamp)],
+                [
+                    (security_id, cached_timestamp + (minute - 15) * 60,
+                     *( (230, 300, 50, 100) if minute == 15 else (150, 150, 150, 150) ))
+                    for security_id in ("put-id", "call-id")
+                    for minute in range(375)
+                ],
             )
             db.execute(
                 """
@@ -3048,7 +3500,7 @@ class StrategyTests(unittest.TestCase):
             chart = app._backtest_candles_payload(
                 db, "test-run", "2026-11-18", "PUT"
             )
-        self.assertEqual(len(chart["candles"]), 1)
+        self.assertEqual(len(chart["candles"]), 375)
         self.assertEqual(chart["candles"][0]["volume"], 500)
 
     def test_completed_backtest_repairs_missing_candles_from_exact_saved_contract(self) -> None:
@@ -3076,14 +3528,18 @@ class StrategyTests(unittest.TestCase):
                 """,
                 [("cache-source",), ("empty-run",)],
             )
-            db.execute(
+            db.executemany(
                 """
                 INSERT INTO backtest_candles
                     (run_id, session_date, security_id, timestamp, open, high, low,
                      close, volume)
-                VALUES ('cache-source', '2026-11-18', 'put-id', ?, 210, 215, 190, 195, 25)
+                VALUES ('cache-source', '2026-11-18', 'put-id', ?, ?, ?, ?, ?, 25)
                 """,
-                (timestamp,),
+                [
+                    (timestamp + (minute - 15) * 60,
+                     *((210, 215, 190, 195) if minute == 15 else (195, 195, 195, 195)))
+                    for minute in range(375)
+                ],
             )
             db.execute(
                 """
@@ -3108,8 +3564,8 @@ class StrategyTests(unittest.TestCase):
 
         self.assertEqual(repaired["result"]["trades"][0]["entry_time"], "2026-11-18T09:30:00+05:30")
         self.assertEqual(repaired["result"]["trades"][0]["pnl"], 50)
-        self.assertEqual(repaired["result"]["trades"][0]["candles_count"], 1)
-        self.assertEqual(len(chart["candles"]), 1)
+        self.assertEqual(repaired["result"]["trades"][0]["candles_count"], 375)
+        self.assertEqual(len(chart["candles"]), 375)
 
     def test_live_test_tracks_entry_and_target_with_dhan_quotes(self) -> None:
         legs = [
@@ -3182,6 +3638,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(opened["legs"][0]["pnl"], -500)
         self.assertEqual(opened["legs"][0]["entry_time"], "2026-11-19T13:29:00+05:30")
         self.assertEqual(len(opened["candles"]["PUT"]), 1)
+        self.assertIn("one-minute candles are incomplete", opened["chart_error"])
 
         with (
             patch.object(app, "datetime", FixedDateTime),
@@ -3564,24 +4021,122 @@ class StrategyTests(unittest.TestCase):
         limited = app.DhanApiError(
             "Dhan POST /charts/intraday failed with HTTP 429: DH-904: Too many requests"
         )
-        with patch.object(app.time, "sleep") as sleep, patch.object(
+        with patch.object(app, "_pace_dhan_data_request"), patch.object(
+            app, "_defer_dhan_data_requests"
+        ) as defer, patch.object(
             app, "_request_dhan_json", side_effect=[limited, limited, {"timestamp": []}]
         ) as request:
             self.assertEqual(client.post("/charts/intraday", {}), {"timestamp": []})
         self.assertEqual(request.call_count, 3)
-        self.assertIn(app.DHAN_RATE_LIMIT_BACKOFF[0], [call.args[0] for call in sleep.call_args_list])
-        with patch.object(app.time, "sleep"), patch.object(
+        self.assertEqual([item.args[0] for item in defer.call_args_list], [1.5, 3.0])
+        with patch.object(app, "_pace_dhan_data_request"), patch.object(
+            app, "_defer_dhan_data_requests"
+        ) as defer, patch.object(
             app, "_request_dhan_json", side_effect=[limited] * 4
         ) as request:
             with self.assertRaisesRegex(app.DhanApiError, "DH-904"):
                 client.post("/charts/intraday", {})
         self.assertEqual(request.call_count, len(app.DHAN_RATE_LIMIT_BACKOFF) + 1)
-        with patch.object(app.time, "sleep"), patch.object(
+        self.assertEqual(defer.call_args.args[0], 6.0)
+        with patch.object(app, "_pace_dhan_data_request"), patch.object(
             app, "_request_dhan_json", side_effect=[limited]
         ) as request:
             with self.assertRaisesRegex(app.DhanApiError, "DH-904"):
                 client.post("/super/orders", {})
         self.assertEqual(request.call_count, 1)
+
+    def test_dhan_pacing_shares_endpoint_limits_and_cooldown(self) -> None:
+        names = ("_dhan_last_data_request", "_dhan_last_chain_request",
+                 "_dhan_last_quote_request", "_dhan_data_cooldown_until")
+        previous = {name: getattr(app, name) for name in names}
+        self.addCleanup(lambda: [setattr(app, name, value) for name, value in previous.items()])
+        for name in names:
+            setattr(app, name, 0.0)
+        with patch.object(app, "DHAN_DATA_REQUEST_SPACING", 0.01), \
+                patch.object(app, "DHAN_OPTION_CHAIN_SPACING", 0.08), \
+                patch.object(app, "DHAN_QUOTE_SPACING", 0.06):
+            app._pace_dhan_data_request("/optionchain")
+            first = app._dhan_last_chain_request
+            app._pace_dhan_data_request("/charts/intraday")
+            self.assertLess(app._dhan_last_data_request - first, 0.07)
+            app._pace_dhan_data_request("/optionchain")
+            self.assertGreaterEqual(app._dhan_last_chain_request - first, 0.079)
+            app._pace_dhan_data_request("/marketfeed/quote")
+            quote = app._dhan_last_quote_request
+            app._pace_dhan_data_request("/marketfeed/quote")
+            self.assertGreaterEqual(app._dhan_last_quote_request - quote, 0.059)
+            app._defer_dhan_data_requests(0.06)
+            due = app._dhan_data_cooldown_until
+            app._pace_dhan_data_request("/charts/intraday")
+            self.assertGreaterEqual(app._dhan_last_data_request, due)
+
+    def test_dhan_concurrent_chart_reads_share_success_and_failure(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
+        client = app.DhanApi(
+            {"client_id": "1234567890", "access_token": "token", "access_token_expiry": expiry}
+        )
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                started, release, joined = threading.Event(), threading.Event(), threading.Event()
+
+                class SignalingFuture(Future):
+                    def result(self, timeout=None):
+                        joined.set()
+                        return super().result(timeout)
+
+                def fetch(*args, **kwargs):
+                    started.set()
+                    if not release.wait(5):
+                        raise RuntimeError("Timed out waiting for the second reader")
+                    if failure:
+                        raise app.DhanApiError("offline")
+                    return {"timestamp": [1]}
+                with patch.object(app, "Future", SignalingFuture), patch.object(
+                    app, "_pace_dhan_data_request"
+                ), patch.object(
+                    app, "_request_dhan_json", side_effect=fetch
+                ) as request, ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(client.post, "/charts/intraday", {"securityId": "123"})
+                    self.assertTrue(started.wait(5))
+                    second = pool.submit(client.post, "/charts/intraday", {"securityId": "123"})
+                    self.assertTrue(joined.wait(5))
+                    release.set()
+                    if failure:
+                        for item in (first, second):
+                            with self.assertRaisesRegex(app.DhanApiError, "offline"):
+                                item.result(timeout=5)
+                    else:
+                        result1, result2 = first.result(timeout=5), second.result(timeout=5)
+                        result1["timestamp"].append(2)
+                        self.assertEqual(result2, {"timestamp": [1]})
+                    self.assertEqual(request.call_count, 1)
+                self.assertFalse(app._DHAN_READ_INFLIGHT)
+
+    def test_dhan_option_chain_cache_is_short_lived_and_account_scoped(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=24)).isoformat()
+        credentials = {"client_id": "1234567890", "access_token": "token", "access_token_expiry": expiry}
+        client = app.DhanApi(credentials)
+        other = app.DhanApi({**credentials, "client_id": "other"})
+        app._DHAN_CHAIN_CACHE.clear()
+        self.addCleanup(app._DHAN_CHAIN_CACHE.clear)
+        with patch.object(app, "_pace_dhan_data_request"), patch.object(
+            app, "_request_dhan_json", return_value={"data": {"oc": {"25650": {"ce": 1}}}}
+        ) as request, patch.object(app, "DHAN_OPTION_CHAIN_CACHE_SECONDS", 0.05):
+            chain = app._option_chain(client, 13, date(2026, 12, 8))
+            chain["25650"]["ce"] = 99
+            self.assertEqual(app._option_chain(client, 13, date(2026, 12, 8))["25650"]["ce"], 1)
+            app._option_chain(other, 13, date(2026, 12, 8))
+            self.assertEqual(request.call_count, 2)
+            time.sleep(0.06)
+            app._option_chain(client, 13, date(2026, 12, 8))
+            self.assertEqual(request.call_count, 3)
+        with patch.object(app, "_pace_dhan_data_request"), patch.object(
+            app, "_request_dhan_json", return_value={"data": {}}
+        ) as request:
+            for _ in range(2):
+                with self.assertRaisesRegex(app.DhanApiError, "no option chain"):
+                    app._option_chain(client, 13, date(2026, 12, 15))
+            self.assertEqual(request.call_count, 2)
 
     def test_gap_check_keeps_fetched_option_windows_when_a_later_call_is_rate_limited(self) -> None:
         app.GAP_OPTION_WINDOWS.clear()
@@ -3928,6 +4483,202 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(renewed["access_token"], "renewed-token")
         self.assertEqual(saved["access_token"], "renewed-token")
 
+    def test_dhan_two_minute_token_interval_is_reported_and_waited_out_once(self) -> None:
+        interval = app.DhanApiError(
+            "Dhan POST /app/generateAccessToken returned an error: "
+            "Token can be generated once every 2 minutes."
+        )
+        self.assertTrue(app._is_dhan_token_interval_error(interval))
+        self.assertFalse(app._is_dhan_token_interval_error("Too many attempts"))
+        expiry = (datetime.now(app.IST) + timedelta(hours=1)).isoformat()
+        app.DHAN_TOKEN_STATE.update(
+            last_attempt=None, last_error="", client_id="", last_success=None,
+            last_generated_token="",
+        )
+        self.addCleanup(app.DHAN_TOKEN_STATE.update, last_attempt=None, last_error="",
+                        client_id="", last_success=None, last_generated_token="")
+        with patch.object(app, "_dpapi_transform", side_effect=lambda data, *, protect: data):
+            with app.connect_db(self.db_path) as db:
+                app.save_dhan_credentials(db, {
+                    "client_id": "1234567890", "pin": "123456",
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                })
+                credentials = app._load_dhan_credentials(db)
+                credentials.update(access_token="rejected", access_token_expiry=expiry)
+                app._save_dhan_credentials(db, credentials)
+                with patch.object(app, "_generate_dhan_token_with_totp", side_effect=interval):
+                    with self.assertRaisesRegex(app.DhanAuthorizationError, "retry after"):
+                        app._ensure_dhan_credentials(
+                            db, force=True, rejected_access_token="rejected"
+                        )
+                    self.assertIsNone(db.execute(
+                        "SELECT 1 FROM settings WHERE key = ?", (app.DHAN_AUTH_LIMIT_KEY,)
+                    ).fetchone())
+
+        calls = []
+
+        def action() -> str:
+            calls.append(1)
+            if len(calls) == 1:
+                raise app.DhanAuthorizationError(
+                    "Automatic Dhan authorization failed: Token can be generated once every 2 minutes."
+                )
+            return "ok"
+
+        with patch.object(app.time, "sleep") as sleep:
+            self.assertEqual(app._call_after_token_interval(action), "ok")
+        sleep.assert_called_once_with(app.DHAN_TOKEN_INTERVAL_SECONDS)
+        with patch.object(app.time, "sleep") as sleep:
+            with self.assertRaises(app.DhanAuthorizationError):
+                app._call_after_token_interval(
+                    lambda: (_ for _ in ()).throw(app.DhanAuthorizationError("Too many attempts"))
+                )
+        sleep.assert_not_called()
+
+    def test_dhan_authorization_limit_blocks_forced_retries_and_survives_restart(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=1)).isoformat()
+        app.DHAN_TOKEN_STATE.update(
+            last_attempt=None, last_error="", client_id="", last_success=None,
+            last_generated_token="",
+        )
+        self.addCleanup(app.DHAN_TOKEN_STATE.update, last_attempt=None, last_error="",
+                        client_id="", last_success=None, last_generated_token="")
+        with patch.object(app, "_dpapi_transform", side_effect=lambda data, *, protect: data):
+            with app.connect_db(self.db_path) as db:
+                app.save_dhan_credentials(db, {
+                    "client_id": "1234567890", "pin": "123456",
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                })
+                credentials = app._load_dhan_credentials(db)
+                credentials.update(access_token="rejected", access_token_expiry=expiry)
+                app._save_dhan_credentials(db, credentials)
+            now = datetime.now(app.IST)
+            with patch.object(app, "_generate_dhan_token_with_totp",
+                              side_effect=app.DhanApiError("Too many attempts. Please try again after sometime.")) as generate:
+                with app.connect_db(self.db_path) as db:
+                    with self.assertRaisesRegex(app.DhanAuthorizationError, "paused until"):
+                        app._ensure_dhan_credentials(db, now, force=True, rejected_access_token="rejected")
+                app.DHAN_TOKEN_STATE.update(last_attempt=None, last_error="", client_id="")
+                with app.connect_db(self.db_path) as db:
+                    for _ in range(3):
+                        with self.assertRaisesRegex(app.DhanAuthorizationError, "paused until"):
+                            app._ensure_dhan_credentials(db, now + timedelta(minutes=1),
+                                                         force=True, rejected_access_token="rejected")
+                    saved_limit = db.execute(
+                        "SELECT value FROM settings WHERE key = ?", (app.DHAN_AUTH_LIMIT_KEY,)
+                    ).fetchone()
+                    self.assertNotIn("rejected", saved_limit["value"])
+                self.assertEqual(generate.call_count, 1)
+            with app.connect_db(self.db_path) as db:
+                current = app._ensure_dhan_credentials(db, now + timedelta(minutes=1))
+                self.assertEqual(current["access_token"], "rejected")
+            with patch.object(app, "_generate_dhan_token_with_totp", return_value={
+                **credentials, "access_token": "new",
+            }) as generate, app.connect_db(self.db_path) as db:
+                renewed = app._ensure_dhan_credentials(
+                    db, now + timedelta(seconds=app.DHAN_AUTH_LIMIT_RETRY_SECONDS + 1),
+                    force=True, rejected_access_token="rejected",
+                )
+                self.assertEqual(renewed["access_token"], "new")
+                generate.assert_called_once()
+
+    def test_dhan_concurrent_rejections_share_new_token_and_do_not_regenerate_it(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=1)).isoformat()
+        app.DHAN_TOKEN_STATE.update(
+            last_attempt=None, last_error="", client_id="", last_success=None,
+            last_generated_token="",
+        )
+        self.addCleanup(app.DHAN_TOKEN_STATE.update, last_attempt=None, last_error="",
+                        client_id="", last_success=None, last_generated_token="")
+        with patch.object(app, "_dpapi_transform", side_effect=lambda data, *, protect: data):
+            with app.connect_db(self.db_path) as db:
+                app.save_dhan_credentials(db, {
+                    "client_id": "1234567890", "pin": "123456",
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                })
+                credentials = app._load_dhan_credentials(db)
+                credentials.update(access_token="rejected", access_token_expiry=expiry)
+                app._save_dhan_credentials(db, credentials)
+            started, release = threading.Event(), threading.Event()
+            def generate_token(credentials):
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("Timed out waiting to release authorization")
+                return {**credentials, "access_token": "new"}
+            with patch.object(app, "_generate_dhan_token_with_totp",
+                              side_effect=generate_token) as generate, \
+                    ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(app._renew_dhan_credentials_after_rejection,
+                                    "rejected", self.db_path)
+                self.assertTrue(started.wait(5))
+                second = pool.submit(app._renew_dhan_credentials_after_rejection,
+                                     "rejected", self.db_path)
+                release.set()
+                self.assertEqual(first.result(timeout=5)["access_token"], "new")
+                self.assertEqual(second.result(timeout=5)["access_token"], "new")
+                self.assertEqual(generate.call_count, 1)
+            with patch.object(app, "_generate_dhan_token_with_totp") as generate:
+                with self.assertRaisesRegex(app.DhanAuthorizationError, "recently regenerated"):
+                    app._renew_dhan_credentials_after_rejection("new", self.db_path)
+                generate.assert_not_called()
+
+    def test_holdings_stop_fetching_contracts_after_authorization_failure(self) -> None:
+        records = [
+            {"security_id": security_id, "session_date": "2026-12-02",
+             "expiry": "2026-12-08"}
+            for security_id in ("42733", "42743", "42747")
+        ]
+        with patch.object(app, "DhanApi"), patch.object(
+            app, "_resolve_contract_lot_sizes", return_value={r["security_id"]: 65 for r in records}
+        ), patch.object(
+            app, "_holdings_candles",
+            side_effect=app.DhanAuthorizationError("Automatic Dhan authorization failed: Too many attempts"),
+        ) as candles:
+            with self.assertRaisesRegex(app.DhanAuthorizationError, "Too many attempts"):
+                app._holdings_market_data(
+                    self.db_path, {"access_token": "token"}, records, datetime.now(app.IST)
+                )
+        candles.assert_called_once()
+
+    def test_dhan_authorization_failure_throttles_forced_retry_and_honors_retry_after(self) -> None:
+        expiry = (datetime.now(app.IST) + timedelta(hours=1)).isoformat()
+        app.DHAN_TOKEN_STATE.update(
+            last_attempt=None, last_error="", client_id="", last_success=None,
+            last_generated_token="",
+        )
+        self.addCleanup(app.DHAN_TOKEN_STATE.update, last_attempt=None, last_error="",
+                        client_id="", last_success=None, last_generated_token="")
+        with patch.object(app, "_dpapi_transform", side_effect=lambda data, *, protect: data):
+            with app.connect_db(self.db_path) as db:
+                app.save_dhan_credentials(db, {
+                    "client_id": "1234567890", "pin": "123456",
+                    "totp_secret": "JBSWY3DPEHPK3PXP",
+                })
+                credentials = app._load_dhan_credentials(db)
+                credentials.update(access_token="rejected", access_token_expiry=expiry)
+                app._save_dhan_credentials(db, credentials)
+            now = datetime.now(app.IST)
+            with patch.object(app, "_generate_dhan_token_with_totp",
+                              side_effect=app.DhanApiError("offline")) as generate:
+                for _ in range(2):
+                    with app.connect_db(self.db_path) as db:
+                        with self.assertRaisesRegex(app.DhanAuthorizationError, "offline"):
+                            app._ensure_dhan_credentials(db, now, force=True,
+                                                         rejected_access_token="rejected")
+                generate.assert_called_once()
+            app.DHAN_TOKEN_STATE.update(last_attempt=None, last_error="")
+            with patch.object(app, "_generate_dhan_token_with_totp",
+                              side_effect=app.DhanApiError("HTTP 429", retry_after=1800)), \
+                    app.connect_db(self.db_path) as db:
+                with self.assertRaises(app.DhanAuthorizationError):
+                    app._ensure_dhan_credentials(db, now, force=True,
+                                                 rejected_access_token="rejected")
+                limit = json.loads(db.execute(
+                    "SELECT value FROM settings WHERE key = ?", (app.DHAN_AUTH_LIMIT_KEY,)
+                ).fetchone()["value"])
+                self.assertEqual(datetime.fromisoformat(limit["retry_at"]),
+                                 now + timedelta(seconds=1800))
+
     def test_automation_requires_a_valid_authorized_access_token(self) -> None:
         with patch.object(
             app, "_dpapi_transform", side_effect=lambda data, *, protect: data
@@ -4243,6 +4994,50 @@ class StrategyTests(unittest.TestCase):
             ),
             [("2026-11-19", "Exchange holiday")],
         )
+
+    def test_holiday_json_parser_reads_exchange_calendar_closures_only(self) -> None:
+        payload = {"status": "success", "data": [
+            {"date": "2026-12-25", "description": "Christmas", "holiday_type": "TRADING_HOLIDAY",
+             "closed_exchanges": ["NSE", "NFO", "BSE"], "open_exchanges": []},
+            {"date": "2026-11-08", "description": "Muhurat", "holiday_type": "SPECIAL_TIMING",
+             "closed_exchanges": ["CDS"], "open_exchanges": [{"exchange": "NSE"}]},
+            {"date": "2026-02-19", "description": "Settlement", "holiday_type": "SETTLEMENT_HOLIDAY",
+             "closed_exchanges": ["CDS", "BCD"], "open_exchanges": [{"exchange": "NSE"}]},
+        ]}
+        self.assertEqual(
+            app._parse_holiday_content(json.dumps(payload).encode(), "application/json"),
+            [("2026-12-25", "Christmas")],
+        )
+
+    def test_holiday_sync_falls_back_when_nse_blocks_the_default_source(self) -> None:
+        blocked = app.RequestError("Could not initialize the NSE holiday API session: HTTP Error 403: Forbidden")
+        calls = []
+
+        def fetch(url: str) -> list[tuple[str, str]]:
+            calls.append(url)
+            if url == app.HOLIDAY_SOURCE:
+                raise blocked
+            return [("2026-12-25", "Christmas")]
+
+        with patch.object(app, "fetch_holidays", side_effect=fetch):
+            result = app.sync_holidays(self.db_path)
+        self.assertEqual(calls, [app.HOLIDAY_SOURCE, app.HOLIDAY_FALLBACK_SOURCE])
+        self.assertEqual(result["source"], "API: api.upstox.com")
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(db.execute(
+                "SELECT source FROM holidays WHERE holiday_date = '2026-12-25'"
+            ).fetchone()[0], "API: api.upstox.com")
+
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO settings (key, value) VALUES ('holiday_source_url', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps("https://example.com/holidays.json"),),
+            )
+        calls.clear()
+        with patch.object(app, "fetch_holidays", side_effect=app.RequestError("custom failed")):
+            with self.assertRaisesRegex(app.RequestError, "custom failed"):
+                app.sync_holidays(self.db_path)
 
     def test_holiday_sync_replaces_old_feed_data_but_keeps_manual_dates(self) -> None:
         with app.connect_db(self.db_path) as db:

@@ -29,6 +29,8 @@ import urllib.request
 import webbrowser
 import zipfile
 import zlib
+from concurrent.futures import Future
+from email.utils import parsedate_to_datetime
 from http.cookiejar import CookieJar
 import ctypes
 try:  # only needed for the Windows-specific code paths below
@@ -40,13 +42,14 @@ from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 
 APP_NAME = "Kryllix Trade"
 HOLIDAY_CALENDAR_PAGE = "https://www.nseindia.com/resources/exchange-communication-holidays"
 HOLIDAY_SOURCE = "https://www.nseindia.com/api/holiday-master?type=trading"
+HOLIDAY_FALLBACK_SOURCE = "https://api.upstox.com/v2/market/holidays"
 DHAN_API = "https://api.dhan.co/v2"
 DHAN_AUTH = "https://auth.dhan.co"
 DHAN_CALLBACK_HOST = "127.0.0.1"
@@ -87,6 +90,7 @@ LICENSE_RECHECK_SECONDS = 60
 MAX_LICENSE_RESPONSE_BYTES = 64_000
 DHAN_TOKEN_REFRESH_MARGIN = timedelta(minutes=5)
 DHAN_TOKEN_RETRY_SECONDS = 120
+DHAN_AUTH_LIMIT_RETRY_SECONDS = 900
 DHAN_TOKEN_CHECK_SECONDS = 60
 DHAN_INSTRUMENT_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 MAX_INSTRUMENT_MASTER_BYTES = 100_000_000
@@ -143,6 +147,12 @@ class RequestError(ValueError):
 
 
 class DhanApiError(RequestError):
+    def __init__(self, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class DhanAuthorizationError(DhanApiError):
     pass
 
 
@@ -674,6 +684,46 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 key TEXT NOT NULL,
                 value TEXT NOT NULL,
                 PRIMARY KEY (strategy_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS market_candle_cache (
+                segment TEXT NOT NULL,
+                instrument TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL,
+                close REAL NOT NULL, volume INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (segment, instrument, security_id, session_date, timestamp)
+            );
+            CREATE TABLE IF NOT EXISTS market_candle_coverage (
+                segment TEXT NOT NULL,
+                instrument TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                candle_count INTEGER NOT NULL,
+                complete INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (segment, instrument, security_id, session_date)
+            );
+            CREATE TABLE IF NOT EXISTS market_snapshot_cache (
+                session_date TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (session_date, observed_at, kind, security_id)
+            );
+            CREATE TABLE IF NOT EXISTS market_cache_attempts (
+                segment TEXT NOT NULL,
+                instrument TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                attempted_at TEXT NOT NULL,
+                error_message TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (segment, instrument, security_id, session_date)
             );
             CREATE TABLE IF NOT EXISTS daily_bars (
                 session_date TEXT PRIMARY KEY,
@@ -1505,6 +1555,18 @@ def _request_dhan_json(
                     f"Dhan {method} {endpoint} returned an error: {exc}"
                 ) from exc
     except urllib.error.HTTPError as exc:
+        retry_after = None
+        value = exc.headers.get("Retry-After") if exc.headers else None
+        if exc.code == 429 and value:
+            try:
+                retry_after = float(value)
+            except ValueError:
+                try:
+                    retry_after = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    retry_after = None
+            if retry_after is not None and (not math.isfinite(retry_after) or retry_after < 0):
+                retry_after = None
         try:
             payload = json.loads(exc.read())
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -1513,7 +1575,8 @@ def _request_dhan_json(
             exc.close()
         detail = _error_message(payload) if payload else f"HTTP {exc.code}"
         raise DhanApiError(
-            f"Dhan {method} {endpoint} failed with HTTP {exc.code}: {detail}"
+            f"Dhan {method} {endpoint} failed with HTTP {exc.code}: {detail}",
+            retry_after=retry_after,
         ) from exc
     except urllib.error.URLError as exc:
         raise DhanApiError(
@@ -1605,7 +1668,28 @@ def _dhan_token_is_valid(
 
 
 DHAN_TOKEN_LOCK = threading.Lock()
-DHAN_TOKEN_STATE: dict[str, Any] = {"last_attempt": None, "last_error": ""}
+DHAN_TOKEN_STATE: dict[str, Any] = {
+    "last_attempt": None, "last_error": "", "client_id": "",
+    "last_success": None, "last_generated_token": "",
+}
+DHAN_AUTH_LIMIT_KEY = "dhan_auth_rate_limit"
+DHAN_TOKEN_INTERVAL_SECONDS = 130
+
+
+def _is_dhan_token_interval_error(value: object) -> bool:
+    text = str(value).lower()
+    return "once every" in text and "minute" in text
+
+
+def _call_after_token_interval(action: Callable[[], Any]) -> Any:
+    """Background jobs wait out Dhan's 2-minute token-generation interval once, then retry."""
+    try:
+        return action()
+    except DhanAuthorizationError as exc:
+        if not _is_dhan_token_interval_error(exc):
+            raise
+    time.sleep(DHAN_TOKEN_INTERVAL_SECONDS)
+    return action()
 
 
 def _dhan_auto_authorization_configured(
@@ -1671,6 +1755,7 @@ def _ensure_dhan_credentials(
     now: datetime | None = None,
     *,
     force: bool = False,
+    rejected_access_token: str | None = None,
 ) -> dict[str, str] | None:
     """Load saved credentials, regenerating the access token from the saved
     PIN and TOTP secret when it is missing, expired, or about to expire."""
@@ -1686,28 +1771,93 @@ def _ensure_dhan_credentials(
         credentials = _load_dhan_credentials(db)
         if not _dhan_auto_authorization_configured(credentials):
             return credentials
+        if (
+            rejected_access_token is not None
+            and credentials.get("access_token") != rejected_access_token
+            and _dhan_token_is_valid(credentials, current)
+        ):
+            return credentials
         if not force and _dhan_token_is_valid(
             credentials, current + DHAN_TOKEN_REFRESH_MARGIN
         ):
             return credentials
+        client_id = credentials["client_id"]
+        client_hash = hashlib.sha256(client_id.encode("utf-8")).hexdigest()
+        stored = db.execute(
+            "SELECT value FROM settings WHERE key = ?", (DHAN_AUTH_LIMIT_KEY,)
+        ).fetchone()
+        if stored:
+            limit = json.loads(stored["value"])
+            if limit.get("client") == client_hash:
+                retry_at = datetime.fromisoformat(limit["retry_at"])
+                if current < retry_at:
+                    raise DhanAuthorizationError(
+                        "Dhan is limiting automatic authorization. "
+                        f"Automatic retry is paused until {retry_at.astimezone(IST):%d %b %H:%M:%S IST}; "
+                        "the broker's restriction may last longer."
+                    )
         last_attempt = DHAN_TOKEN_STATE["last_attempt"]
         if (
-            not force
-            and last_attempt is not None
+            last_attempt is not None
+            and DHAN_TOKEN_STATE["client_id"] == client_id
             and DHAN_TOKEN_STATE["last_error"]
             and time.monotonic() - last_attempt < DHAN_TOKEN_RETRY_SECONDS
         ):
-            raise DhanApiError(DHAN_TOKEN_STATE["last_error"])
+            raise DhanAuthorizationError(DHAN_TOKEN_STATE["last_error"])
+        if rejected_access_token is not None:
+            token_hash = hashlib.sha256(rejected_access_token.encode("utf-8")).hexdigest()
+            last_success = DHAN_TOKEN_STATE["last_success"]
+            if (
+                DHAN_TOKEN_STATE["client_id"] == client_id
+                and DHAN_TOKEN_STATE["last_generated_token"] == token_hash
+                and last_success is not None
+                and time.monotonic() - last_success < DHAN_TOKEN_RETRY_SECONDS
+            ):
+                raise DhanAuthorizationError(
+                    "Dhan rejected a recently regenerated access token. "
+                    "Automatic authorization is paused briefly to avoid repeated attempts."
+                )
         DHAN_TOKEN_STATE["last_attempt"] = time.monotonic()
+        DHAN_TOKEN_STATE["client_id"] = client_id
         try:
             authorized = _generate_dhan_token_with_totp(credentials)
         except RequestError as exc:
             message = f"Automatic Dhan authorization failed: {exc}"
+            if (
+                "too many attempts" in str(exc).lower()
+                or "too many requests" in str(exc).lower()
+                or "http 429" in str(exc).lower()
+                or "dh-904" in str(exc).lower()
+            ):
+                retry_after = exc.retry_after if isinstance(exc, DhanApiError) else None
+                delay = max(DHAN_AUTH_LIMIT_RETRY_SECONDS, retry_after or 0)
+                retry_at = current + timedelta(seconds=delay)
+                db.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (DHAN_AUTH_LIMIT_KEY, json.dumps({
+                        "client": client_hash, "retry_at": retry_at.isoformat()
+                    })),
+                )
+                db.commit()
+                message += (
+                    f" Automatic retry is paused until {retry_at:%d %b %H:%M:%S IST}; "
+                    "the broker's restriction may last longer."
+                )
+            if _is_dhan_token_interval_error(exc):
+                message += (
+                    " Dhan allows one token generation every 2 minutes; "
+                    f"retry after {current + timedelta(seconds=DHAN_TOKEN_INTERVAL_SECONDS):%H:%M:%S IST}."
+                )
             DHAN_TOKEN_STATE["last_error"] = message[:500]
-            raise DhanApiError(message) from exc
+            raise DhanAuthorizationError(message) from exc
         DHAN_TOKEN_STATE["last_error"] = ""
         _save_dhan_credentials(db, authorized)
         db.commit()
+        DHAN_TOKEN_STATE["last_success"] = time.monotonic()
+        DHAN_TOKEN_STATE["last_generated_token"] = hashlib.sha256(
+            authorized["access_token"].encode("utf-8")
+        ).hexdigest()
         return authorized
 
 
@@ -1717,7 +1867,7 @@ def _renew_dhan_credentials_after_rejection(
     with connect_db(path) as db:
         credentials = _load_dhan_credentials(db)
         if not _dhan_auto_authorization_configured(credentials):
-            raise DhanApiError(
+            raise DhanAuthorizationError(
                 "Dhan rejected the saved access token (DH-906). "
                 "Re-authorize Dhan, or save your PIN and TOTP secret for automatic renewal."
             )
@@ -1726,9 +1876,11 @@ def _renew_dhan_credentials_after_rejection(
             and _dhan_token_is_valid(credentials)
         ):
             return credentials
-        renewed = _ensure_dhan_credentials(db, force=True)
+        renewed = _ensure_dhan_credentials(
+            db, force=True, rejected_access_token=rejected_access_token
+        )
         if renewed is None:
-            raise DhanApiError(
+            raise DhanAuthorizationError(
                 "Dhan rejected the saved access token (DH-906). Re-authorize Dhan."
             )
         return renewed
@@ -1736,19 +1888,87 @@ def _renew_dhan_credentials_after_rejection(
 
 DHAN_DATA_PATHS = ("/charts/", "/optionchain", "/marketfeed/")
 DHAN_DATA_REQUEST_SPACING = 0.25
+DHAN_OPTION_CHAIN_SPACING = 3.05
+DHAN_QUOTE_SPACING = 1.05
+DHAN_OPTION_CHAIN_CACHE_SECONDS = 3.0
 DHAN_RATE_LIMIT_BACKOFF = (1.5, 3.0, 6.0)
 _DHAN_PACING_LOCK = threading.Lock()
 _dhan_last_data_request = 0.0
+_dhan_last_chain_request = 0.0
+_dhan_last_quote_request = 0.0
+_dhan_data_cooldown_until = 0.0
+_DHAN_READ_LOCK = threading.Lock()
+_DHAN_READ_INFLIGHT: dict[tuple[str, ...], Future[dict[str, Any]]] = {}
+_DHAN_CHAIN_CACHE: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
 
 
-def _pace_dhan_data_request() -> None:
-    """Spaces market-data calls across every thread so bursts do not trip Dhan's rate limit."""
-    global _dhan_last_data_request
+def _pace_dhan_data_request(path: str) -> None:
+    """Share market-data and endpoint-specific budgets across all app threads."""
+    global _dhan_last_data_request, _dhan_last_chain_request, _dhan_last_quote_request
+    while True:
+        with _DHAN_PACING_LOCK:
+            now = time.monotonic()
+            due = max(_dhan_last_data_request + DHAN_DATA_REQUEST_SPACING,
+                      _dhan_data_cooldown_until)
+            if path == "/optionchain":
+                due = max(due, _dhan_last_chain_request + DHAN_OPTION_CHAIN_SPACING)
+            elif path.startswith("/marketfeed/"):
+                due = max(due, _dhan_last_quote_request + DHAN_QUOTE_SPACING)
+            wait = due - now
+            if wait <= 0:
+                _dhan_last_data_request = now
+                if path == "/optionchain":
+                    _dhan_last_chain_request = now
+                elif path.startswith("/marketfeed/"):
+                    _dhan_last_quote_request = now
+                return
+        time.sleep(wait)
+
+
+def _defer_dhan_data_requests(delay: float) -> None:
+    global _dhan_data_cooldown_until
     with _DHAN_PACING_LOCK:
-        wait = DHAN_DATA_REQUEST_SPACING - (time.monotonic() - _dhan_last_data_request)
-        if wait > 0:
-            time.sleep(wait)
-        _dhan_last_data_request = time.monotonic()
+        _dhan_data_cooldown_until = max(
+            _dhan_data_cooldown_until, time.monotonic() + delay
+        )
+
+
+def _shared_dhan_read(
+    key: tuple[str, ...], fetch: Callable[[], dict[str, Any]], *, cache_seconds: float = 0
+) -> dict[str, Any]:
+    with _DHAN_READ_LOCK:
+        now = time.monotonic()
+        for old_key, (expires, _) in list(_DHAN_CHAIN_CACHE.items()):
+            if expires <= now:
+                del _DHAN_CHAIN_CACHE[old_key]
+        cached = _DHAN_CHAIN_CACHE.get(key)
+        if cached is not None:
+            return copy.deepcopy(cached[1])
+        future = _DHAN_READ_INFLIGHT.get(key)
+        owner = future is None
+        if future is None:
+            future = Future()
+            _DHAN_READ_INFLIGHT[key] = future
+    if not owner:
+        return copy.deepcopy(future.result())
+    try:
+        result = fetch()
+        with _DHAN_READ_LOCK:
+            if cache_seconds:
+                _DHAN_CHAIN_CACHE[key] = (time.monotonic() + cache_seconds, result)
+            future.set_result(result)
+        return copy.deepcopy(result)
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _DHAN_READ_LOCK:
+            del _DHAN_READ_INFLIGHT[key]
+
+
+def _dhan_read_key(api: DhanApi, path: str, payload: dict[str, Any]) -> tuple[str, ...]:
+    token_id = hashlib.sha256(api.access_token.encode("utf-8")).hexdigest()
+    return (api.client_id, token_id, path, json.dumps(payload, sort_keys=True))
 
 
 def _is_dhan_rate_limit(exc: Exception) -> bool:
@@ -1760,7 +1980,7 @@ class DhanApi:
     def __init__(self, credentials: dict[str, str]):
         access_token = credentials.get("access_token", "")
         if not access_token:
-            raise DhanApiError(
+            raise DhanAuthorizationError(
                 "Authorize Dhan with the saved API key before using market data."
             )
         client_id = credentials.get("client_id", "")
@@ -1784,13 +2004,18 @@ class DhanApi:
             if path.startswith(DHAN_DATA_PATHS):
                 # A rate-limited request was not processed, so market-data reads are safe to retry.
                 for delay in (*DHAN_RATE_LIMIT_BACKOFF, None):
-                    _pace_dhan_data_request()
+                    _pace_dhan_data_request(path)
                     try:
                         return send_once()
                     except DhanApiError as exc:
-                        if delay is None or not _is_dhan_rate_limit(exc):
+                        if not _is_dhan_rate_limit(exc):
                             raise
-                        time.sleep(delay)
+                        _defer_dhan_data_requests(max(
+                            delay if delay is not None else DHAN_RATE_LIMIT_BACKOFF[-1],
+                            exc.retry_after or 0,
+                        ))
+                        if delay is None:
+                            raise
             return send_once()
 
         def send_once() -> dict[str, Any]:
@@ -1804,23 +2029,42 @@ class DhanApi:
                 },
             )
 
-        try:
-            return send()
-        except DhanApiError as exc:
-            if "DH-906" not in str(exc):
-                raise
-            credentials = _renew_dhan_credentials_after_rejection(self.access_token)
-            self.access_token = credentials["access_token"]
-            self.client_id = credentials["client_id"]
+        def authorized_send() -> dict[str, Any]:
             try:
                 return send()
-            except DhanApiError as retry_exc:
-                if "DH-906" in str(retry_exc):
-                    raise DhanApiError(
-                        "Dhan still rejects the renewed access token (DH-906). "
-                        "Re-authorize Dhan and try again."
-                    ) from retry_exc
-                raise
+            except DhanApiError as exc:
+                if "DH-906" not in str(exc):
+                    raise
+                credentials = _renew_dhan_credentials_after_rejection(self.access_token)
+                self.access_token = credentials["access_token"]
+                self.client_id = credentials["client_id"]
+                try:
+                    return send()
+                except DhanApiError as retry_exc:
+                    if "DH-906" in str(retry_exc):
+                        raise DhanApiError(
+                            "Dhan still rejects the renewed access token (DH-906). "
+                            "Re-authorize Dhan and try again."
+                        ) from retry_exc
+                    raise
+
+        if method == "POST" and payload is not None:
+            if path.startswith("/charts/"):
+                return _shared_dhan_read(_dhan_read_key(self, path, payload), authorized_send)
+            if path == "/optionchain":
+                def validated_chain() -> dict[str, Any]:
+                    result = authorized_send()
+                    data = result.get("data")
+                    if not isinstance(data, dict) or not isinstance(data.get("oc"), dict):
+                        raise DhanApiError(
+                            f"Dhan returned no option chain for expiry {payload.get('Expiry')}."
+                        )
+                    return result
+                return _shared_dhan_read(
+                    _dhan_read_key(self, path, payload), validated_chain,
+                    cache_seconds=DHAN_OPTION_CHAIN_CACHE_SECONDS,
+                )
+        return authorized_send()
 
     def get(self, path: str) -> dict[str, Any]:
         return self._request(path)
@@ -2263,13 +2507,8 @@ def _create_next_trade_session(
         ],
     }
     candidates: list[dict[str, Any]] = []
-    latest_oc_request = 0.0
     for expiry in expiries:
-        since_request = time.monotonic() - latest_oc_request
-        if latest_oc_request and since_request < 3.05:
-            time.sleep(3.05 - since_request)
         chain = _option_chain(api, underlying_id, expiry)
-        latest_oc_request = time.monotonic()
         for option_type, ladder in ladders.items():
             side_key = "pe" if option_type == "PUT" else "ce"
             for strike, _ in ladder:
@@ -2945,6 +3184,383 @@ def _dhan_intraday_bars(
     return candles
 
 
+def _market_cache_cutoff(today: date) -> date:
+    month = today.month - 3
+    year = today.year
+    if month <= 0:
+        month += 12
+        year -= 1
+    if month == 12:
+        following = date(year + 1, 1, 1)
+    else:
+        following = date(year, month + 1, 1)
+    last_day = (following - timedelta(days=1)).day
+    return date(year, month, min(today.day, last_day))
+
+
+def _prune_market_cache(db: sqlite3.Connection, today: date) -> None:
+    cutoff = _market_cache_cutoff(today).isoformat()
+    for table in ("market_candle_cache", "market_candle_coverage", "market_snapshot_cache",
+                  "market_cache_attempts"):
+        db.execute(f"DELETE FROM {table} WHERE session_date < ?", (cutoff,))
+
+
+def _market_session_complete(session_day: date, candles: list[dict[str, Any]]) -> bool:
+    opening = int(datetime.combine(session_day, datetime_time(9, 15), tzinfo=IST).timestamp())
+    return {candle["timestamp"] for candle in candles} == {
+        opening + minute * 60 for minute in range(375)
+    } and all(candle.get("source", "dhan_intraday") == "dhan_intraday" for candle in candles)
+
+
+def _market_cached_window(
+    session_day: date, candles: list[dict[str, Any]], end_time: datetime | None,
+) -> list[dict[str, Any]] | None:
+    opening = datetime.combine(session_day, datetime_time(9, 15), tzinfo=IST)
+    closing = datetime.combine(session_day, datetime_time(15, 30), tzinfo=IST)
+    if end_time is None or not opening < end_time <= closing:
+        return None
+    boundary = end_time.timestamp()
+    exact = [candle for candle in candles
+             if candle["timestamp"] < boundary and candle["source"] == "dhan_intraday"]
+    expected = set(range(int(opening.timestamp()), math.ceil(boundary), 60))
+    return exact if expected == {candle["timestamp"] for candle in exact} else None
+
+
+def _store_market_candles(
+    db: sqlite3.Connection, security_id: str, segment: str, instrument: str,
+    session_day: date, candles: list[dict[str, Any]], now: datetime,
+    *, source: str = "dhan_intraday",
+) -> None:
+    if not candles or session_day < _market_cache_cutoff(now.date()) or session_day > now.date():
+        return
+    stamp = now.isoformat(timespec="seconds")
+    db.executemany(
+        """INSERT INTO market_candle_cache
+           (segment, instrument, security_id, session_date, timestamp, open, high, low,
+            close, volume, source, fetched_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(segment, instrument, security_id, session_date, timestamp)
+           DO UPDATE SET open=excluded.open, high=excluded.high, low=excluded.low,
+             close=excluded.close, volume=excluded.volume, source=excluded.source,
+             fetched_at=excluded.fetched_at
+           WHERE market_candle_cache.source = excluded.source
+              OR excluded.source = 'dhan_intraday'""",
+        [(segment, instrument, security_id, session_day.isoformat(), c["timestamp"],
+          c["open"], c["high"], c["low"], c["close"], c.get("volume", 0), source, stamp)
+         for c in candles],
+    )
+    rows = db.execute(
+        """SELECT timestamp, source FROM market_candle_cache
+           WHERE segment=? AND instrument=? AND security_id=? AND session_date=?""",
+        (segment, instrument, security_id, session_day.isoformat()),
+    ).fetchall()
+    sources = {row["source"] for row in rows}
+    complete = (
+        (session_day < now.date() or now.time() >= datetime_time(15, 30))
+        and _market_session_complete(session_day, [dict(row) for row in rows])
+    )
+    db.execute(
+        """INSERT INTO market_candle_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(segment, instrument, security_id, session_date) DO UPDATE SET
+           candle_count=excluded.candle_count, complete=excluded.complete,
+           source=excluded.source, fetched_at=excluded.fetched_at""",
+        (segment, instrument, security_id, session_day.isoformat(), len(rows),
+         int(complete), ",".join(sorted(sources)), stamp),
+    )
+
+
+def _load_market_candles(
+    db: sqlite3.Connection, security_id: str, segment: str, instrument: str, session_day: date,
+) -> tuple[list[dict[str, Any]], bool]:
+    args = (segment, instrument, security_id, session_day.isoformat())
+    coverage = db.execute(
+        """SELECT complete FROM market_candle_coverage WHERE
+           segment=? AND instrument=? AND security_id=? AND session_date=?""", args,
+    ).fetchone()
+    if coverage is None:
+        return [], False
+    rows = db.execute(
+        """SELECT timestamp, open, high, low, close, volume, source FROM market_candle_cache
+           WHERE segment=? AND instrument=? AND security_id=? AND session_date=?
+           ORDER BY timestamp""", args,
+    ).fetchall()
+    return [
+        {**dict(row), "time": datetime.fromtimestamp(row["timestamp"], IST).isoformat(timespec="seconds")}
+        for row in rows
+    ], bool(coverage["complete"])
+
+
+MARKET_NO_CANDLES = "Dhan returned no candles."
+MARKET_EMPTY_BACKOFF = timedelta(hours=1)
+
+
+def _recently_empty(
+    db: sqlite3.Connection, security_id: str, segment: str, instrument: str,
+    day: date, now: datetime,
+) -> bool:
+    """A past day Dhan just reported as empty is not requested again on every refresh."""
+    row = db.execute(
+        """SELECT attempted_at, error_message FROM market_cache_attempts
+           WHERE segment=? AND instrument=? AND security_id=? AND session_date=?""",
+        (segment, instrument, security_id, day.isoformat()),
+    ).fetchone()
+    return bool(
+        row and row["error_message"] == MARKET_NO_CANDLES
+        and now - datetime.fromisoformat(row["attempted_at"]) < MARKET_EMPTY_BACKOFF
+    )
+
+
+def _cached_market_bars(
+    path: Path, api: DhanApi, security_id: str, start: date, end: date, *,
+    exchange_segment: str, instrument: str, end_time: datetime | None = None,
+) -> dict[date, list[dict[str, Any]]]:
+    """Reuse complete past sessions; always refresh current and incomplete sessions."""
+    now = datetime.now(IST)
+    results: dict[date, list[dict[str, Any]]] = {}
+    missing: list[date] = []
+    end = min(end, now.date())
+    if start > end:
+        return results
+    with connect_db(path) as db:
+        for offset in range((end - start).days + 1):
+            day = start + timedelta(days=offset)
+            if not _calendar_status(db, day)["is_trading_day"]:
+                continue
+            candles, complete = _load_market_candles(
+                db, security_id, exchange_segment, instrument, day
+            )
+            if complete and day < now.date():
+                results[day] = [
+                    candle for candle in candles
+                    if end_time is None or candle["timestamp"] < end_time.timestamp()
+                ]
+            elif day < now.date() and (window := _market_cached_window(day, candles, end_time)) is not None:
+                results[day] = window
+            elif day < now.date() and _recently_empty(
+                db, security_id, exchange_segment, instrument, day, now
+            ):
+                continue
+            else:
+                missing.append(day)
+    ranges: list[tuple[date, date]] = []
+    for day in missing:
+        if ranges and not any(ranges[-1][1] < cached_day < day for cached_day in results):
+            ranges[-1] = (ranges[-1][0], day)
+        else:
+            ranges.append((day, day))
+    for range_start, range_end in ranges:
+        request_end = end_time if range_end == end else None
+        if range_end == now.date() and (request_end is None or request_end > now):
+            request_end = now
+        if exchange_segment == "NSE_FNO" and instrument == "OPTIDX":
+            fetched_days = _dhan_intraday_option_bars(
+                api, security_id, range_start, range_end, end_time=request_end,
+            )
+        else:
+            fetched_days = _dhan_intraday_bars(
+                api, security_id, range_start, range_end, exchange_segment=exchange_segment,
+                instrument=instrument, end_time=request_end,
+            )
+        with connect_db(path) as db:
+            for day in missing:
+                if not range_start <= day <= range_end:
+                    continue
+                fetched = [
+                    candle for candle in fetched_days.get(day, [])
+                    if request_end is None or candle["timestamp"] < request_end.timestamp()
+                ]
+                if not fetched:
+                    if day < now.date():
+                        db.execute(
+                            """INSERT INTO market_cache_attempts VALUES (?, ?, ?, ?, ?, ?)
+                               ON CONFLICT(segment, instrument, security_id, session_date)
+                               DO UPDATE SET attempted_at=excluded.attempted_at,
+                                             error_message=excluded.error_message""",
+                            (exchange_segment, instrument, security_id, day.isoformat(),
+                             now.isoformat(timespec="seconds"), MARKET_NO_CANDLES),
+                        )
+                    continue
+                _store_market_candles(
+                    db, security_id, exchange_segment, instrument, day, fetched, now
+                )
+                results[day] = fetched
+    return results
+
+
+EXPIRED_OPTION_MAX_OFFSET = 10
+
+
+def _dhan_expired_option_bars(
+    api: DhanApi,
+    *,
+    underlying_id: int,
+    session_day: date,
+    expiry_code: int,
+    strike: float,
+    option_type: str,
+    strike_step: float,
+) -> list[dict[str, Any]]:
+    """Rebuilds one expired contract's 1-minute candles from Dhan's rolling expired-options data.
+
+    Dhan's intraday endpoint stops serving a contract once it expires. The expired-options
+    endpoint stores minute data by strike relative to the spot (ATM, ATM+1 ...) and reports the
+    real strike of every row, so the contract is assembled from the rows whose strike matches.
+    """
+    side_key = "pe" if option_type == "PUT" else "ce"
+    candles: dict[int, dict[str, Any]] = {}
+
+    def fetch(offset: int) -> dict[str, list[Any]] | None:
+        payload = api.post(
+            "/charts/rollingoption",
+            {
+                "exchangeSegment": "NSE_FNO",
+                "interval": "1",
+                "securityId": underlying_id,
+                "instrument": "OPTIDX",
+                "expiryFlag": "WEEK",
+                "expiryCode": expiry_code,
+                "strike": "ATM" if offset == 0 else f"ATM{offset:+d}",
+                "drvOptionType": option_type,
+                "requiredData": ["open", "high", "low", "close", "volume", "strike"],
+                "fromDate": session_day.isoformat(),
+                "toDate": (session_day + timedelta(days=1)).isoformat(),
+            },
+        )
+        data = payload.get("data")
+        series = data.get(side_key) if isinstance(data, dict) else None
+        if not isinstance(series, dict):
+            return None
+        arrays = [series.get(name) for name in ("timestamp", "open", "high", "low", "close", "strike")]
+        if any(not isinstance(values, list) for values in arrays) or len({len(v) for v in arrays}) != 1:
+            raise DhanApiError("Dhan returned malformed expired-option candles.")
+        return series
+
+    def local_time(raw: Any) -> datetime:
+        epoch = float(raw)
+        if epoch > 10_000_000_000:
+            epoch /= 1000
+        return datetime.fromtimestamp(epoch, timezone.utc).astimezone(IST)
+
+    def absorb(series: dict[str, list[Any]]) -> int:
+        volumes = series.get("volume")
+        if not isinstance(volumes, list) or len(volumes) != len(series["timestamp"]):
+            volumes = [0] * len(series["timestamp"])
+        added = 0
+        for raw_time, open_, high, low, close, row_strike, volume in zip(
+            series["timestamp"], series["open"], series["high"], series["low"],
+            series["close"], series["strike"], volumes,
+        ):
+            try:
+                stamp = local_time(raw_time)
+                values = {
+                    "open": float(open_), "high": float(high),
+                    "low": float(low), "close": float(close),
+                }
+                matches = math.isclose(float(row_strike), strike, abs_tol=0.001)
+                volume_value = int(volume or 0)
+            except (TypeError, ValueError, OverflowError, OSError) as exc:
+                raise DhanApiError("Dhan returned an invalid expired-option candle.") from exc
+            if (
+                not matches
+                or stamp.date() != session_day
+                or not datetime_time(9, 15) <= stamp.time() < datetime_time(15, 30)
+            ):
+                continue
+            if (
+                not all(math.isfinite(value) and value >= 0 for value in values.values())
+                or values["high"] < max(values["open"], values["close"], values["low"])
+                or values["low"] > min(values["open"], values["close"])
+            ):
+                raise DhanApiError("Dhan returned an invalid expired-option OHLC range.")
+            key = int(stamp.timestamp())
+            if key not in candles:
+                candles[key] = {
+                    "timestamp": key,
+                    "time": stamp.isoformat(timespec="seconds"),
+                    **values,
+                    "volume": max(volume_value, 0),
+                    "source": "expired_options",
+                }
+                added += 1
+        return added
+
+    base = fetch(0)
+    if base is None:
+        return []
+    absorb(base)
+    needed: set[int] = set()
+    for raw_time, atm_strike in zip(base["timestamp"], base["strike"]):
+        try:
+            if local_time(raw_time).date() != session_day:
+                continue
+            offset = round((strike - float(atm_strike)) / strike_step)
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+        if offset and abs(offset) <= EXPIRED_OPTION_MAX_OFFSET:
+            needed.add(offset)
+    for offset in sorted(needed):
+        series = fetch(offset)
+        if series is not None and absorb(series):
+            continue
+        # The side's offset convention is confirmed by the returned strikes, so try the mirror.
+        mirrored = fetch(-offset)
+        if mirrored is not None:
+            absorb(mirrored)
+    return [candles[key] for key in sorted(candles)]
+
+
+def _recover_expired_option_candles(
+    path: Path,
+    api: DhanApi,
+    security_id: str,
+    session_day: date,
+    contract: dict[str, Any],
+    session_expiries: list[str],
+    settings: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Candles for a contract Dhan no longer serves intraday, or [] when none can be trusted.
+
+    The rolling data is addressed by expiry rank, so the result is cross-checked against any
+    candles an earlier Backtest cached. Without a cache only the nearest expiry (rank 1) is
+    trusted. Cached candles are used alone only when they still hold the 09:15 candle.
+    """
+    expiry = date.fromisoformat(str(contract["expiry"]))
+    upcoming = sorted(
+        day for day in (date.fromisoformat(value) for value in session_expiries)
+        if day >= session_day
+    )
+    with connect_db(path) as db:
+        cached = _cached_backtest_candles(db, "", session_day, security_id)
+    opening = datetime_time(9, 15)
+    cached_has_open = any(
+        datetime.fromisoformat(candle["time"]).time() == opening for candle in cached
+    )
+    if expiry in upcoming and (upcoming.index(expiry) == 0 or cached):
+        candles = _dhan_expired_option_bars(
+            api,
+            underlying_id=int(settings["underlying_security_id"]),
+            session_day=session_day,
+            expiry_code=upcoming.index(expiry) + 1,
+            strike=float(contract["strike"]),
+            option_type=str(contract["option_type"]),
+            strike_step=float(settings["strike_step"]),
+        )
+        if candles and cached:
+            recovered = {candle["timestamp"]: candle["close"] for candle in candles}
+            shared = [
+                (candle["close"], recovered[candle["timestamp"]])
+                for candle in cached if candle["timestamp"] in recovered
+            ]
+            # Rolling data is processed, so closes differ slightly; a wrong expiry differs by far more.
+            if not shared or sum(
+                abs(a - b) <= max(0.02 * a, 0.05) for a, b in shared
+            ) < 0.9 * len(shared):
+                candles = []
+        if candles:
+            return candles
+    return cached if cached_has_open else []
+
+
 GAP_SCENARIO_LOCK = threading.Lock()
 GAP_SCENARIO_RETRY_SECONDS = 15
 GAP_PAST_RETRY_SECONDS = 600
@@ -2968,11 +3584,14 @@ def _first_15m_extremes(candles: list[dict[str, Any]]) -> dict[str, Any] | None:
     ]
     if not window:
         return None
-    return {
+    result = {
         "high": max(candle["high"] for candle in window),
         "low": min(candle["low"] for candle in window),
         "candles": len(window),
     }
+    if any(candle.get("source") == "expired_options" for candle in window):
+        result["source"] = "expired_options"
+    return result
 
 
 def _gap_window_is_complete(candles: list[dict[str, Any]]) -> bool:
@@ -3243,8 +3862,8 @@ def _refresh_gap_scenarios(
 
         api = DhanApi(credentials)
         _load_profile(api)
-        index_bars = _dhan_intraday_bars(
-            api,
+        index_bars = _cached_market_bars(
+            path, api,
             str(settings["underlying_security_id"]),
             session_day,
             session_day,
@@ -3284,11 +3903,13 @@ def _refresh_gap_scenarios(
         }
 
         def fetch_option_window(security_id: str) -> dict[str, Any] | None:
-            option_bars = _dhan_intraday_option_bars(
-                api,
+            option_bars = _cached_market_bars(
+                path, api,
                 security_id,
                 session_day,
                 session_day,
+                exchange_segment="NSE_FNO",
+                instrument="OPTIDX",
                 end_time=data_end,
             ).get(session_day, [])
             window = _first_15m_extremes(option_bars)
@@ -3374,17 +3995,12 @@ def _refresh_gap_scenarios(
                 ]
                 for side in triggered_sides
             }
-            latest_chain_request = 0.0
             last_contract_request = 0.0
             for expiry in expiries:
-                since_request = time.monotonic() - latest_chain_request
-                if latest_chain_request and since_request < 3.05:
-                    time.sleep(3.05 - since_request)
                 chain = _option_chain(
                     api, int(settings["underlying_security_id"]),
                     date.fromisoformat(expiry),
                 )
-                latest_chain_request = time.monotonic()
                 for side in triggered_sides:
                     side_key = "pe" if side == "PUT" else "ce"
                     for strike_row in gap_strikes[side]:
@@ -3585,13 +4201,15 @@ def _replay_backtest_gap_scenarios(
             *,
             exchange_segment: str,
             instrument: str,
+            contract: dict[str, Any] | None = None,
+            session_expiries: list[str] | None = None,
         ) -> list[dict[str, Any]]:
             nonlocal last_candle_request
             since_request = time.monotonic() - last_candle_request
             if last_candle_request and since_request < 0.21:
                 time.sleep(0.21 - since_request)
-            candles = _dhan_intraday_bars(
-                api,
+            candles = _cached_market_bars(
+                path, api,
                 security_id,
                 session_day,
                 session_day,
@@ -3601,6 +4219,18 @@ def _replay_backtest_gap_scenarios(
                     session_day, datetime_time(9, 30), tzinfo=IST
                 ),
             ).get(session_day, [])
+            if not candles and contract is not None and exchange_segment == "NSE_FNO":
+                # Dhan drops an expired contract from its intraday data.
+                candles = _recover_expired_option_candles(
+                    path, api, security_id, session_day, contract,
+                    session_expiries or [], settings,
+                )
+                if candles:
+                    with connect_db(path) as db:
+                        _store_market_candles(
+                            db, security_id, exchange_segment, instrument, session_day,
+                            candles, datetime.now(IST), source="expired_options"
+                        )
             last_candle_request = time.monotonic()
             return candles
 
@@ -3694,12 +4324,19 @@ def _replay_backtest_gap_scenarios(
                         session_day,
                         exchange_segment="NSE_FNO",
                         instrument="OPTIDX",
+                        contract={
+                            "expiry": normal["expiry"], "strike": normal["strike"],
+                            "option_type": side,
+                        },
+                        session_expiries=expiries,
                     )
                     option_windows[security_id] = _first_15m_extremes(option_bars)
                 option_window = option_windows[security_id]
                 if option_window is None:
                     raise DhanApiError(
-                        f"The historical 09:15-09:30 candles are missing for the normal {side} contract on {session_date}."
+                        f"The historical 09:15-09:30 candles are missing for the normal {side} contract on {session_date}. "
+                        "Dhan no longer serves candles for an expired contract, and no saved copy or expired-options data "
+                        "with the 09:15 candle could be found."
                     )
                 entry_floor, triggered = _gap_trigger(
                     normal["levels"]["entry"], option_window["low"]
@@ -3721,6 +4358,10 @@ def _replay_backtest_gap_scenarios(
                         "The 15-minute low is below the floored normal entry; regenerating this side."
                         if triggered
                         else "The 15-minute low did not break the floored normal entry; normal setup remains active."
+                    ) + (
+                        " The expired contract's candles come from Dhan's expired-options data, "
+                        "which is processed and can differ slightly from the exchange candles."
+                        if option_window.get("source") else ""
                     ),
                 }
                 if not triggered:
@@ -3770,6 +4411,11 @@ def _replay_backtest_gap_scenarios(
                                     session_day,
                                     exchange_segment="NSE_FNO",
                                     instrument="OPTIDX",
+                                    contract={
+                                        "expiry": quote["expiry"], "strike": quote["strike"],
+                                        "option_type": side,
+                                    },
+                                    session_expiries=expiries,
                                 )
                                 option_windows[candidate_id] = _first_15m_extremes(
                                     candidate_bars
@@ -4384,12 +5030,16 @@ def _cached_backtest_candles(
 def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> None:
     now = datetime.now(IST).isoformat(timespec="seconds")
     try:
-        with connect_db(path) as db:
-            credentials = _ensure_dhan_credentials(db)
-        if credentials is None:
-            raise RequestError("Authorize Dhan before backtesting saved contracts.")
-        api = DhanApi(credentials)
-        _load_profile(api)
+        def authorize() -> DhanApi:
+            with connect_db(path) as db:
+                credentials = _ensure_dhan_credentials(db)
+            if credentials is None:
+                raise RequestError("Authorize Dhan before backtesting saved contracts.")
+            api = DhanApi(credentials)
+            _load_profile(api)
+            return api
+
+        api = _call_after_token_interval(authorize)
         _replay_backtest_gap_scenarios(path, api, start, end)
         with connect_db(path) as db:
             records = _prepare_backtest_records(db, start, end)
@@ -4420,11 +5070,13 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
                 date.fromisoformat(record["session_date"])
                 for record in contract_records
             }
-            contract_candles = _dhan_intraday_option_bars(
-                api,
+            contract_candles = _cached_market_bars(
+                path, api,
                 security_id,
                 min(contract_dates),
                 max(contract_dates),
+                exchange_segment="NSE_FNO",
+                instrument="OPTIDX",
             )
             candles_by_security[security_id] = contract_candles
             with connect_db(path) as db:
@@ -4484,7 +5136,7 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
                 "pnl_points": None,
                 "pnl": None,
             }
-            if candles:
+            if candles and _market_session_complete(session_day, candles):
                 trade.update(
                     _simulate_short_option_intraday(
                         candles,
@@ -4494,6 +5146,11 @@ def _run_backtest_worker(run_id: str, path: Path, start: date, end: date) -> Non
                         lot_size=trade["lot_size"],
                         entry_start=_record_entry_start(record, entry_start),
                     )
+                )
+            elif candles:
+                trade["exit_reason"] = (
+                    "The session's one-minute candles are incomplete or approximate; "
+                    "entry, exit and P&L cannot be verified."
                 )
             trades.append(trade)
 
@@ -4545,7 +5202,7 @@ def _backtest_run_payload(db: sqlite3.Connection, run_id: str) -> dict[str, Any]
             candles = _cached_backtest_candles(
                 db, run_id, session_day, trade["security_id"]
             )
-            if not candles:
+            if not candles or not _market_session_complete(session_day, candles):
                 continue
             db.executemany(
                 """
@@ -4937,33 +5594,10 @@ def _holdings_candles(
     today: date,
     current: datetime,
 ) -> dict[date, list[dict[str, Any]]]:
-    data_dir = str(path.expanduser().resolve())
-    span = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
-    missing = [
-        day for day in span
-        if day >= today or (data_dir, security_id, day) not in HOLDINGS_CANDLES
-    ]
-    fetched: dict[date, list[dict[str, Any]]] = {}
-    if missing:
-        last_missing = max(missing)
-        fetched = _dhan_intraday_option_bars(
-            api,
-            security_id,
-            min(missing),
-            last_missing,
-            end_time=current if last_missing == today else None,
-        )
-        if fetched:
-            for day in missing:
-                if day < today:
-                    HOLDINGS_CANDLES[(data_dir, security_id, day)] = fetched.get(day, [])
-    return {
-        day: (
-            fetched.get(day, []) if day >= today
-            else HOLDINGS_CANDLES.get((data_dir, security_id, day), fetched.get(day, []))
-        )
-        for day in span
-    }
+    return _cached_market_bars(
+        path, api, security_id, start, end, exchange_segment="NSE_FNO",
+        instrument="OPTIDX", end_time=current if end == today else None,
+    )
 
 
 def _holdings_market_data(
@@ -5013,7 +5647,35 @@ def _holdings_market_data(
             days_by_security[security_id] = _holdings_candles(
                 api, path, security_id, candle_start, max(first_day, last_day), today, current
             )
+            # Holdings lists only open or today's entries, so a contract that expired before
+            # today cannot change what is shown, and Dhan no longer serves its candles.
+            if all(date.fromisoformat(item["expiry"]) < today for item in owned):
+                continue
+            with connect_db(path) as db:
+                missing_days = [
+                    day for day in (
+                        first_day + timedelta(days=offset)
+                        for offset in range((last_day - first_day).days + 1)
+                    )
+                    if _calendar_status(db, day)["is_trading_day"]
+                    and (day < today or current.time() >= datetime_time(9, 15))
+                    and not days_by_security[security_id].get(day)
+                ]
+            if missing_days:
+                warnings.append(
+                    f"{security_id}: no candles for {len(missing_days)} trading day(s) "
+                    f"starting {missing_days[0].isoformat()}; holding results may be inaccurate."
+                )
+            for day, candles in days_by_security[security_id].items():
+                if (day < today or current.time() >= datetime_time(15, 30)) and candles \
+                        and not _market_session_complete(day, candles):
+                    warnings.append(
+                        f"{security_id} on {day.isoformat()}: incomplete or approximate candles; "
+                        "holding results may be inaccurate."
+                    )
         except DhanApiError as exc:
+            if isinstance(exc, DhanAuthorizationError):
+                raise
             warnings.append(f"{security_id}: {exc}")
     return api, days_by_security, lot_sizes, warnings
 
@@ -5026,14 +5688,14 @@ def _holdings_live_prices(
     for record in records:
         by_expiry.setdefault(record["expiry"], []).append(record)
     prices: dict[str, float] = {}
-    for index, (expiry, items) in enumerate(sorted(by_expiry.items())):
-        if index:
-            time.sleep(3.05)
+    for expiry, items in sorted(by_expiry.items()):
         try:
             chain = _option_chain(
                 api, int(DEFAULT_SETTINGS["underlying_security_id"]), date.fromisoformat(expiry)
             )
         except DhanApiError as exc:
+            if isinstance(exc, DhanAuthorizationError):
+                raise
             warnings.append(f"Live quotes for expiry {expiry}: {exc}")
             continue
         for item in items:
@@ -7097,8 +7759,6 @@ def _refresh_live_test_locked(
     api = DhanApi(credentials)
     chains: dict[str, dict[str, Any]] = {}
     for expiry in sorted({leg["expiry"] for leg in legs}):
-        if chains:
-            time.sleep(3.05)
         chains[expiry] = _option_chain(api, int(DEFAULT_SETTINGS["underlying_security_id"]), date.fromisoformat(expiry))
 
     current = (current or datetime.now(IST)).astimezone(IST)
@@ -7119,13 +7779,25 @@ def _refresh_live_test_locked(
         requested_security_ids.add(security_id)
         try:
             # Always replay from the 9:15 open, so entries before the test started are not missed.
-            live_candles[security_id] = _dhan_intraday_option_bars(
-                api,
+            live_candles[security_id] = _cached_market_bars(
+                path, api,
                 security_id,
                 session_day,
                 session_day,
+                exchange_segment="NSE_FNO",
+                instrument="OPTIDX",
                 end_time=candle_end,
             ).get(session_day, [])
+            opening = datetime.combine(session_day, datetime_time(9, 15), tzinfo=IST)
+            end_minute = min(candle_end, datetime.combine(session_day, datetime_time(15, 30), tzinfo=IST))
+            completed_minutes = max(0, int((end_minute - opening).total_seconds() // 60))
+            expected = {int(opening.timestamp()) + minute * 60 for minute in range(completed_minutes)}
+            actual = {candle["timestamp"] for candle in live_candles[security_id]}
+            if expected - actual:
+                chart_errors.append(
+                    f"{leg['option_type']} chart: one-minute candles are incomplete; "
+                    "entry, exit and P&L may be inaccurate."
+                )
         except DhanApiError as exc:
             chart_errors.append(f"{leg['option_type']} chart: {exc}")
 
@@ -7303,6 +7975,28 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
     token_valid = _dhan_token_is_valid(credentials, current)
     is_market_day = current.weekday() < 5 and current.date() not in holidays
     session_calendar = _calendar_status(db, preferred)
+    cache_counts = db.execute(
+        """SELECT COUNT(*) AS days, COALESCE(SUM(complete), 0) AS complete_days
+           FROM market_candle_coverage WHERE session_date >= ?""",
+        (_market_cache_cutoff(current.date()).isoformat(),),
+    ).fetchone()
+    cache_cutoff = _market_cache_cutoff(current.date()).isoformat()
+    cache_failures = db.execute(
+        """SELECT COUNT(*) FROM market_cache_attempts
+           WHERE session_date >= ? AND error_message NOT IN ('', ?)""",
+        (cache_cutoff, MARKET_NO_CANDLES),
+    ).fetchone()[0]
+    cache_no_data = db.execute(
+        """SELECT COUNT(DISTINCT security_id) AS contracts, COUNT(*) AS days
+           FROM market_cache_attempts WHERE session_date >= ? AND error_message = ?""",
+        (cache_cutoff, MARKET_NO_CANDLES),
+    ).fetchone()
+    latest_cache_failure = db.execute(
+        """SELECT security_id, session_date, error_message FROM market_cache_attempts
+           WHERE session_date >= ? AND error_message NOT IN ('', ?)
+           ORDER BY attempted_at DESC LIMIT 1""",
+        (cache_cutoff, MARKET_NO_CANDLES),
+    ).fetchone()
     return {
         "credentials_configured": configured,
         "session_calendar": session_calendar,
@@ -7335,6 +8029,16 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
         "cutoff_ist": cutoff.strftime("%H:%M"),
         "latest_session": dict(last_session) if last_session else None,
         "session_for_next": dict(session_for_next) if session_for_next else None,
+        "market_cache": {
+            "from_date": _market_cache_cutoff(current.date()).isoformat(),
+            "complete_days": cache_counts["complete_days"],
+            "incomplete_days": cache_counts["days"] - cache_counts["complete_days"],
+            "failed_attempts": cache_failures,
+            "no_data_days": cache_no_data["days"],
+            "no_data_contracts": cache_no_data["contracts"],
+            "latest_failure": dict(latest_cache_failure) if latest_cache_failure else None,
+            **MARKET_CACHE_STATE,
+        },
     }
 
 
@@ -7454,6 +8158,202 @@ def _background_license_active() -> bool:
     except Exception as exc:
         _console_log(f"License check failed: {exc}")
         return False
+
+
+def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None) -> bool:
+    """Collect at most one scoped request per tick, with persistent retry times."""
+    current = (now or datetime.now(IST)).astimezone(IST)
+    today = current.date()
+    cutoff = _market_cache_cutoff(today)
+    with connect_db(path) as db:
+        _prune_market_cache(db, today)
+        db.commit()
+        if datetime_time(9, 10) <= current.time() < datetime_time(9, 40):
+            return False
+        trading_today = _calendar_status(db, today)["is_trading_day"]
+        underlying = str(_read_settings(db)["underlying_security_id"])
+        jobs: set[tuple[str, str, str, date]] = set()
+        for offset in range((today - cutoff).days + 1):
+            day = today - timedelta(days=offset)
+            if _calendar_status(db, day)["is_trading_day"] and (
+                day < today or current.time() >= datetime_time(9, 40)
+            ):
+                jobs.add(("IDX_I", "INDEX", underlying, day))
+        sessions = db.execute(
+            """SELECT session_date FROM trade_sessions
+               WHERE status='complete' AND session_date BETWEEN ? AND ?""",
+            (cutoff.isoformat(), today.isoformat()),
+        ).fetchall()
+        current_contracts: dict[str, dict[str, Any]] = {}
+        for row in sessions:
+            day = date.fromisoformat(row["session_date"])
+            dashboard = _build_dashboard(db, day)
+            for side in ("PUT", "CALL"):
+                scenario = dashboard.get("gap_scenarios", {}).get(side) or {}
+                for quote in scenario.get("quotes", []):
+                    if quote.get("security_id") and quote.get("high_15m") is not None:
+                        jobs.add(("NSE_FNO", "OPTIDX", str(quote["security_id"]), day))
+                for recommendation in (
+                    dashboard["recommendations"][side], scenario.get("recommendation")
+                ):
+                    if not recommendation or not recommendation.get("security_id"):
+                        continue
+                    security_id = str(recommendation["security_id"])
+                    jobs.add(("NSE_FNO", "OPTIDX", security_id, day))
+                    if day == today:
+                        current_contracts[security_id] = recommendation
+        for row in db.execute(
+            """SELECT security_id, session_date, expiry, strike, option_type, outcome, exit_time
+               FROM market_entries WHERE expiry >= ? AND session_date <= ?""",
+            (cutoff.isoformat(), today.isoformat()),
+        ):
+            start = max(cutoff, date.fromisoformat(row["session_date"]))
+            end = min(today, date.fromisoformat(row["expiry"]))
+            if row["exit_time"]:
+                end = min(end, date.fromisoformat(row["exit_time"][:10]))
+            for offset in range((end - start).days + 1):
+                day = start + timedelta(days=offset)
+                if _calendar_status(db, day)["is_trading_day"]:
+                    jobs.add(("NSE_FNO", "OPTIDX", str(row["security_id"]), day))
+            if row["outcome"] == "open" and row["expiry"] >= today.isoformat():
+                current_contracts[str(row["security_id"])] = dict(row)
+        attempts = {
+            (row["segment"], row["instrument"], row["security_id"],
+             date.fromisoformat(row["session_date"])):
+                (datetime.fromisoformat(row["attempted_at"]), row["error_message"])
+            for row in db.execute("SELECT * FROM market_cache_attempts")
+        }
+        complete = {
+            (row["segment"], row["instrument"], row["security_id"],
+             date.fromisoformat(row["session_date"]))
+            for row in db.execute("SELECT * FROM market_candle_coverage WHERE complete=1")
+        }
+        snapshot_groups: dict[str, list[dict[str, Any]]] = {}
+        if trading_today and datetime_time(9, 40) <= current.time() < datetime_time(15, 30):
+            for contract in current_contracts.values():
+                snapshot_groups.setdefault(contract["expiry"], []).append(contract)
+        due_snapshots = [
+            expiry for expiry in sorted(snapshot_groups)
+            if (current - attempts.get(
+                ("SNAPSHOT", "OPTIDX", expiry, today), (datetime.min.replace(tzinfo=IST), "")
+            )[0]).total_seconds() >= 300
+        ]
+        due_snapshots.sort(key=lambda expiry: attempts.get(
+            ("SNAPSHOT", "OPTIDX", expiry, today), (datetime.min.replace(tzinfo=IST), "")
+        )[0])
+        due_jobs = [
+            job for job in jobs if job not in complete and
+            (job[3] < today or (trading_today and current.time() >= datetime_time(9, 40))) and
+            (current - attempts.get(job, (datetime.min.replace(tzinfo=IST), ""))[0]).total_seconds()
+            >= (300 if job[3] == today or (
+                attempts.get(job, (None, ""))[1] not in ("", MARKET_NO_CANDLES)
+            ) else 86400)
+        ]
+        due_jobs.sort(key=lambda job: (
+            job[3] != today, attempts.get(job, (datetime.min.replace(tzinfo=IST), ""))[0],
+            -job[3].toordinal(), job[0], job[2]
+        ))
+        if due_snapshots:
+            expiry = due_snapshots[0]
+            job = ("SNAPSHOT", "OPTIDX", expiry, today)
+            batch_days = [today]
+        elif due_jobs:
+            job = due_jobs[0]
+            # One range request per instrument fills every due day (Dhan allows ~90 days).
+            batch_days = sorted(item[3] for item in due_jobs if item[:3] == job[:3])
+        else:
+            return False
+        credentials = _ensure_dhan_credentials(db, current)
+        if not credentials or not _dhan_token_is_valid(credentials, current):
+            raise DhanAuthorizationError("Authorize Dhan to collect market data.")
+        db.executemany(
+            """INSERT INTO market_cache_attempts VALUES (?, ?, ?, ?, ?, '')
+               ON CONFLICT(segment, instrument, security_id, session_date)
+               DO UPDATE SET attempted_at=excluded.attempted_at, error_message=''""",
+            [(job[0], job[1], job[2], day.isoformat(), current.isoformat(timespec="seconds"))
+             for day in batch_days],
+        )
+    api = DhanApi(credentials)
+    try:
+        if job[0] == "SNAPSHOT":
+            chain = _option_chain(api, int(underlying), date.fromisoformat(job[2]))
+            snapshots = []
+            for contract in snapshot_groups[job[2]]:
+                strike_data = next(
+                    (value for key, value in chain.items()
+                     if math.isclose(float(key), float(contract["strike"]), abs_tol=0.001)),
+                    None,
+                )
+                quote = strike_data.get(
+                    "pe" if contract["option_type"] == "PUT" else "ce"
+                ) if isinstance(strike_data, dict) else None
+                if not isinstance(quote, dict) or str(quote.get("security_id")) != str(contract["security_id"]):
+                    raise DhanApiError(f"Dhan returned no matching quote for {contract['security_id']}.")
+                price = _live_quote(chain, contract)
+                oi = quote.get("oi")
+                if oi is not None:
+                    oi_number = float(oi)
+                    if not math.isfinite(oi_number) or oi_number < 0 or not oi_number.is_integer():
+                        raise DhanApiError("Dhan returned invalid option open interest.")
+                    oi = int(oi_number)
+                snapshots.append((today.isoformat(), current.isoformat(timespec="seconds"),
+                                  "option_quote", str(contract["security_id"]),
+                                  json.dumps({"expiry": job[2], "strike": contract["strike"],
+                                              "option_type": contract["option_type"],
+                                              "last_price": price, "open_interest": oi})))
+            with connect_db(path) as db:
+                db.executemany("INSERT OR REPLACE INTO market_snapshot_cache VALUES (?, ?, ?, ?, ?)",
+                               snapshots)
+        else:
+            candles = _cached_market_bars(path, api, job[2], batch_days[0], batch_days[-1],
+                                          exchange_segment=job[0], instrument=job[1],
+                                          end_time=current if batch_days[-1] == today else None)
+            empty = [day for day in batch_days if not candles.get(day)]
+            if empty:
+                with connect_db(path) as db:
+                    db.executemany(
+                        """UPDATE market_cache_attempts SET error_message=? WHERE
+                           segment=? AND instrument=? AND security_id=? AND session_date=?""",
+                        [(MARKET_NO_CANDLES, job[0], job[1], job[2], day.isoformat())
+                         for day in empty],
+                    )
+    except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        with connect_db(path) as db:
+            db.executemany(
+                """UPDATE market_cache_attempts SET error_message=? WHERE
+                   segment=? AND instrument=? AND security_id=? AND session_date=?""",
+                [(str(exc)[:300], job[0], job[1], job[2], day.isoformat())
+                 for day in batch_days],
+            )
+        raise
+    return True
+
+
+MARKET_CACHE_STATE: dict[str, str] = {"last_run": "", "last_error": ""}
+
+
+def _market_cache_scheduler(stop_event: threading.Event) -> None:
+    last_logged = ""
+    while not stop_event.is_set():
+        if _license_snapshot()["active"]:
+            try:
+                if _market_cache_collect_tick():
+                    MARKET_CACHE_STATE.update(last_run=datetime.now(IST).isoformat(timespec="seconds"),
+                                              last_error="")
+                    last_logged = ""
+                    # More backlog is likely; do not wait the full idle interval.
+                    if stop_event.wait(5):
+                        return
+                    continue
+            except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+                message = str(exc)[:300]
+                MARKET_CACHE_STATE["last_error"] = message
+                if message != last_logged:
+                    _console_log(f"Market cache: {message}")
+                    last_logged = message
+                if stop_event.wait(300):
+                    return
+        stop_event.wait(30)
 
 
 def _session_scheduler(stop_event: threading.Event) -> None:
@@ -7584,6 +8484,25 @@ def _holiday_date(value: Any) -> str | None:
 
 
 def _json_holiday_rows(payload: Any) -> list[tuple[str, str]]:
+    exchange_rows = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(exchange_rows, list) and any(
+        isinstance(item, dict) and "closed_exchanges" in item for item in exchange_rows
+    ):
+        # Per-exchange calendar: only days both NSE and its F&O segment are closed are holidays.
+        closed_days: dict[str, str] = {}
+        for item in exchange_rows:
+            closed = item.get("closed_exchanges") if isinstance(item, dict) else None
+            holiday_date = _holiday_date(item.get("date")) if isinstance(item, dict) else None
+            if holiday_date and isinstance(closed, list) and {"NSE", "NFO"} <= set(closed):
+                description = item.get("description")
+                closed_days[holiday_date] = (
+                    description.strip()[:160]
+                    if isinstance(description, str) and description.strip()
+                    else "NSE trading holiday"
+                )
+        if not closed_days:
+            raise RequestError("The holiday API response did not contain NSE trading holidays.")
+        return sorted(closed_days.items())
     if isinstance(payload, dict) and isinstance(payload.get("CM"), list):
         pending: list[Any] = list(payload["CM"])
     else:
@@ -7708,11 +8627,26 @@ def fetch_holidays(source_url: str) -> list[tuple[str, str]]:
     return _parse_holiday_content(content, content_type)
 
 
+def fetch_holidays_with_fallback(source_url: str) -> tuple[list[tuple[str, str]], str]:
+    """NSE's site blocks non-browser clients; the default source then falls back to a public calendar."""
+    try:
+        return fetch_holidays(source_url), source_url
+    except RequestError as primary_error:
+        if source_url != HOLIDAY_SOURCE:
+            raise
+        try:
+            return fetch_holidays(HOLIDAY_FALLBACK_SOURCE), HOLIDAY_FALLBACK_SOURCE
+        except RequestError as fallback_error:
+            raise RequestError(
+                f"{primary_error}. Fallback source also failed: {fallback_error}"
+            ) from fallback_error
+
+
 def sync_holidays(path: Path = DB_PATH) -> dict[str, Any]:
     with connect_db(path) as db:
         source_url = _read_integration_settings(db)["holiday_source_url"]
-    holidays = fetch_holidays(source_url)
-    hostname = (urlparse(source_url).hostname or "custom source").lower()
+    holidays, used_url = fetch_holidays_with_fallback(source_url)
+    hostname = (urlparse(used_url).hostname or "custom source").lower()
     source = f"API: {hostname}"
     synced_at = datetime.now(IST).isoformat(timespec="seconds")
     with connect_db(path) as db:
@@ -7774,7 +8708,11 @@ def _create_database_backup(path: Path | None = None) -> Path:
                 ).fetchone()
                 if exists:
                     backup.execute(f'DELETE FROM "{table}"')
-    except sqlite3.Error as exc:
+            backup.commit()
+            backup.execute("VACUUM")
+        if backup_path.stat().st_size > MAX_BACKUP_BYTES:
+            raise RequestError("The database backup exceeds the 100 MB restore limit.")
+    except (sqlite3.Error, OSError, RequestError) as exc:
         backup_path.unlink(missing_ok=True)
         raise RequestError(f"Could not create the database backup: {exc}") from exc
     return backup_path
@@ -9380,6 +10318,12 @@ def main() -> int:
         name="live-monitor",
         daemon=True,
     )
+    market_cache_scheduler = threading.Thread(
+        target=_market_cache_scheduler,
+        args=(stop_scheduler,),
+        name="market-cache-scheduler",
+        daemon=True,
+    )
     live_monitor.start()
     session_scheduler.start()
     threading.Thread(
@@ -9390,6 +10334,7 @@ def main() -> int:
     ).start()
     holiday_scheduler.start()
     token_scheduler.start()
+    market_cache_scheduler.start()
     if sys.stdout is not None:
         print(f"{APP_NAME} is running at {url}")
     if not background:
@@ -9411,6 +10356,7 @@ def main() -> int:
         holiday_scheduler.join(timeout=3)
         token_scheduler.join(timeout=3)
         live_monitor.join(timeout=3)
+        market_cache_scheduler.join(timeout=3)
         _stop_dhan_callback_server()
         _remove_runtime_state(APP_SHUTDOWN_TOKEN)
     return 0

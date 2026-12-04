@@ -596,6 +596,13 @@ async function refreshAutomation() {
   state.automation = await request("/api/status");
   renderAutomation();
   renderSessionCalendar();
+  const cache = state.automation.market_cache;
+  if (cache) {
+    const error = cache.last_error ? ` Collector error: ${cache.last_error}` : "";
+    const failure = cache.latest_failure ? ` Latest failure: ${cache.latest_failure.security_id} · ${cache.latest_failure.session_date}: ${cache.latest_failure.error_message}` : "";
+    const noData = cache.no_data_days ? ` ${cache.no_data_days} contract-day${cache.no_data_days === 1 ? "" : "s"} (${cache.no_data_contracts} contract${cache.no_data_contracts === 1 ? "" : "s"}) have no data from Dhan, usually because the contract has expired.` : "";
+    setText("#market-cache-status", `Market cache since ${cache.from_date}: ${cache.complete_days} complete instrument-days, ${cache.incomplete_days} incomplete, ${cache.failed_attempts} failed.${noData}${failure}${error}`);
+  }
 }
 
 async function refreshIntegrationSettings() {
@@ -935,7 +942,7 @@ async function loadBacktestTradeChart(run, trade) {
   state.backtestTradeKey = key;
   renderTradeList();
   setText("#backtest-candle-title", contractLabel(trade));
-  setText("#backtest-candle-subtitle", `Session ${dateLabel(trade.session_date)} · exact saved contract · 1-minute candles`);
+  setText("#backtest-candle-subtitle", `Session ${dateLabel(trade.session_date)} · exact saved contract · 1-minute candles${trade.status === "missing_data" && trade.exit_reason ? ` · ${trade.exit_reason}` : ""}`);
   setText("#backtest-candle-status", "Loading…");
   document.querySelector("#backtest-trade-details").innerHTML = chipRow(trade);
   renderEntries("#backtest-entries-block", "#backtest-entries", "#backtest-entries-summary", trade);
@@ -1060,7 +1067,7 @@ function renderLiveTest(test) {
   const warning = document.querySelector("#live-test-chart-warning");
   const problem = showLiveData && (test.refresh_error || test.monitor_error
     || (test.chart_error
-      ? `Live quotes and P&L can continue, but the contract chart could not refresh: ${test.chart_error}`
+      ? `Contract chart warning: ${test.chart_error}`
       : ""));
   warning.hidden = !problem;
   warning.textContent = problem || "";
