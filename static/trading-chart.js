@@ -274,7 +274,7 @@
     levelValues() {
       if (!this.showLevels || !this.trade) return [];
       // TSL/MSL beyond the active stop would only squash the candles, so they are drawn but not autoscaled.
-      return [this.trade.entry, this.trade.target, this.trade.stop]
+      return [this.trade.entry, this.trade.target, this.trade.stop, this.trade.mark_price]
         .filter((value) => value != null)
         .map(Number)
         .filter(Number.isFinite);
@@ -303,6 +303,7 @@
       if (!this.showLevels || !this.trade) return;
       const adjusted = Array.isArray(this.trade.stop_adjustments) && this.trade.stop_adjustments.length > 0;
       const levels = [
+        ["LIVE MARK", this.trade.mark_price, "#00acc1"],
         ["ENTRY", this.trade.entry, "#2962ff"],
         ["TARGET", this.trade.target, "#089981"],
         ...(adjusted ? [["OLD STOP", this.trade.planned_stop, "#787b86"]] : []),

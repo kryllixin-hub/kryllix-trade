@@ -784,6 +784,7 @@
               <button class="primary-button" type="submit"><svg class="icon"><use href="#i-refresh"/></svg>Load trades</button>
             </form>
           </article>
+          <p class="run-note" id="stock-paper-live-note" role="status"></p>
           <div id="stock-paper-explorer"></div>
         </section>
 
@@ -805,7 +806,8 @@
               <span class="count-badge" id="stock-backtest-limit">Up to 31 days</span>
             </form>
             <div class="run-progress" id="stock-backtest-bar" hidden><span id="stock-backtest-fill"></span></div>
-            <p class="run-note" id="stock-backtest-note" role="status">No backtest run yet. It downloads 1-minute candles for the whole stock universe, so a run can take a minute or two. Results use today's strategy rules and are gross of costs.</p>
+            <p class="run-note" id="stock-backtest-note" role="status">No backtest run yet. Historical candles are cached and reused. Selection and entry filters may correctly produce zero trades; per-session diagnostics explain the result.</p>
+            <div id="stock-backtest-diagnostics" class="form-help" role="status"></div>
             <p class="form-help">The research preview uses top 5, 1.5× ATR stop / 2.5× ATR target and the starting capital/risk defaults below. It does not save or enable live rules.</p>
           </article>
           <article class="panel" id="stock-comparison" hidden>

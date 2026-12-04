@@ -718,6 +718,27 @@ def selection_metrics(
     }
 
 
+def selection_rejections(item: dict[str, Any], direction: str = "both") -> list[str]:
+    reasons = []
+    if item["candles"] < 5:
+        reasons.append("Fewer than 5 closed candles")
+    if item["turnover"] < 10000000:
+        reasons.append("Turnover below Rs 1 crore")
+    if not 0.3 <= item["volatility_pct"] <= 4:
+        reasons.append("Range outside 0.3-4%")
+    if item["efficiency"] < 0.25:
+        reasons.append("Directional efficiency below 0.25")
+    if item["relative_volume"] is None:
+        reasons.append("Previous-session volume unavailable")
+    elif item["relative_volume"] < 0.8:
+        reasons.append("Relative volume below 0.8")
+    if direction != "both" and (
+        item["move_pct"] <= 0 if direction == "long" else item["move_pct"] >= 0
+    ):
+        reasons.append("Opening momentum opposes trade direction")
+    return reasons
+
+
 def rank_candidates(
     metrics: dict[str, dict[str, Any]], top_n: int, *, improved: bool = False, direction: str = "both"
 ) -> list[dict[str, Any]]:
@@ -727,17 +748,7 @@ def rank_candidates(
     """
     symbols = list(metrics)
     if improved:
-        symbols = [
-            symbol for symbol in symbols
-            if metrics[symbol]["candles"] >= 5
-            and metrics[symbol]["turnover"] >= 10000000
-            and 0.3 <= metrics[symbol]["volatility_pct"] <= 4
-            and metrics[symbol]["efficiency"] >= 0.25
-            and metrics[symbol]["relative_volume"] is not None
-            and metrics[symbol]["relative_volume"] >= 0.8
-            and (direction == "both" or
-                 (metrics[symbol]["move_pct"] > 0 if direction == "long" else metrics[symbol]["move_pct"] < 0))
-        ]
+        symbols = [symbol for symbol in symbols if not selection_rejections(metrics[symbol], direction)]
     by_turnover = sorted(symbols, key=lambda item: (-metrics[item]["turnover"], item))
     by_volatility = sorted(symbols, key=lambda item: (-metrics[item]["volatility_pct"], item))
     liquidity_rank = {symbol: index + 1 for index, symbol in enumerate(by_turnover)}
@@ -759,6 +770,8 @@ def rank_candidates(
             "liquidity_rank": liquidity_rank[symbol],
             "volatility_rank": volatility_rank[symbol],
             "score": round(scores[symbol], 3),
+            "eligible": True,
+            "rejection_reasons": [],
             **metrics[symbol],
         }
         for position, symbol in enumerate(ordered, start=1)
@@ -767,7 +780,8 @@ def rank_candidates(
         rejected = rank_candidates({symbol: item for symbol, item in metrics.items() if symbol not in symbols}, top_n)
         # Persisted ranks must stay outside every permitted pick count, even after settings change.
         for position, item in enumerate(rejected, start=max(MAX_PICKS, len(ranked)) + 1):
-            item.update(rank=position, picked=False)
+            item.update(rank=position, picked=False, eligible=False,
+                        rejection_reasons=selection_rejections(item, direction))
         ranked.extend(rejected)
     return ranked
 
@@ -801,9 +815,12 @@ def summarize_trades(trades: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def daily_totals(trades: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+def daily_totals(trades: Iterable[dict[str, Any]], dates: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Per-session totals with a running equity figure; trades carry a `session_date`."""
-    days: dict[str, dict[str, Any]] = {}
+    days: dict[str, dict[str, Any]] = {
+        day: {"date": day, "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0}
+        for day in dates
+    }
     for trade in trades:
         day = days.setdefault(
             trade["session_date"],

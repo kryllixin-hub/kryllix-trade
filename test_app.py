@@ -3564,13 +3564,16 @@ class StrategyTests(unittest.TestCase):
         limited = app.DhanApiError(
             "Dhan POST /charts/intraday failed with HTTP 429: DH-904: Too many requests"
         )
-        with patch.object(app.time, "sleep") as sleep, patch.object(
+        with patch.object(app, "_pace_dhan_data_request") as pace, patch.object(
+            app, "_defer_dhan_data_requests"
+        ) as defer, patch.object(
             app, "_request_dhan_json", side_effect=[limited, limited, {"timestamp": []}]
         ) as request:
             self.assertEqual(client.post("/charts/intraday", {}), {"timestamp": []})
         self.assertEqual(request.call_count, 3)
-        self.assertIn(app.DHAN_RATE_LIMIT_BACKOFF[0], [call.args[0] for call in sleep.call_args_list])
-        with patch.object(app.time, "sleep"), patch.object(
+        self.assertEqual(pace.call_args_list, [call("/charts/intraday")] * 3)
+        self.assertEqual(defer.call_args_list, [call(delay) for delay in app.DHAN_RATE_LIMIT_BACKOFF[:2]])
+        with patch.object(app, "_pace_dhan_data_request"), patch.object(app, "_defer_dhan_data_requests"), patch.object(
             app, "_request_dhan_json", side_effect=[limited] * 4
         ) as request:
             with self.assertRaisesRegex(app.DhanApiError, "DH-904"):
@@ -3582,6 +3585,34 @@ class StrategyTests(unittest.TestCase):
             with self.assertRaisesRegex(app.DhanApiError, "DH-904"):
                 client.post("/super/orders", {})
         self.assertEqual(request.call_count, 1)
+
+    def test_dhan_pacing_enforces_quote_chain_and_shared_cooldowns(self) -> None:
+        now = 1000.0
+        sleeps = []
+
+        def sleep(delay: float) -> None:
+            nonlocal now
+            sleeps.append(delay)
+            now += delay
+
+        with (
+            patch.object(app, "_dhan_last_data_request", 0.0),
+            patch.object(app, "_dhan_data_retry_at", 0.0),
+            patch.dict(app._dhan_last_endpoint_request, {}, clear=True),
+            patch.object(app.time, "monotonic", side_effect=lambda: now),
+            patch.object(app.time, "sleep", side_effect=sleep),
+        ):
+            app._pace_dhan_data_request("/marketfeed/quote")
+            app._pace_dhan_data_request("/marketfeed/ltp")
+            self.assertAlmostEqual(sleeps[-1], app.DHAN_QUOTE_REQUEST_SPACING)
+            app._pace_dhan_data_request("/optionchain")
+            app._pace_dhan_data_request("/optionchain")
+            self.assertAlmostEqual(sleeps[-1], app.DHAN_CHAIN_REQUEST_SPACING)
+            app._defer_dhan_data_requests(6)
+            app._pace_dhan_data_request("/charts/intraday")
+            self.assertAlmostEqual(sleeps[-1], 6)
+            app._pace_dhan_data_request("/charts/intraday")
+            self.assertAlmostEqual(sleeps[-1], app.DHAN_DATA_REQUEST_SPACING)
 
     def test_gap_check_keeps_fetched_option_windows_when_a_later_call_is_rate_limited(self) -> None:
         app.GAP_OPTION_WINDOWS.clear()

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -301,6 +302,10 @@ class StockBackendTests(unittest.TestCase):
         self.toasts = patches[2].start()
         for item in (patches[0], patches[1], patches[3], patches[4]):
             item.start()
+        app._stock_api.return_value.post.return_value = {
+            "data": {"NSE_EQ": {str(index): {"last_price": 108, "last_trade_time": "10:30:00"}
+                                for index in range(1, 4)}}
+        }
         for item in patches:
             self.addCleanup(item.stop)
 
@@ -360,6 +365,17 @@ class StockBackendTests(unittest.TestCase):
         self.assertNotIn("open", {trade["status"] for trade in self.stored()})
         self.assertEqual(app._stock_tick(self.path, self.at("15:25"))["state"], "finished")
 
+    def test_changed_ranking_rules_do_not_reuse_old_picks(self) -> None:
+        app._stock_tick(self.path, self.at("10:30"))
+        with app.connect_db(self.path) as db:
+            app.update_stock_settings(db, {"selection_time": "10:15"})
+        with patch.object(app, "_stock_rank_session", wraps=app._stock_rank_session) as rank:
+            app._stock_tick(self.path, self.at("10:32"))
+        rank.assert_called_once()
+        with app.connect_db(self.path) as db:
+            stored = json.loads(db.execute("SELECT result_json FROM stock_selection_diagnostics").fetchone()[0])
+        self.assertEqual(stored["settings"]["selection_time"], "10:15")
+
     def test_closed_day_and_paused_strategy_do_nothing(self) -> None:
         with app.connect_db(self.path) as db:
             app.upsert_holiday(db, {"date": DAY.isoformat(), "description": "Test holiday"})
@@ -369,6 +385,66 @@ class StockBackendTests(unittest.TestCase):
             app.update_stock_settings(db, {"auto_run": False})
         self.assertEqual(app._stock_tick(self.path, self.at("10:30"))["state"], "paused")
         self.assertFalse(self.stored("stock_picks"))
+
+    def test_live_quotes_mark_open_positions_without_changing_fills(self) -> None:
+        with app.connect_db(self.path) as db:
+            for sequence, side in ((1, "long"), (2, "short")):
+                db.execute(
+                    "INSERT INTO stock_trades (session_date, symbol, sequence, side, entry_time, entry_price, "
+                    "stop, target, atr, quantity, status, pnl_points, pnl, last_price, timeframe, updated_at) "
+                    "VALUES (?, 'AAA', ?, ?, ?, 100, 95, 110, 1, 10, 'open', 0, 0, 100, 5, '')",
+                    (DAY.isoformat(), sequence, side, self.at("10:00").isoformat()),
+                )
+        api = MagicMock()
+        api.post.return_value = {"data": {"NSE_EQ": {"1": {"last_price": 103.25, "last_trade_time": "10:30:00"}}}}
+        app._stock_mark_quotes(self.path, api, {"AAA": "1"}, self.at("10:30"))
+        rows = self.stored()
+        self.assertEqual([row["pnl"] for row in rows], [32.5, -32.5])
+        self.assertTrue(all(row["status"] == "open" and row["entry_price"] == 100 for row in rows))
+        api.post.assert_called_once_with("/marketfeed/quote", {"NSE_EQ": [1]})
+        api.post.return_value = {"data": {"NSE_EQ": {"1": {"last_price": float("nan")}}}}
+        with self.assertRaisesRegex(app.DhanApiError, "valid live stock quote"):
+            app._stock_mark_quotes(self.path, api, {"AAA": "1"}, self.at("10:31"))
+        self.assertEqual(self.stored(), rows)
+
+    def test_candle_cache_reuses_history_but_refreshes_live_day_and_close(self) -> None:
+        now = self.at("10:30")
+        with patch.object(app, "datetime") as clock, patch.object(
+            app, "_stock_day_candles", side_effect=self.fake_candles
+        ) as fetch:
+            clock.now.return_value = now
+            clock.fromisoformat.side_effect = datetime.fromisoformat
+            first = app._stock_cached_candles(self.path, MagicMock(), "1", DAY - timedelta(days=1), DAY)
+            self.assertTrue(first[DAY - timedelta(days=1)])
+            self.assertLessEqual(first[DAY][-1]["timestamp"], now.timestamp())
+            clock.now.return_value = now + timedelta(seconds=30)
+            self.assertEqual(app._stock_cached_candles(self.path, MagicMock(), "1", DAY - timedelta(days=1), DAY), first)
+            fetch.assert_called_once()
+            clock.now.return_value = now + timedelta(seconds=60)
+            app._stock_cached_candles(self.path, MagicMock(), "1", DAY - timedelta(days=1), DAY)
+            self.assertEqual(fetch.call_args.args[-2:], (DAY, DAY))
+            clock.now.return_value = self.at("15:30")
+            app._stock_cached_candles(self.path, MagicMock(), "1", DAY, DAY)
+            count = fetch.call_count
+            clock.now.return_value = self.at("15:31")
+            app._stock_cached_candles(self.path, MagicMock(), "1", DAY, DAY)
+            self.assertEqual(fetch.call_count, count)
+
+    def test_backtest_zero_trade_days_explain_rejected_candidates(self) -> None:
+        with app.connect_db(self.path) as db:
+            settings = app._read_stock_settings(db)
+        settings["improved_mode"] = True
+        fetched = self.fake_candles(None, "1", DAY - timedelta(days=1), DAY)
+        series = {"AAA": {day: [app._stock_slim(row) for row in rows] for day, rows in fetched.items()}}
+        result = app._stock_replay_backtest(series, [DAY], settings, [])
+        self.assertEqual(result["summary"]["trades"], 0)
+        self.assertEqual(result["daily"], [
+            {"date": DAY.isoformat(), "trades": 0, "wins": 0, "losses": 0, "pnl": 0, "equity": 0}
+        ])
+        session = result["sessions"][0]
+        self.assertEqual((session["candidates"], session["qualified"], session["picks"]), (1, 0, []))
+        self.assertIn("Turnover below Rs 1 crore", session["rejections"])
+        self.assertIn("No stocks passed", session["note"])
 
     def test_manual_watchlist_adds_validates_and_closes_removed_stock(self) -> None:
         app._stock_tick(self.path, self.at("10:30"))

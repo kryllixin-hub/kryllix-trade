@@ -385,6 +385,32 @@ profile without saving it (top 5, 1.5× ATR stop, 2.5× ATR target and the start
 risk defaults). **Fill research profile** on Strategy rules only edits the form;
 it requires an explicit Save to affect paper trading.
 
+Automatic paper trading must be On under **Strategy rules** (in addition to
+the strategy master switch). During market hours, selected stocks share one
+batched quote request about every 10 seconds. Open-position P&L and the chart's
+**LIVE MARK** line use that quote; received/last-trade times are displayed.
+Confirmed entries, stops, targets and daily cutoffs still use completed
+strategy candles, not quote ticks. A selected stock's live chart is available
+even before its first qualifying entry. Delayed quote updates are reported,
+not substituted with a zero price.
+
+Historical stock candles are stored locally and reused for ranking, paper
+replay, backtests and chart inspection. Today's candles refresh at most once
+per minute per stock; they are fetched again after market close before being
+treated as complete. Backtests include zero-trade sessions and report
+candidate, qualification and selection counts plus rejection reasons.
+Picks carry the settings used to rank them; automatic trading reranks when
+those settings change instead of treating stale picks as current.
+No stocks passing the filters is a valid result, not an API failure; use the
+research preview to investigate earlier selection without altering live rules.
+
+Dhan reads are paced across all app threads: charts at most four requests
+per second, quote endpoints just under one per second, and option-chain
+requests at least 3.05 seconds apart. Rate-limit responses defer all
+market-data requests through shared backoff; exhausted retries leave a
+30-second cooldown. Order requests are never retried by this mechanism.
+Other apps using the same Dhan account may still consume its limits.
+
 - Ranking screens for at least 5 closed minutes, ₹1 crore turnover, 0.3–4%
   opening range, directional efficiency at least 0.25 and relative volume
   at least 0.8 against the previous available session's same opening window.

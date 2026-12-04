@@ -916,6 +916,26 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 error_message TEXT NOT NULL DEFAULT '',
                 result_json TEXT
             );
+            CREATE TABLE IF NOT EXISTS stock_candle_cache (
+                security_id TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                complete INTEGER NOT NULL,
+                candles_json TEXT NOT NULL,
+                PRIMARY KEY (security_id, session_date)
+            );
+            CREATE TABLE IF NOT EXISTS stock_live_quotes (
+                symbol TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                last_price REAL NOT NULL,
+                quoted_at TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY (symbol, session_date)
+            );
+            CREATE TABLE IF NOT EXISTS stock_selection_diagnostics (
+                session_date TEXT PRIMARY KEY,
+                result_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS daily_bars (
                 session_date TEXT PRIMARY KEY,
                 high REAL NOT NULL,
@@ -1999,19 +2019,40 @@ def _renew_dhan_credentials_after_rejection(
 
 DHAN_DATA_PATHS = ("/charts/", "/optionchain", "/marketfeed/")
 DHAN_DATA_REQUEST_SPACING = 0.25
+DHAN_QUOTE_REQUEST_SPACING = 1.05
+DHAN_CHAIN_REQUEST_SPACING = 3.05
 DHAN_RATE_LIMIT_BACKOFF = (1.5, 3.0, 6.0)
 _DHAN_PACING_LOCK = threading.Lock()
 _dhan_last_data_request = 0.0
+_dhan_last_endpoint_request: dict[str, float] = {}
+_dhan_data_retry_at = 0.0
 
 
-def _pace_dhan_data_request() -> None:
+def _pace_dhan_data_request(path: str = "/charts/intraday") -> None:
     """Spaces market-data calls across every thread so bursts do not trip Dhan's rate limit."""
     global _dhan_last_data_request
     with _DHAN_PACING_LOCK:
-        wait = DHAN_DATA_REQUEST_SPACING - (time.monotonic() - _dhan_last_data_request)
+        now = time.monotonic()
+        group, spacing = (
+            ("quotes", DHAN_QUOTE_REQUEST_SPACING) if path.startswith("/marketfeed/")
+            else ("chain", DHAN_CHAIN_REQUEST_SPACING) if path.startswith("/optionchain")
+            else ("charts", DHAN_DATA_REQUEST_SPACING)
+        )
+        wait = max(
+            _dhan_last_data_request + DHAN_DATA_REQUEST_SPACING,
+            _dhan_last_endpoint_request.get(group, 0.0) + spacing,
+            _dhan_data_retry_at,
+        ) - now
         if wait > 0:
             time.sleep(wait)
         _dhan_last_data_request = time.monotonic()
+        _dhan_last_endpoint_request[group] = _dhan_last_data_request
+
+
+def _defer_dhan_data_requests(delay: float) -> None:
+    global _dhan_data_retry_at
+    with _DHAN_PACING_LOCK:
+        _dhan_data_retry_at = max(_dhan_data_retry_at, time.monotonic() + delay)
 
 
 def _is_dhan_rate_limit(exc: Exception) -> bool:
@@ -2047,13 +2088,15 @@ class DhanApi:
             if path.startswith(DHAN_DATA_PATHS):
                 # A rate-limited request was not processed, so market-data reads are safe to retry.
                 for delay in (*DHAN_RATE_LIMIT_BACKOFF, None):
-                    _pace_dhan_data_request()
+                    _pace_dhan_data_request(path)
                     try:
                         return send_once()
                     except DhanApiError as exc:
-                        if delay is None or not _is_dhan_rate_limit(exc):
+                        if not _is_dhan_rate_limit(exc):
                             raise
-                        time.sleep(delay)
+                        _defer_dhan_data_requests(delay if delay is not None else 30.0)
+                        if delay is None:
+                            raise
             return send_once()
 
         def send_once() -> dict[str, Any]:
@@ -8179,17 +8222,19 @@ STOCK_UNIVERSE_URLS = {
     "nifty50": "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
 }
 STOCK_WARMUP_DAYS = 7
-STOCK_TICK_SECONDS = 30
+STOCK_TICK_SECONDS = 10
 STOCK_RANK_RETRY_SECONDS = 120
 STOCK_MASTER_RETRY_SECONDS = 3600
 STOCK_SELECTION_DELAY_SECONDS = 15
 STOCK_BACKTEST_MAX_DAYS = 31
 STOCK_BACKTEST_KEEP_RUNS = 10
+STOCK_RANK_SETTINGS = ("improved_mode", "direction", "selection_time", "universe_symbols")
 STOCK_STATE: dict[str, Any] = {
     "last_run": "", "last_error": "", "finalized": "", "missing": [],
     "master_at": None, "rank_retry_at": None,
 }
 STOCK_LOCK = threading.RLock()
+STOCK_CANDLE_LOCK = threading.Lock()
 STOCK_BACKTESTS: dict[str, dict[str, Any]] = {}
 STOCK_TRADE_COLUMNS = (
     "sequence", "side", "entry_time", "entry_price", "stop", "target", "atr", "quantity",
@@ -8333,6 +8378,96 @@ def _stock_day_candles(
     )
 
 
+def _stock_cached_candles(
+    path: Path, api: DhanApi, security_id: str, start: date, end: date
+) -> dict[date, list[dict[str, Any]]]:
+    current = datetime.now(IST)
+    with STOCK_CANDLE_LOCK, connect_db(path) as db:
+        holidays = {row[0] for row in db.execute("SELECT holiday_date FROM holidays")}
+        requested = [
+            start + timedelta(days=offset) for offset in range((end - start).days + 1)
+            if (start + timedelta(days=offset)).weekday() < 5
+            and (start + timedelta(days=offset)).isoformat() not in holidays
+        ]
+        cached = {
+            date.fromisoformat(row["session_date"]): row
+            for row in db.execute(
+                "SELECT * FROM stock_candle_cache WHERE security_id = ? AND session_date BETWEEN ? AND ?",
+                (security_id, start.isoformat(), end.isoformat()),
+            )
+        }
+        days = {}
+        missing = []
+        for day in requested:
+            row = cached.get(day)
+            age = (current - datetime.fromisoformat(row["fetched_at"])).total_seconds() if row else None
+            if row and (row["complete"] or (
+                day == current.date() and 0 <= age < 60
+                and current.time() < datetime_time(15, 30)
+            )):
+                days[day] = json.loads(row["candles_json"])
+            else:
+                missing.append(day)
+        if missing:
+            fetched = _stock_day_candles(api, security_id, min(missing), max(missing))
+            for day in missing:
+                rows = fetched.get(day, [])
+                if not rows:
+                    continue
+                # A live response must never expose candles beyond the current minute.
+                if day == current.date():
+                    rows = [row for row in rows if row["timestamp"] <= current.timestamp()]
+                days[day] = rows
+                db.execute(
+                    "INSERT INTO stock_candle_cache VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(security_id, session_date) DO UPDATE SET "
+                    "fetched_at = excluded.fetched_at, complete = excluded.complete, "
+                    "candles_json = excluded.candles_json",
+                    (security_id, day.isoformat(), current.isoformat(),
+                     int(day < current.date() or current.time() >= datetime_time(15, 30)),
+                     json.dumps(rows, separators=(",", ":"), allow_nan=False)),
+                )
+        return days
+
+
+def _stock_mark_quotes(
+    path: Path, api: DhanApi, ids: dict[str, str], current: datetime
+) -> None:
+    if not ids or not datetime_time(9, 15) <= current.time() < datetime_time(15, 30):
+        return
+    response = api.post("/marketfeed/quote", {"NSE_EQ": [int(value) for value in ids.values()]})
+    data = response.get("data")
+    quotes = data.get("NSE_EQ") if isinstance(data, dict) else None
+    validated = []
+    for symbol, security_id in ids.items():
+        quote = quotes.get(security_id) if isinstance(quotes, dict) else None
+        try:
+            price = float(quote["last_price"]) if isinstance(quote, dict) else 0.0
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise DhanApiError(f"Dhan returned an invalid live stock quote for {symbol}.") from exc
+        if not math.isfinite(price) or price <= 0:
+            raise DhanApiError(f"Dhan returned no valid live stock quote for {symbol}.")
+        quoted_at = str(quote.get("last_trade_time") or "")
+        validated.append((symbol, price, quoted_at))
+    stamp = current.isoformat(timespec="seconds")
+    with connect_db(path) as db:
+        for symbol, price, quoted_at in validated:
+            db.execute(
+                "INSERT INTO stock_live_quotes VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(symbol, session_date) DO UPDATE SET "
+                "last_price = excluded.last_price, quoted_at = excluded.quoted_at, "
+                "received_at = excluded.received_at",
+                (symbol, current.date().isoformat(), price, quoted_at, stamp),
+            )
+            db.execute(
+                "UPDATE stock_trades SET last_price = ?, "
+                "pnl_points = ROUND((? - entry_price) * CASE side WHEN 'long' THEN 1 ELSE -1 END, 2), "
+                "pnl = ROUND(ROUND((? - entry_price) * CASE side WHEN 'long' THEN 1 ELSE -1 END, 2) * quantity, 2), "
+                "updated_at = ? WHERE session_date = ? AND symbol = ? AND status = 'open'",
+                (price, price, price, stamp, current.date().isoformat(), symbol),
+            )
+
+
 def _stock_series(
     days: dict[date, list[dict[str, Any]]], session_date: date, minutes: int, *, as_of: int | None
 ) -> list[stock.Candle]:
@@ -8343,8 +8478,19 @@ def _stock_series(
     return stock.aggregate_candles(rows, minutes, as_of=as_of)
 
 
-def _stock_save_picks(path: Path, session_date: date, ranked: list[dict[str, Any]], current: datetime) -> None:
+def _stock_save_picks(
+    path: Path, session_date: date, ranked: list[dict[str, Any]], current: datetime,
+    settings: dict[str, Any],
+) -> None:
     with connect_db(path) as db:
+        db.execute(
+            "INSERT INTO stock_selection_diagnostics VALUES (?, ?) "
+            "ON CONFLICT(session_date) DO UPDATE SET result_json = excluded.result_json",
+            (session_date.isoformat(), json.dumps(
+                {"settings": {key: settings[key] for key in STOCK_RANK_SETTINGS}, "candidates": ranked},
+                separators=(",", ":"), allow_nan=False,
+            )),
+        )
         db.execute("DELETE FROM stock_picks WHERE session_date = ?", (session_date.isoformat(),))
         db.executemany(
             """
@@ -8448,7 +8594,7 @@ def _stock_rank_session(
         if symbol not in ids:
             continue
         start = session_date - timedelta(days=STOCK_WARMUP_DAYS) if settings["improved_mode"] else session_date
-        days = _stock_day_candles(api, ids[symbol], start, session_date)
+        days = _stock_cached_candles(path, api, ids[symbol], start, session_date)
         earlier = [day for day in days if day < session_date and days[day]]
         result = stock.selection_metrics(
             days.get(session_date, []), cutoff, days[max(earlier)] if earlier else []
@@ -8462,7 +8608,7 @@ def _stock_rank_session(
     ranked = stock.rank_candidates(
         metrics, settings["top_n"], improved=settings["improved_mode"], direction=settings["direction"]
     )
-    _stock_save_picks(path, session_date, ranked, current)
+    _stock_save_picks(path, session_date, ranked, current, settings)
     return ranked
 
 
@@ -8571,6 +8717,14 @@ def _stock_tick(
             ranked_today = db.execute(
                 "SELECT 1 FROM stock_picks WHERE session_date = ? LIMIT 1", (session_date.isoformat(),)
             ).fetchone() is not None
+            diagnostic_row = db.execute(
+                "SELECT result_json FROM stock_selection_diagnostics WHERE session_date = ?",
+                (session_date.isoformat(),),
+            ).fetchone()
+            ranking_settings = json.loads(diagnostic_row[0])["settings"] if diagnostic_row else {}
+            ranked_today = ranked_today and ranking_settings == {
+                key: settings[key] for key in STOCK_RANK_SETTINGS
+            }
         if not (ranked_today or force) and retry_at is not None and time.monotonic() < retry_at:
             return {"state": "retrying"}
         api = _stock_api(path, current)
@@ -8588,6 +8742,12 @@ def _stock_tick(
         _stock_close_orphans(path, session_date, {item["symbol"] for item in active}, current)
         ids, missing = _stock_security_ids(path, [item["symbol"] for item in active])
         STOCK_STATE["missing"] = sorted(set(STOCK_STATE["missing"]) | set(missing))
+        replay_key = (str(path.resolve()), session_date.isoformat(), current_ts // 60)
+        if not force and not finalize and STOCK_STATE.get("replay_key") == replay_key:
+            _stock_mark_quotes(path, api, ids, current)
+            STOCK_STATE["last_run"] = current.isoformat(timespec="seconds")
+            STOCK_STATE["last_error"] = ""
+            return {"state": "running", "symbols": len(active)}
         stamp = current.isoformat(timespec="seconds")
         all_trades: list[dict[str, Any]] = []
         series: dict[str, list[stock.Candle]] = {}
@@ -8595,8 +8755,8 @@ def _stock_tick(
             symbol = item["symbol"]
             if symbol not in ids:
                 continue
-            days = _stock_day_candles(
-                api, ids[symbol], session_date - timedelta(days=STOCK_WARMUP_DAYS), session_date
+            days = _stock_cached_candles(
+                path, api, ids[symbol], session_date - timedelta(days=STOCK_WARMUP_DAYS), session_date
             )
             bars = _stock_series(
                 days, session_date, params.timeframe, as_of=None if finalize else current_ts
@@ -8609,10 +8769,12 @@ def _stock_tick(
             _stock_save_trades(path, session_date, symbol, trades, params.timeframe, stamp)
             all_trades.extend(trades)
         _record_stock_alerts(path, session_date, all_trades, current, params.timeframe)
+        _stock_mark_quotes(path, api, ids, current)
         if finalize:
             STOCK_STATE["finalized"] = session_date.isoformat()
         STOCK_STATE["last_run"] = stamp
         STOCK_STATE["last_error"] = ""
+        STOCK_STATE["replay_key"] = replay_key
         return {"state": "finished" if finalize else "running", "symbols": len(active), "trades": len(all_trades)}
 
 
@@ -8703,7 +8865,7 @@ def _stock_trade_rows(db: sqlite3.Connection, start: str, end: str) -> list[dict
             """
             SELECT session_date, symbol, sequence, side, entry_time, entry_price, stop, target, atr,
                    quantity, status, exit_time, exit_price, exit_reason, pnl_points, pnl, last_price,
-                   timeframe
+                   timeframe, updated_at
             FROM stock_trades WHERE session_date BETWEEN ? AND ?
             ORDER BY session_date DESC, entry_time DESC, symbol
             """,
@@ -8722,6 +8884,7 @@ def _stock_trades_payload(path: Path, from_text: Any, to_text: Any) -> dict[str,
         raise RequestError("Choose a range of one year or less.")
     with connect_db(path) as db:
         trades = _stock_trade_rows(db, start.isoformat(), end.isoformat())
+    live = _stock_overview_payload(path)
     return {
         "from_date": start.isoformat(),
         "to_date": end.isoformat(),
@@ -8729,6 +8892,9 @@ def _stock_trades_payload(path: Path, from_text: Any, to_text: Any) -> dict[str,
         "summary": stock.summarize_trades(trades),
         "daily": stock.daily_totals(trades),
         "by_symbol": stock.symbol_totals(trades),
+        "live": {"active": live["active"], "status": live["status"], "market_open": live["market_open"],
+                 "session_date": live["session_date"], "phase": live["phase"],
+                 "rejected": sum(bool(pick["rejection_reasons"]) for pick in live["picks"])},
     }
 
 
@@ -8753,12 +8919,29 @@ def _stock_overview_payload(path: Path, date_text: Any = None) -> dict[str, Any]
                 (session_date.isoformat(),),
             )
         ]
+        diagnostic_row = db.execute(
+            "SELECT result_json FROM stock_selection_diagnostics WHERE session_date = ?",
+            (session_date.isoformat(),),
+        ).fetchone()
+        diagnostic_data = json.loads(diagnostic_row[0]) if diagnostic_row else {}
+        diagnostics = {item["symbol"]: item for item in diagnostic_data.get("candidates", [])}
+        ranking_stale = session_date == today and bool(picks) and diagnostic_data.get("settings") != {
+            key: settings[key] for key in STOCK_RANK_SETTINGS
+        }
+        quotes = {
+            row["symbol"]: dict(row) for row in db.execute(
+                "SELECT * FROM stock_live_quotes WHERE session_date = ?", (session_date.isoformat(),)
+            )
+        }
         trades = _stock_trade_rows(db, session_date.isoformat(), session_date.isoformat())
-        active = _stock_active_symbols(db, session_date, settings) if picks or settings["manual_symbols"] else []
+        active = _stock_active_symbols(db, session_date, settings) if (
+            not ranking_stale and (picks or settings["manual_symbols"])
+        ) else []
         credentials = _load_dhan_credentials(db)
     trades.sort(key=lambda trade: (trade["entry_time"], trade["symbol"]))
     for pick in picks:
         pick["picked"] = pick["pick_rank"] <= settings["top_n"]
+        pick["rejection_reasons"] = diagnostics.get(pick["symbol"], {}).get("rejection_reasons", [])
     by_symbol = {item["symbol"]: item for item in stock.symbol_totals(trades)}
     for item in active:
         totals = by_symbol.get(item["symbol"], {})
@@ -8768,7 +8951,10 @@ def _stock_overview_payload(path: Path, date_text: Any = None) -> dict[str, Any]
         pick = next((entry for entry in picks if entry["symbol"] == item["symbol"]), None)
         item["turnover"] = pick["turnover"] if pick else None
         item["volatility_pct"] = pick["volatility_pct"] if pick else None
-        item["last_price"] = pick["last_price"] if pick else None
+        quote = quotes.get(item["symbol"])
+        item["last_price"] = quote["last_price"] if quote else (pick["last_price"] if pick else None)
+        item["mark_received_at"] = quote["received_at"] if quote else ""
+        item["quoted_at"] = quote["quoted_at"] if quote else ""
     now_time = current.time()
     market_open = (
         calendar["is_trading_day"] and datetime_time(9, 15) <= now_time < datetime_time(15, 30)
@@ -8781,7 +8967,7 @@ def _stock_overview_payload(path: Path, date_text: Any = None) -> dict[str, Any]
         phase = "closed"
     elif now_time < selection:
         phase = "pre_open" if now_time < datetime_time(9, 15) else "selecting"
-    elif not picks:
+    elif not picks or ranking_stale:
         phase = "ranking"
     else:
         phase = "finished" if now_time >= square_off else "trading"
@@ -8790,6 +8976,7 @@ def _stock_overview_payload(path: Path, date_text: Any = None) -> dict[str, Any]
         "session_date": session_date.isoformat(),
         "is_today": session_date == today,
         "phase": phase,
+        "ranking_stale": ranking_stale,
         "calendar_reason": calendar["reason"],
         "market_open": market_open,
         "settings": settings,
@@ -8889,8 +9076,8 @@ def _stock_backtest_worker(
         for symbol in symbols:
             if symbol not in ids:
                 continue
-            fetched = _stock_day_candles(
-                api, ids[symbol], start - timedelta(days=STOCK_WARMUP_DAYS), end
+            fetched = _stock_cached_candles(
+                path, api, ids[symbol], start - timedelta(days=STOCK_WARMUP_DAYS), end
             )
             series[symbol] = {day: [_stock_slim(row) for row in rows] for day, rows in fetched.items()}
             job["done"] += 1
@@ -8974,6 +9161,10 @@ def _stock_replay_backtest(
                 trade["session_date"] = day.isoformat()
             day_trades.extend(trades)
         all_trades.extend(day_trades)
+        rejections: dict[str, int] = {}
+        for candidate in ranked:
+            for reason in candidate.get("rejection_reasons", []):
+                rejections[reason] = rejections.get(reason, 0) + 1
         session_log.append({
             "date": day.isoformat(),
             "picks": [{
@@ -8982,6 +9173,14 @@ def _stock_replay_backtest(
             } for symbol, source in chosen.items()],
             "pnl": round(sum(trade["pnl"] for trade in day_trades), 2),
             "trades": len(day_trades),
+            "candidates": len(metrics),
+            "qualified": sum(item["eligible"] for item in ranked),
+            "rejections": rejections,
+            "note": (
+                "No stocks passed the selection filters." if not chosen
+                else "Selected stocks produced no entry passing signal/risk rules." if not day_trades
+                else ""
+            ),
         })
     net_daily = [
         {"date": day.isoformat(), "pnl": round(sum(
@@ -8999,7 +9198,7 @@ def _stock_replay_backtest(
     return {
         "settings": settings,
         "summary": stock.summarize_trades(all_trades),
-        "daily": stock.daily_totals(all_trades),
+        "daily": stock.daily_totals(all_trades, (day.isoformat() for day in days)),
         "by_symbol": stock.symbol_totals(all_trades),
         "sessions": session_log,
         "trades": sorted(all_trades, key=lambda trade: (trade["session_date"], trade["entry_time"], trade["symbol"])),
@@ -9061,7 +9260,12 @@ def _stock_candles_payload(path: Path, symbol_text: Any, date_text: Any, run_id:
     if missing:
         raise RequestError(f"{symbol} is not an NSE EQ stock in Dhan's instrument master.")
     api = _stock_api(path, datetime.now(IST))
-    candles = _stock_day_candles(api, ids[symbol], day, day).get(day, [])
+    candles = _stock_cached_candles(path, api, ids[symbol], day, day).get(day, [])
+    with connect_db(path) as db:
+        quote_row = db.execute(
+            "SELECT * FROM stock_live_quotes WHERE symbol = ? AND session_date = ?",
+            (symbol, day.isoformat()),
+        ).fetchone()
     if run_id:
         run = _stock_backtest_payload(path, run_id)
         source = (run["result"] or {}).get("trades", [])
@@ -9073,7 +9277,8 @@ def _stock_candles_payload(path: Path, symbol_text: Any, date_text: Any, run_id:
                 if trade["symbol"] == symbol
             ]
         trades.sort(key=lambda trade: trade["sequence"])
-    return {"symbol": symbol, "session_date": day.isoformat(), "candles": candles, "trades": trades}
+    return {"symbol": symbol, "session_date": day.isoformat(), "candles": candles, "trades": trades,
+            "quote": dict(quote_row) if quote_row and not run_id else None}
 
 
 def _stock_post(path_name: str, payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -9081,9 +9286,7 @@ def _stock_post(path_name: str, payload: dict[str, Any]) -> dict[str, Any] | Non
         with connect_db() as db:
             previous = _read_stock_settings(db)
             settings = update_stock_settings(db, payload)
-        rerank = any(settings[key] != previous[key] for key in (
-            "improved_mode", "direction", "selection_time", "universe_symbols",
-        ))
+        rerank = any(settings[key] != previous[key] for key in STOCK_RANK_SETTINGS)
         return {"settings": settings, "refresh_error": _stock_refresh_after_change(rerank=rerank)}
     if path_name == "/api/stock/watchlist":
         return _stock_update_watchlist(DB_PATH, payload.get("action"), payload.get("symbol"))

@@ -29,6 +29,8 @@ const stockState = {
   backtestTimer: null,
   backtestLimit: 31,
   backtestThrough: "",
+  paperLoading: false,
+  backtestPolling: false,
 };
 
 function stockSidePill(side) {
@@ -89,7 +91,7 @@ function stockPhaseNote(overview) {
     pre_open: `The market opens at 09:15 IST. Stocks are ranked at ${settings.selection_time}.`,
     selecting: `Collecting opening candles. Stocks are ranked at ${settings.selection_time}.`,
     ranking: "Ranking is due. If this persists, check the Dhan connection under Settings & data.",
-    trading: "Following the session live; paper trades refresh about every 30 seconds.",
+    trading: "Live quotes and paper P&L refresh about every 10 seconds. Entries/exits use completed strategy candles.",
     finished: `Day complete. Open paper trades were squared off at ${settings.square_off_time}.`,
     closed: `${overview.calendar_reason || "NSE is closed"}; showing the latest session.`,
     history: "A past session, read-only.",
@@ -207,7 +209,7 @@ function renderStockPicks() {
       const source = active.get(pick.symbol);
       return `<tr class="${pick.picked ? "holding-row selected" : ""}">
         <td class="num"><strong>${pick.pick_rank}</strong></td>
-        <td><strong>${h(pick.symbol)}</strong></td>
+        <td><strong>${h(pick.symbol)}</strong>${pick.rejection_reasons?.length ? `<small class="sub">${h(pick.rejection_reasons.join("; "))}</small>` : ""}</td>
         <td>${source ? `<span class="status-pill match">${h(STOCK_SOURCES[source])}</span>` : '<span class="status-pill">Not picked</span>'}</td>
         <td class="num">${pick.liquidity_rank}</td>
         <td class="num">${pick.volatility_rank}</td>
@@ -390,7 +392,19 @@ function renderStockExplorer(kind, data) {
     setText(`#stock-${kind}-subtitle`, "No trades in this range.");
     document.querySelector(`#stock-${kind}-chips`).replaceChildren();
     document.querySelector(`#stock-${kind}-entries-block`).hidden = true;
-    stockChart(kind)?.setTrade([], null, { title: "", emptyMessage: "No paper trades in this range yet." });
+    const live = kind === "paper" ? data.live : null;
+    const todayInRange = live && data.from_date <= live.session_date && live.session_date <= data.to_date;
+    const active = todayInRange ? live.active : [];
+    if (active.length) {
+      setText(`#stock-${kind}-subtitle`, "No qualifying entry yet. Following the selected stock live.");
+      setHtml(`#stock-${kind}-list`, active.map((item) => `<button type="button" class="trade-row" data-stock-live-symbol="${h(item.symbol)}">
+        <span class="trade-main"><strong>${h(item.symbol)}</strong><small>Waiting for a qualifying paper entry</small></span>
+        <span>${amount(item.last_price)}<small>mark</small></span></button>`).join(""));
+      const symbol = active.find((item) => explorer.liveSymbol === item.symbol)?.symbol || active[0].symbol;
+      loadStockLiveChart(symbol, live.session_date).catch(stockFail);
+    } else {
+      stockChart(kind)?.setTrade([], null, { title: "", emptyMessage: "No paper trades in this range yet." });
+    }
     return;
   }
   loadStockChart(kind, selected).catch(stockFail);
@@ -398,6 +412,7 @@ function renderStockExplorer(kind, data) {
 
 async function loadStockChart(kind, trade) {
   const explorer = stockState.explorers[kind];
+  const requestId = explorer.chartRequestId = (explorer.chartRequestId || 0) + 1;
   const key = stockTradeKey(kind, trade);
   explorer.selected = key;
   renderStockTradeList(kind);
@@ -415,6 +430,10 @@ async function loadStockChart(kind, trade) {
     ["Stop loss", amount(trade.stop)],
     ["Target", amount(trade.target)],
     ["ATR at signal", amount(trade.atr)],
+    ...(trade.status === "open" ? [
+      ["Current mark", amount(trade.last_price)],
+      ["Mark updated", stockTime(trade.updated_at)],
+    ] : []),
     ["Gross P&L", `<b class="${pnlClass(trade.pnl)}">${money(trade.pnl)}</b>`, true],
   ].map(([label, value, raw]) => `<div class="chip"><span>${h(label)}</span><strong>${raw ? value : h(value)}</strong></div>`).join("");
   const total = sameDay.reduce((sum, item) => sum + Number(item.pnl || 0), 0);
@@ -435,8 +454,9 @@ async function loadStockChart(kind, trade) {
   if (kind === "backtest" && stockState.backtestRun) query.set("run_id", stockState.backtestRun.run_id);
   try {
     const result = await request(`/api/stock/candles?${query.toString()}`);
-    if (explorer.selected !== key) return;
+    if (explorer.selected !== key || explorer.chartRequestId !== requestId) return;
     view.setTrade(result.candles, {
+      mark_price: kind === "paper" ? result.quote?.last_price : null,
       entry: trade.entry_price,
       target: trade.target,
       stop: trade.stop,
@@ -448,9 +468,28 @@ async function loadStockChart(kind, trade) {
       })),
     }, { key, title, emptyMessage: "Dhan returned no 1-minute candles for this stock and day." });
   } catch (error) {
-    if (explorer.selected !== key) return;
+    if (explorer.selected !== key || explorer.chartRequestId !== requestId) return;
     view.showMessage(h(error.message), "error");
   }
+}
+
+async function loadStockLiveChart(symbol, date) {
+  const explorer = stockState.explorers.paper;
+  const requestId = explorer.chartRequestId = (explorer.chartRequestId || 0) + 1;
+  explorer.liveSymbol = symbol;
+  const key = `live|${date}|${symbol}`;
+  explorer.selected = key;
+  setText("#stock-paper-title", `${symbol} · ${dateLabel(date, SHORT_DATE)}`);
+  const result = await request(`/api/stock/candles?${new URLSearchParams({ symbol, date })}`);
+  if (explorer.selected !== key || explorer.chartRequestId !== requestId) return;
+  const quote = result.quote;
+  setText("#stock-paper-badge", quote ? `Mark ${amount(quote.last_price)}` : "Waiting for quote");
+  setText("#stock-paper-subtitle", quote
+    ? `Quote received ${clockTime(quote.received_at)} · last trade ${quote.quoted_at || "time unavailable"} · no qualifying entry yet`
+    : "No qualifying entry yet. Waiting for the next automatic quote update.");
+  stockChart("paper")?.setTrade(result.candles, { mark_price: quote?.last_price }, {
+    key, title: symbol, emptyMessage: "No stock candles available yet.",
+  });
 }
 
 function stockExportCsv(kind) {
@@ -487,10 +526,24 @@ function stockSetRange(prefix, days, end) {
 }
 
 async function loadPaperTrades() {
-  const from = document.querySelector("#stock-paper-from").value;
-  const to = document.querySelector("#stock-paper-to").value;
-  const data = await request(`/api/stock/trades?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
-  renderStockExplorer("paper", data);
+  if (stockState.paperLoading) return;
+  stockState.paperLoading = true;
+  try {
+    const from = document.querySelector("#stock-paper-from").value;
+    const to = document.querySelector("#stock-paper-to").value;
+    const data = await request(`/api/stock/trades?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+    renderStockExplorer("paper", data);
+    const live = data.live;
+    const status = live?.status;
+    setText("#stock-paper-live-note", !status ? "" : status.last_error
+      ? `Updates delayed: ${status.last_error}`
+      : !status.auto_run ? "Automatic paper trading is Off. Enable it under Strategy rules."
+      : `Automatic paper trading On · ${live.market_open ? "quotes refresh about every 10 seconds" : "market closed"}.
+        Last successful update: ${status.last_run ? clockTime(status.last_run) : "waiting"}.
+        Entries/exits use completed strategy candles.${live.rejected ? ` ${live.rejected} stocks rejected by selection filters.` : ""}`);
+  } finally {
+    stockState.paperLoading = false;
+  }
 }
 
 async function initPaperExplorer() {
@@ -518,25 +571,51 @@ async function initBacktestView() {
   for (const id of ["#stock-backtest-from", "#stock-backtest-to"]) document.querySelector(id).max = info.through_date;
   if (!document.querySelector("#stock-backtest-to").value) stockSetRange("backtest", 5, info.through_date);
   if (!stockState.backtestRun && info.runs.length) {
-    const latest = info.runs.find((run) => run.status === "complete") || info.runs[0];
-    await pollStockBacktest(latest.run_id);
+    const latest = await pollStockBacktest(info.runs[0].run_id);
+    if (latest.status === "running") startStockBacktestPolling(latest.run_id);
   }
   refitCharts();
 }
 
 async function pollStockBacktest(runId) {
-  const run = await request(`/api/stock/backtest?run_id=${encodeURIComponent(runId)}`);
-  renderStockBacktest(run);
-  if (run.status !== "running" && stockState.backtestTimer) {
-    window.clearInterval(stockState.backtestTimer);
-    stockState.backtestTimer = null;
+  if (stockState.backtestPolling) return stockState.backtestRun;
+  stockState.backtestPolling = true;
+  try {
+    const run = await request(`/api/stock/backtest?run_id=${encodeURIComponent(runId)}`);
+    renderStockBacktest(run);
+    if (run.status !== "running" && stockState.backtestTimer) {
+      window.clearInterval(stockState.backtestTimer);
+      stockState.backtestTimer = null;
+    }
+    return run;
+  } finally {
+    stockState.backtestPolling = false;
   }
-  return run;
+}
+
+function startStockBacktestPolling(runId) {
+  window.clearInterval(stockState.backtestTimer);
+  stockState.backtestTimer = window.setInterval(() => {
+    pollStockBacktest(runId).catch((error) => {
+      window.clearInterval(stockState.backtestTimer);
+      stockState.backtestTimer = null;
+      stockFail(error);
+    });
+  }, 2000);
+}
+
+function renderStockBacktestDiagnostics(data) {
+  setHtml("#stock-backtest-diagnostics", (data?.sessions || []).map((session) =>
+    `<p><strong>${h(dateLabel(session.date))}</strong>: ${session.candidates ?? "—"} candidates, ${session.qualified ?? session.picks.length} qualified, ${session.picks.length} selected, ${session.trades} trades.
+    ${h(session.note || "")}${Object.keys(session.rejections || {}).length
+      ? ` Rejected: ${h(Object.entries(session.rejections).map(([reason, count]) => `${reason} (${count})`).join("; "))}.` : ""}</p>`
+  ).join(""));
 }
 
 function renderStockBacktest(run) {
   stockState.backtestRun = run;
   const running = run.status === "running";
+  document.querySelector("#stock-backtest-explorer").hidden = run.status !== "complete";
   document.querySelector("#stock-backtest-bar").hidden = !running;
   document.querySelector("#stock-backtest-fill").style.width = `${run.total ? Math.min(100, Math.round((run.progress / run.total) * 100)) : 5}%`;
   const button = document.querySelector("#stock-run-backtest");
@@ -548,6 +627,7 @@ function renderStockBacktest(run) {
       ? run.error_message
       : `Backtest complete · ${dateLabel(run.from_date)} – ${dateLabel(run.to_date)} · ${run.result.settings.timeframe_minutes}-minute candles, ${integer(run.result.settings.quantity)} shares, top ${run.result.settings.top_n} stocks.${missing}`);
   const comparison = run.status === "complete" ? run.result?.comparison : null;
+  renderStockBacktestDiagnostics(run.status === "complete" ? run.result : null);
   document.querySelector("#stock-comparison").hidden = !comparison;
   if (comparison) {
     setHtml("#stock-comparison-body", Object.entries(comparison).map(([mode, data]) => {
@@ -586,13 +666,18 @@ document.querySelector("#stock-paper-explorer").innerHTML = stockExplorerMarkup(
 document.querySelector("#stock-backtest-explorer").innerHTML = stockExplorerMarkup("backtest");
 document.querySelector("#stock-backtest-mode").addEventListener("change", (event) => {
   const data = stockState.backtestRun?.result?.comparison?.[event.currentTarget.value];
-  if (data) renderStockExplorer("backtest", data);
+  if (data) {
+    renderStockExplorer("backtest", data);
+    renderStockBacktestDiagnostics(data);
+  }
 });
 document.querySelector("#stock-rules-preview").addEventListener("click", () => {
   if (stockState.researchProfile) applyStockSettings({ ...stockState.settings, ...stockState.researchProfile });
 });
 
 document.addEventListener("click", (event) => {
+  const liveSymbol = event.target.closest("[data-stock-live-symbol]");
+  if (liveSymbol) loadStockLiveChart(liveSymbol.dataset.stockLiveSymbol, stockState.explorers.paper.data.live.session_date).catch(stockFail);
   const chart = event.target.closest("[data-stock-chart]");
   if (chart) stockOpenSymbol(chart.dataset.stockChart);
   const remove = event.target.closest("[data-stock-remove]");
@@ -714,6 +799,7 @@ document.querySelector("#stock-backtest-ranges").addEventListener("click", (even
 
 document.querySelector("#stock-backtest-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  document.querySelector("#stock-run-backtest").disabled = true;
   try {
     const preview = document.querySelector("#stock-backtest-profile").value === "research"
       ? (await request("/api/stock/settings")).research_profile : null;
@@ -723,21 +809,15 @@ document.querySelector("#stock-backtest-form").addEventListener("submit", async 
       ...(preview ? { settings: preview } : {}),
     });
     renderStockBacktest(run);
-    window.clearInterval(stockState.backtestTimer);
-    stockState.backtestTimer = window.setInterval(() => {
-      pollStockBacktest(run.run_id).catch((error) => {
-        window.clearInterval(stockState.backtestTimer);
-        stockState.backtestTimer = null;
-        stockFail(error);
-      });
-    }, 2000);
+    startStockBacktestPolling(run.run_id);
   } catch (error) {
+    document.querySelector("#stock-run-backtest").disabled = stockState.backtestRun?.status === "running";
     stockFail(error);
   }
 });
 
 window.setInterval(() => {
   if (!strategyEnabled(STOCK_STRATEGY_ID) || document.hidden || !state.license?.active || !stockState.overview?.market_open) return;
-  if (stockViewActive("stock-overview")) refreshStockOverview().catch(() => {});
-  if (stockViewActive("stock-trades")) loadPaperTrades().catch(() => {});
-}, 30000);
+  if (stockViewActive("stock-overview")) refreshStockOverview().catch(stockFail);
+  if (stockViewActive("stock-trades")) loadPaperTrades().catch(stockFail);
+}, 10000);
