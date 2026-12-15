@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, call, patch
 
 import app
-
+import buying
 
 class StrategyTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -2584,7 +2584,7 @@ class StrategyTests(unittest.TestCase):
 
         self.assertEqual([item["kind"] for item in sent], ["entry"])
         self.assertIn("re-entry #2", sent[0]["title"])
-        self.assertIn("NIFTY 2-Day Premium", sent[0]["title"])
+        self.assertIn("NIFTY 2-Day Premium SELL", sent[0]["title"])
         with app.connect_db(self.db_path) as db:
             kinds = [row["kind"] for row in db.execute("SELECT kind FROM alerts ORDER BY event_time")]
         self.assertEqual(kinds, ["entry", "target", "entry"])
@@ -5591,6 +5591,352 @@ class StrategyTests(unittest.TestCase):
 
         self.assertIsNone(session)
         self.assertEqual(bar_count, 0)
+
+
+def _buy_candles(day: date, prices: list[tuple[float, float, float, float]], start=(9, 15)) -> list[dict]:
+    """One-minute candles from `start`; each tuple is (open, high, low, close)."""
+    opening = datetime(day.year, day.month, day.day, *start, tzinfo=app.IST)
+    candles = []
+    for index, (open_, high, low, close) in enumerate(prices):
+        moment = opening + timedelta(minutes=index)
+        candles.append({
+            "timestamp": int(moment.timestamp()), "time": moment.isoformat(timespec="seconds"),
+            "open": open_, "high": high, "low": low, "close": close, "volume": 1,
+        })
+    return candles
+
+
+class BuyingStrategyTests(unittest.TestCase):
+    """NIFTY 2-Day Premium BUY, using the worked example in req/option-buying.xlsx."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+        app._set_license_state(active=True, message="Test license active.")
+        self.addCleanup(buying.clear_previews, str(self.db_path.expanduser().resolve()))
+
+    def test_strikes_and_levels_match_the_workbook(self) -> None:
+        strikes = buying.buffered_strikes(26142.05, 25840.2, 0.15, 50)
+        self.assertEqual((strikes["CALL"], strikes["PUT"]), (26200.0, 25800.0))
+        self.assertAlmostEqual(strikes["call_buffered"], 26181.263, places=3)
+        self.assertEqual(buying.buffered_strikes(26150, 25850.0, 0, 50)["CALL"], 26150.0)
+
+        call = buying.compute_levels(212.8, 74, buying.rules_for_week(buying.RULES, "current"))
+        self.assertEqual(call, {
+            "entry": 234.08, "target": 374.53, "main_stop": 93.63,
+            "trailing_stop": 66.6, "stop_loss": 93.63,
+        })
+        put = buying.compute_levels(158.8, 63.2, buying.rules_for_week(buying.RULES, "current"))
+        self.assertEqual((put["entry"], put["stop_loss"]), (174.68, 69.87))
+        # A TSL above the MSL becomes the stop loss (the smaller loss).
+        tight = buying.compute_levels(100, 95, buying.rules_for_week(buying.RULES, "next"))
+        self.assertEqual((tight["main_stop"], tight["trailing_stop"], tight["stop_loss"]), (58.85, 88.35, 88.35))
+        self.assertEqual(buying.rules_for_week(buying.RULES, "next")["gap_pct"], 7)
+
+    def test_contract_week_follows_the_weekday_and_holidays(self) -> None:
+        cases = {
+            date(2026, 12, 10): ("current", date(2026, 12, 15)),  # Thursday
+            date(2026, 12, 11): ("current", date(2026, 12, 15)),  # Friday
+            date(2026, 12, 9): ("current", date(2026, 12, 15)),  # Wednesday
+            date(2026, 12, 14): ("next", date(2026, 12, 22)),  # Monday
+            date(2026, 12, 15): ("next", date(2026, 12, 22)),  # Tuesday (expiry day)
+        }
+        for trade_date, (week, expiry) in cases.items():
+            self.assertEqual(buying.contract_week(trade_date), week, trade_date)
+            self.assertEqual(buying.nominal_expiry(trade_date, set()), expiry, trade_date)
+        # A Tuesday holiday moves the expiry back to Monday.
+        self.assertEqual(buying.nominal_expiry(date(2026, 12, 14), {date(2026, 12, 22)}), date(2026, 12, 21))
+        listed = [date(2026, 12, 15), date(2026, 12, 21)]
+        self.assertEqual(buying.pick_expiry(date(2026, 12, 14), {date(2026, 12, 22)}, listed), date(2026, 12, 21))
+        with self.assertRaises(app.DhanApiError):
+            buying.pick_expiry(date(2026, 12, 14), set(), [date(2026, 12, 15)])
+
+    def _hold(self, days, **overrides) -> dict:
+        params = dict(
+            entry=110, target=160, stop=80, main_stop=80, tsl_pct=10, gap_pct=10, lot_size=75,
+            entry_start=datetime_time(9, 30), session_over=True,
+            prior_lows={date(2026, 12, 8): 95.0, date(2026, 12, 9): 100.0},
+        )
+        params.update(overrides)
+        return buying.simulate_holding(days, **params)
+
+    def test_buy_breakout_enters_on_cross_and_exits_on_target_or_stop(self) -> None:
+        day = date(2026, 12, 10)
+        quiet = [(100, 101, 99, 100)] * 15  # 09:15-09:29 never fills before the start time
+
+        def run(path: list[tuple[float, float, float, float]], **kwargs) -> dict:
+            return self._hold([(day, _buy_candles(day, quiet + path))], **kwargs)
+
+        target = run([(105, 112, 104, 111), (111, 165, 110, 160)])
+        self.assertEqual((target["status"], target["exit_reason"]), ("closed", "Target"))
+        self.assertEqual((target["entry_price"], target["exit_price"]), (110, 160))
+        self.assertEqual((target["pnl_points"], target["pnl"]), (50, 3750))
+
+        stopped = run([(105, 112, 104, 111), (111, 112, 70, 75)])
+        self.assertEqual(stopped["exit_reason"], "Stop loss")
+        self.assertEqual(stopped["pnl_points"], -30)
+
+        # The crossing candle's own low may precede the fill, so it cannot stop the entry out.
+        crossing = run([(105, 112, 70, 111), (111, 120, 100, 115)])
+        self.assertEqual((crossing["status"], crossing["pnl_points"]), ("open", 5))
+
+        self.assertEqual(run([(100, 101, 99, 100), (120, 125, 119, 121)])["entry_price"], 110)
+        already_above = self._hold([(day, _buy_candles(day, [(120, 125, 119, 121)] * 15 + [(121, 130, 120, 125)] * 3))])
+        self.assertEqual(already_above["status"], "not_entered")
+        self.assertEqual(run([(100, 101, 99, 100)], session_over=False)["status"], "waiting")
+        # A holding is carried, not closed at the end of the session.
+        held = run([(105, 112, 104, 111), (111, 130, 100, 125)])
+        self.assertEqual((held["status"], held["pnl_points"]), ("open", 15))
+
+        # A stop loss is never executed before 09:30; a target is.
+        early = _buy_candles(day, [(105, 112, 70, 111), (111, 112, 70, 75)] + [(75, 76, 70, 75)] * 14 + [(75, 76, 70, 75)])
+        paused = self._hold([(day, early)], entry_start=datetime_time(9, 15))
+        self.assertEqual(paused["exit_time"][11:16], "09:30")
+        self.assertEqual(paused["exit_reason"], "Stop loss")
+
+    def test_holdings_follow_the_daily_tsl_and_gap_up_down_rules(self) -> None:
+        day1, day2 = date(2026, 12, 10), date(2026, 12, 11)
+        quiet = [(100, 101, 99, 100)] * 15
+        first = _buy_candles(day1, quiet + [(105, 112, 104, 111), (111, 115, 100, 112)])
+
+        # Open at the end of day 1: the stop for the next session is max(80, MSL 80, 99 x 0.9).
+        carried = self._hold([(day1, first)])
+        self.assertEqual((carried["status"], carried["trailing_stop"], carried["stop"]), ("open", 89.1, 89.1))
+
+        flat = [(112, 113, 111, 112)] * 16
+        stopped = self._hold([(day1, first), (day2, _buy_candles(day2, flat + [(112, 113, 88, 90)]))])
+        self.assertEqual((stopped["exit_reason"], stopped["exit_price"]), ("Stop loss", 89.1))
+        self.assertAlmostEqual(stopped["pnl"], (89.1 - 110) * 75)
+        self.assertEqual(stopped["exit_time"][:10], "2026-12-11")
+
+        gap_up = self._hold([(day1, first), (day2, _buy_candles(day2, [(170, 175, 169, 172)] * 3))])
+        self.assertEqual((gap_up["exit_reason"], gap_up["exit_price"], gap_up["market_exit"]), ("Market exit", 170, True))
+        self.assertEqual(gap_up["pnl"], 60 * 75)
+
+        # Gap down: the stop becomes window low x (1 - gap %) from 09:30 and is then used.
+        down = [(80, 82, 60, 70)] + [(70, 72, 65, 70)] * 14 + [(70, 72, 56, 60), (60, 62, 50, 55)]
+        gap_down = self._hold([(day1, first), (day2, _buy_candles(day2, down))])
+        self.assertEqual((gap_down["exit_reason"], gap_down["exit_price"]), ("Stop loss", 54.0))
+        self.assertEqual(gap_down["exit_time"][11:16], "09:31")
+        self.assertEqual(gap_down["stop_adjustments"][0]["stop"], 54.0)
+        self.assertEqual(gap_down["stop_adjustments"][0]["reason"], "gap_down")
+        self.assertEqual((gap_down["planned_stop"], gap_down["stop_adjusted"]), (80, True))
+
+        expired = self._hold([(day1, first), (day2, _buy_candles(day2, flat))], expiry=day2)
+        self.assertEqual((expired["exit_reason"], expired["exit_price"], expired["pnl"]), ("Expired", 112, 150))
+
+        self.assertEqual(buying.trailing_candidate({day1: 120.0}, day2, 10), None)
+        self.assertEqual(buying.gap_trigger(234.08, 235.0), (235, False))
+        self.assertEqual(buying.gap_trigger(234.08, 236.0), (235, True))
+
+    def _generate(self, now: datetime, call_oi: int = 120000) -> dict:
+        history = {
+            "13": {date(2026, 12, 8): {"high": 26142.05, "low": 25873.25},
+                   date(2026, 12, 9): {"high": 26041.85, "low": 25840.2}},
+            "111": {date(2026, 12, 8): {"high": 212.8, "low": 99.45},
+                    date(2026, 12, 9): {"high": 148.75, "low": 74.0}},
+            "222": {date(2026, 12, 8): {"high": 158.8, "low": 63.2},
+                    date(2026, 12, 9): {"high": 140.9, "low": 85.7}},
+        }
+        chain = {
+            f"{strike:.6f}": {
+                "ce": {"security_id": 111 if strike == 26200 else 1000 + int(strike),
+                       "last_price": 150.5, "oi": call_oi, "implied_volatility": 12.5},
+                "pe": {"security_id": 222 if strike == 25800 else 2000 + int(strike),
+                       "last_price": 90.25, "oi": 80000, "implied_volatility": 13.5},
+            }
+            for strike in range(25500, 26500, 50)
+        }
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "token"}),
+            patch.object(app, "_dhan_auto_authorization_configured", return_value=True),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_load_profile"),
+            patch.object(app, "_dhan_daily_candles", side_effect=lambda api, **kw: dict(history[str(kw["security_id"])])),
+            patch.object(app, "_expiry_dates", return_value=[date(2026, 12, 15), date(2026, 12, 22)]),
+            patch.object(app, "_option_chain", return_value=chain),
+            patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}),
+            patch.object(buying.time, "sleep"),
+        ):
+            return buying.generate_session(self.db_path, now)
+
+    def test_generate_preview_then_save_and_show_on_the_dashboard(self) -> None:
+        plan = self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))  # after the 15:45 cutoff
+        self.assertEqual((plan["session_date"], plan["data_as_of"], plan["status"]), ("2026-12-10", "2026-12-09", "preview"))
+        self.assertEqual((plan["weekday"], plan["contract_week"], plan["expiry"]), ("Thursday", "current", "2026-12-15"))
+        self.assertEqual(plan["strikes"], {"CALL": 26200.0, "PUT": 25800.0})
+        call, put = plan["legs"]["CALL"], plan["legs"]["PUT"]
+        self.assertEqual((call["label"], put["label"]), ("NIFTY 15 DEC 26200 CE", "NIFTY 15 DEC 25800 PE"))
+        self.assertEqual((call["high_2d"], call["low_2d"]), (212.8, 74.0))
+        self.assertEqual(call["levels"]["entry"], 234.08)
+        self.assertEqual(put["levels"]["entry"], 174.68)
+        self.assertEqual(len(plan["chain"]["CALL"]), 2 * buying.LADDER_SPAN + 1)
+        self.assertTrue(plan["chain"]["CALL"][buying.LADDER_SPAN]["selected"])
+
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(buying, "_now", return_value=datetime(2026, 12, 9, 16, 0, tzinfo=app.IST)),
+        ):
+            data = buying.route("GET", "/api/buying/dashboard", {"date": ["2026-12-10"]}, {})["json"]
+        self.assertEqual(data["strategy"], {"id": "nifty-two-day-premium-buying", "name": "NIFTY 2-Day Premium BUY"})
+        self.assertEqual((data["session_status"], data["session_history"][0]["status"]), ("preview", "preview"))
+        self.assertEqual(data["schedule"]["next_session_date"], "2026-12-10")
+
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}),
+        ):
+            self.assertFalse(buying.save_session(self.db_path, "2026-12-10")["already_exists"])
+            self.assertTrue(buying.save_session(self.db_path, "2026-12-10")["already_exists"])
+            data = buying.route("GET", "/api/buying/dashboard", {"date": ["2026-12-10"]}, {})["json"]
+        self.assertEqual(data["session_status"], "complete")
+        self.assertEqual(data["session"]["legs"]["CALL"]["lot_size"], 75)
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM buy_sessions").fetchone()[0], 1)
+
+        with patch.object(app, "DB_PATH", self.db_path):
+            self.assertEqual(buying.delete_session(self.db_path, "2026-12-10"), {"deleted": "2026-12-10"})
+            with self.assertRaises(app.RequestError):
+                buying.delete_session(self.db_path, "2026-12-10")
+
+    def test_open_interest_below_the_minimum_disables_that_side(self) -> None:
+        plan = self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST), call_oi=32499)
+        call, put = plan["legs"]["CALL"], plan["legs"]["PUT"]
+        self.assertEqual((call["status"], call["levels"], call["premium_bars"]), ("low_open_interest", None, []))
+        self.assertIn("32,500", call["note"])
+        self.assertEqual(put["status"], "ready")
+        self.assertTrue(buying.meets_open_interest(32500) and not buying.meets_open_interest(None))
+        self.assertEqual([record["option_type"] for record in buying._records(plan)], ["PUT"])
+
+    def test_gap_in_regenerates_a_contract_from_the_first_15_minutes(self) -> None:
+        plan = self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))
+        day = date(2026, 12, 10)
+        current = datetime(2026, 12, 10, 9, 32, tzinfo=app.IST)
+        # Original CALL ran above its entry ceiling (235) before 09:30; NIFTY's window is 26,300-26,360.
+        original = _buy_candles(day, [(200, 240, 199, 230)] * 15)
+        nifty = _buy_candles(day, [(26300, 26360, 26300, 26340)] * 15)
+        replacement = _buy_candles(day, [(150, 160, 149, 155)] * 15)
+        chain = {
+            f"{strike:.6f}": {"ce": {"security_id": 5000 + int(strike), "last_price": 160.0, "oi": 90000}}
+            for strike in range(26300, 26700, 50)
+        }
+        history = {date(2026, 12, 8): {"high": 190.0, "low": 90.0}, date(2026, 12, 9): {"high": 150.0, "low": 80.0}}
+        with (
+            patch.object(buying, "_day_candles", side_effect=lambda p, a, sid, *_: original if sid == "111" else replacement),
+            patch.object(buying, "_index_candles", return_value=nifty),
+            patch.object(app, "_option_chain", return_value=chain),
+            patch.object(app, "_dhan_daily_candles", return_value=history),
+            patch.object(buying.time, "sleep"),
+        ):
+            status, result, error = buying.compute_gap(self.db_path, MagicMock(), plan, "CALL", day, current)
+            # NIFTY 26,360 + 0.15% = 26,399.5 -> rounded up to 26,400.
+            self.assertEqual((status, error), ("triggered", ""))
+            leg = result["leg"]
+            self.assertEqual((leg["strike"], leg["security_id"], leg["gap_generated"]), (26400.0, "31400", True))
+            # Entry = 15-minute high 160 + 10%; TSL = its own 2DLL 80 - 10%; stop = max(MSL, TSL).
+            self.assertEqual(leg["levels"]["entry"], 176.0)
+            self.assertEqual(leg["levels"]["trailing_stop"], 72.0)
+            self.assertEqual(leg["levels"]["stop_loss"], max(leg["levels"]["main_stop"], 72.0))
+            self.assertEqual(result["gap_market"]["nifty_high_15m"], 26360)
+
+            quiet = _buy_candles(day, [(200, 201, 199, 200)] * 15)
+            with patch.object(buying, "_day_candles", return_value=quiet):
+                self.assertEqual(buying.compute_gap(self.db_path, MagicMock(), plan, "CALL", day, current)[0], "not_triggered")
+            with patch.object(buying, "_day_candles", return_value=quiet[:5]):
+                self.assertEqual(buying.compute_gap(self.db_path, MagicMock(), plan, "CALL", day, current)[0], "pending")
+
+        # The triggered scenario replaces the side in the effective plan; an unavailable one disables it.
+        triggered = {"CALL": {"status": "triggered", "result": result, "error": ""}}
+        effective = buying.effective_plan(plan, triggered)
+        self.assertTrue(effective["legs"]["CALL"]["gap_generated"])
+        self.assertTrue(buying._records(effective)[0]["gap_generated"])
+        disabled = buying.effective_plan(plan, {"CALL": {
+            "status": "unavailable", "result": {"triggered": True, "message": "No contract."}, "error": ""}})
+        self.assertEqual((disabled["legs"]["CALL"]["levels"], disabled["legs"]["CALL"]["note"]), (None, "No contract."))
+        self.assertEqual(plan["legs"]["CALL"]["levels"]["entry"], 234.08)
+
+    def test_market_tick_saves_entries_and_reports_them(self) -> None:
+        now = datetime(2026, 12, 9, 16, 0, tzinfo=app.IST)
+        self._generate(now)
+        with patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}):
+            buying.save_session(self.db_path, "2026-12-10")
+        day = date(2026, 12, 10)
+        quiet = [(200, 201, 199, 200)] * 15
+        call_path = quiet + [(220, 236, 219, 235), (235, 380, 234, 375)]  # entry 234.08, target 374.53
+        put_path = [(170, 171, 169, 170)] * 18  # never reaches 174.68
+        candles = {"111": _buy_candles(day, call_path), "222": _buy_candles(day, put_path)}
+        after_close = datetime(2026, 12, 10, 15, 35, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value=None),
+            patch.object(app, "_dispatch_toasts") as toast,
+            patch.object(buying, "_day_candles", side_effect=lambda path, api, sid, *_: candles[sid]),
+            patch.object(buying.time, "sleep"),
+        ):
+            buying.market_tick(self.db_path, after_close)
+        with app.connect_db(self.db_path) as db:
+            rows = [dict(row) for row in db.execute("SELECT * FROM buy_entries")]
+            finalized = db.execute("SELECT finalized FROM buy_sessions").fetchone()[0]
+            alerts = [row["kind"] for row in db.execute("SELECT kind FROM alerts ORDER BY alert_id")]
+            gap = {row["option_type"]: row["status"] for row in db.execute("SELECT * FROM buy_gap_scenarios")}
+            report = buying.report_payload(db, None, None)
+            pdf, xlsx = (buying.report_export(db, None, None, "all", fmt)[0] for fmt in ("pdf", "xlsx"))
+        self.assertEqual(finalized, 1)
+        self.assertEqual(gap, {"CALL": "not_triggered", "PUT": "not_triggered"})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["option_type"], rows[0]["outcome"]), ("CALL", "target"))
+        self.assertEqual(rows[0]["exit_price"], 374.53)
+        self.assertAlmostEqual(rows[0]["pnl"], (374.53 - 234.08) * 75, places=2)
+        self.assertEqual(alerts, ["entry", "target"])
+        self.assertEqual(report["summary"]["targets"], 1)
+        self.assertEqual(report["summary"]["win_rate"], 100.0)
+        self.assertEqual(report["daily"][0]["targets"], 1)
+        self.assertTrue(pdf.startswith(b"%PDF") and xlsx.startswith(b"PK"))
+        # The replayed events are older than the alert freshness window, so nothing pops up.
+        self.assertTrue(all(call.args[1] == [] for call in toast.call_args_list))
+
+    def test_an_open_holding_is_carried_and_recalculated_when_the_next_session_is_generated(self) -> None:
+        self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))
+        with patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}):
+            buying.save_session(self.db_path, "2026-12-10")
+        day = date(2026, 12, 10)
+        quiet = [(200, 201, 199, 200)] * 15
+        open_path = quiet + [(220, 236, 219, 235), (235, 240, 230, 238)]  # enters, stays open
+        candles = {"111": _buy_candles(day, open_path), "222": _buy_candles(day, quiet)}
+        evening = datetime(2026, 12, 10, 16, 0, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value=None),
+            patch.object(buying, "_day_candles", side_effect=lambda path, api, sid, *_: candles[sid]),
+            patch.object(buying, "_range_candles", return_value={}),
+            patch.object(buying.time, "sleep"),
+        ):
+            buying.market_tick(self.db_path, evening)
+            self.assertEqual(buying.recalculate_open_holdings(self.db_path, evening), 1)
+        with app.connect_db(self.db_path) as db:
+            row = dict(db.execute("SELECT * FROM buy_entries").fetchone())
+            finalized = db.execute("SELECT finalized FROM buy_sessions").fetchone()[0]
+            holdings = buying.report_payload(db, None, None)["entries"][0]
+            events = [r["action"] for r in db.execute("SELECT action FROM buy_events")]
+        self.assertEqual((row["outcome"], finalized), ("open", 0))
+        # Next session's stop: max(93.63, MSL, 90% of the lower of the last two sessions' lows 74 / 199).
+        self.assertEqual(row["active_stop"], 93.63)
+        self.assertEqual((holdings["stop"], holdings["planned_stop"]), (93.63, 93.63))
+        self.assertIn("holdings_recalculated", events)
+
+    def test_calculation_rules_are_fixed_and_only_the_times_are_editable(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            saved = buying.update_settings(db, {"entry_start_time": "09:45", "gap_regeneration_time": "09:40"})
+            self.assertEqual((saved["entry_start_time"], saved["gap_regeneration_time"]), ("09:45", "09:40"))
+            self.assertEqual((saved["min_open_interest"], saved["current_gap_pct"], saved["next_gap_pct"]), (32500, 10, 7))
+            for bad in ({"next_entry_pct": 8}, {"buffer_pct": 0.2}, {"min_open_interest": 1},
+                        {"gap_regeneration_time": "09:15"}, {"gap_regeneration_time": "15:30"}):
+                with self.assertRaises(app.RequestError):
+                    buying.update_settings(db, bad)
+            self.assertEqual(buying.read_settings(db)["next_entry_pct"], 7)
+            self.assertEqual(app._read_strategy_settings(db)["entry_start_time"], "09:30")
 
 
 if __name__ == "__main__":

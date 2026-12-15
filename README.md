@@ -1,9 +1,52 @@
 # Kryllix Trade
 
-A local options-planning workspace based on `req\option sell.xlsx`. It uses
+A local options-planning workspace based on `req\option sell.xlsx` (option selling)
+and `req\option-buying.xlsx` (option buying). It uses
 Python's standard library for the web server and SQLite storage; PyInstaller is
 used only when creating the Windows executable. It runs on Windows (installer
 or portable) and on macOS/Linux (portable zip, Python 3.10+).
+
+## NIFTY 2-Day Premium BUY
+
+A second strategy in the sidebar, with the same nine pages as the selling strategy
+(Session history, Overview, Market & Holdings, Market Data, Option chain,
+Backtest / Live Test, Market Report, Strategy rules, Docs). Its code is in
+`buying.py` and `static\buying.js`; it shares Dhan access, the holiday calendar,
+the market-data cache, the alert bell and the license with the selling strategy and
+keeps its own sessions, entries, backtests and settings (tables `buy_*`, settings
+under the strategy id `nifty-two-day-premium-buying`). It never places orders.
+
+- **Rules** (from the workbook, read-only in the app): CALL BUY = 2DHH + 0.15% rounded up to 50; PUT BUY =
+  2DLL − 0.15% rounded down to 50. Mon/Tue sessions use the next week's Tuesday
+  expiry, Wed–Fri the current week's. On that contract's own two-day premium range:
+  entry = premium 2DHH + 10% (7% Mon/Tue), target = entry + 60% (45%), MSL = entry
+  − 60% (45%), TSL = premium 2DLL − 10% (7%), stop loss = the higher of MSL and
+  TSL. A side is generated only when its strike's open interest is at least 32,500.
+  Strategy rules use the same terminology as selling (entry, target, main stop,
+  trailing stop and holdings gap rules), with separate Current Week and Next Week
+  values and buying-specific increase/reduction directions.
+- **Sessions** are generated after the cutoff (default 15:45) for the next trading
+  day, previewed in Overview and saved manually or automatically.
+- **Entries and holdings** are a buy order resting from the entry start time (default
+  09:30) that fills at the entry level when price rises through it; one entry per side
+  per session. An open holding is carried until target, stop loss or expiry (*Expired*).
+  When the next session is generated, each open holding's TSL is recalculated from its
+  latest two sessions' lowest low and the stop becomes max(stop, MSL, TSL). On a later
+  session, an open at or above the target exits at the open (*Market exit*); an open
+  below the stop, or a 09:15–09:30 low that reaches it, sets the stop to window low
+  × (1 − 10% / 7%) from 09:30. Stops are never executed before 09:30.
+- **Gap in entry** (default 09:31, editable): if the original contract's 09:15–09:30
+  high is above ceil(entry), the side is regenerated from NIFTY's 15-minute high/low
+  (same expiry week), with entry = the new contract's 15-minute high + the entry %
+  and TSL from its own 2DLL. It can only fill from 09:30. The open-interest filter is
+  not applied to gap regeneration yet (`GAP_REQUIRES_OPEN_INTEREST` in `buying.py`).
+  Entries, gap checks and desktop alerts are processed about once a minute while the
+  app runs; Backtest needs complete 1-minute candles for the entry session.
+- **Docs and mock scenarios.** The buying Docs menu contains worked examples and
+  data caveats. `req\optionbuying\index.html` is an offline illustrated guide
+  using synthetic fixtures. The isolated mock server reads `buying-mockdata.json`
+  for buying screens; its buying endpoints are read-only and its chart candles are
+  illustrative, not complete replay history.
 
 ## Dashboard, alerts and trade rules
 
@@ -148,7 +191,7 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   **Sync from Dhan**
   rebuilds entries from up to 180 days of 1-minute history. The table is part of
   the database backup.
-- **Docs.** The final item under **NIFTY 2-Day Premium** explains the current
+- **Docs.** The final item under **NIFTY 2-Day Premium SELL** explains the current
   session, reference-level, option-selection, entry/exit, TSL, gap-handling and
   P&L calculations in detail. It includes parameter defaults, worked examples,
   data sources, where to verify each value in the app, and a map to the
@@ -264,7 +307,7 @@ data → Appearance**). Auto follows the Windows theme; the choice is remembered
 in the browser.
 
 The app opens on the **Dashboard**, which lists every strategy with its latest
-potential Put-sell and Call-sell setups. While the license is being checked a
+potential PUT SELL and CALL SELL setups. While the license is being checked a
 loading screen is shown, then the Dashboard (or Settings if the license is not
 active). Add future strategies to the `STRATEGIES` list at the top of
 `static\app.js` to show them in the sidebar and on the Dashboard.
@@ -282,7 +325,7 @@ created during the current app run. Open a row to review it in Overview.
 **Export PDF** opens the browser's print dialog and is available for both
 previews and saved sessions.
 
-Selecting **NIFTY 2-Day Premium** opens its session history. Open a row to load
+Selecting **NIFTY 2-Day Premium SELL** opens its session history. Open a row to load
 that session in Overview. Deleting a saved session requires confirmation and
 removes its saved option quotes; shared market candles and completed backtest
 results are retained. The Overview date label shows both the selected session
@@ -353,7 +396,7 @@ tokens, and license keys.
 
 ## Backtest and live paper test
 
-Open **Backtest / Live Test** under **Strategies → NIFTY 2-Day Premium**. The
+Open **Backtest / Live Test** under **Strategies → NIFTY 2-Day Premium SELL**. The
 backtest uses saved sessions before today, plus today's saved session after
 3:30 PM IST, and their exact saved option
 contracts, then requests Dhan 1-minute OHLC candles (in request windows of up

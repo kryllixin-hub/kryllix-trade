@@ -38,8 +38,8 @@ const SHORT_DATE = { day: "2-digit", month: "short" };
 const STRATEGIES = [
   {
     id: "nifty-two-day-premium",
-    name: "NIFTY 2-Day Premium",
-    icon: "N",
+    name: "NIFTY 2-Day Premium SELL",
+    icon: "S",
     tagline: "Weekly option selling",
     description: "Sells weekly NIFTY puts and calls from the two-day high and low, filtered by premium and open interest.",
     views: [
@@ -52,6 +52,24 @@ const STRATEGIES = [
       ["report", "Market Report", "trend-up"],
       ["rules", "Strategy rules", "sliders"],
       ["docs", "Docs", "info"],
+    ],
+  },
+  {
+    id: "nifty-two-day-premium-buying",
+    name: "NIFTY 2-Day Premium BUY",
+    icon: "B",
+    tagline: "Weekly option buying",
+    description: "Buys weekly NIFTY calls and puts on a breakout above the contract's own two-day premium high, with the contract week chosen by weekday.",
+    views: [
+      ["buy-sessions", "Session history", "history"],
+      ["buy-overview", "Overview", "layers"],
+      ["buy-holdings", "Market & Holdings", "chart"],
+      ["buy-market", "Market Data", "database"],
+      ["buy-chain", "Option chain", "grid"],
+      ["buy-backtest", "Backtest / Live Test", "flask"],
+      ["buy-report", "Market Report", "trend-up"],
+      ["buy-rules", "Strategy rules", "sliders"],
+      ["buy-docs", "Docs", "info"],
     ],
   },
 ];
@@ -109,7 +127,8 @@ function sessionDateContext() {
     next.setDate(next.getDate() + 1);
   } while (next.getDay() === 0 || next.getDay() === 6 || holidays.has(isoDate(next)));
   const sessions = new Set(
-    (state.dashboard?.session_history || []).map((session) => session.session_date),
+    (isBuyingView() ? buy.dashboard?.session_history : state.dashboard?.session_history)
+      ?.map((session) => session.session_date) || [],
   );
   return { today, next: isoDate(next), holidays, sessions };
 }
@@ -263,12 +282,12 @@ function strategyForView(view) {
 function renderNavigation() {
   document.querySelector("#strategy-nav").innerHTML = STRATEGIES.map((strategy) => `
     <div class="nav-group" data-strategy="${h(strategy.id)}">
-      <button class="strategy-card" type="button" data-strategy-toggle="${h(strategy.id)}" aria-expanded="true">
+      <button class="strategy-card" type="button" data-strategy-toggle="${h(strategy.id)}" aria-expanded="false">
         <span class="strategy-icon">${h(strategy.icon)}</span>
         <span><strong>${h(strategy.name)}</strong><small>${h(strategy.tagline)}</small></span>
         ${icon("chevron", "strategy-arrow")}
       </button>
-      <div class="strategy-subnav" aria-label="${h(strategy.name)} pages">
+      <div class="strategy-subnav" aria-label="${h(strategy.name)} pages" hidden>
         ${strategy.views.map(([view, label, glyph]) =>
           `<button class="nav-subitem" data-view="${h(view)}" type="button">${icon(glyph)}${h(label)}</button>`).join("")}
       </div>
@@ -301,8 +320,15 @@ function navigate(view) {
     group.querySelector("[data-strategy-toggle]").setAttribute("aria-expanded", "true");
     group.querySelector(".strategy-subnav").hidden = false;
   }
-  document.querySelectorAll(".nav-group").forEach((group) =>
-    group.classList.toggle("current", group.dataset.strategy === owner?.id));
+  // Only the open strategy's pages stay expanded, so the sidebar stays short.
+  document.querySelectorAll(".nav-group").forEach((group) => {
+    const isOwner = group.dataset.strategy === owner?.id;
+    group.classList.toggle("current", isOwner);
+    if (owner && !isOwner) {
+      group.querySelector("[data-strategy-toggle]").setAttribute("aria-expanded", "false");
+      group.querySelector(".strategy-subnav").hidden = true;
+    }
+  });
   updateBreadcrumb(view);
   document.body.classList.remove("nav-open");
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -310,6 +336,10 @@ function navigate(view) {
 
 function showView(view) {
   navigate(view);
+  if (isBuyingView(view)) {
+    buyingShowView(view);
+    return;
+  }
   if (view === "dashboard") {
     refreshAutomation().catch(() => {});
     refreshHome().catch((error) => notify(error.message, "error"));
@@ -589,6 +619,7 @@ async function refreshHome() {
   const date = state.automation?.preferred_session_date || todayString();
   state.home = await request(`/api/dashboard?date=${encodeURIComponent(date)}`);
   state.liveTest = await request("/api/live-test").catch(() => state.liveTest);
+  await refreshBuyingHome();
   renderHome();
 }
 
@@ -1711,6 +1742,7 @@ async function initializeApp() {
       await refreshDashboard();
       state.home = state.dashboard;
       state.liveTest = await request("/api/live-test").catch(() => null);
+      await refreshBuyingHome();
       renderHome();
       // The tray menu opens pages with a #view link.
       const linked = window.location.hash.slice(1);
@@ -1779,7 +1811,7 @@ function strategyCardMarkup(strategy, data, status) {
     ? `Session ${dateLabel(session?.session_date || data.as_of)}${session?.data_as_of ? ` · Data through ${dateLabel(session.data_as_of)}` : ""}`
     : "Loading latest data…";
   const refs = market
-    ? [["2-day high", market.highest_high], ["2-day low", market.lowest_low], ["Put sell strike", market.put_base], ["Call sell strike", market.call_base]]
+    ? [["2-day high", market.highest_high], ["2-day low", market.lowest_low], ["PUT SELL strike", market.put_base], ["CALL SELL strike", market.call_base]]
       .map(([label, value]) => `<div><span>${h(label)}</span><strong>${amount(value)}</strong></div>`).join("")
     : "";
   const gapRefs = data?.gap_market
@@ -1821,7 +1853,9 @@ function renderHome() {
   setHtml("#dashboard-status", renderHomeStatus());
   setHtml(
     "#dashboard-strategies",
-    STRATEGIES.map((strategy) => strategyCardMarkup(strategy, state.home, status)).join(""),
+    STRATEGIES.map((strategy) => strategy.id === BUYING_ID
+      ? buyingCardMarkup(strategy, state.buyingHome, status)
+      : strategyCardMarkup(strategy, state.home, status)).join(""),
   );
 }
 
@@ -1898,7 +1932,7 @@ function renderSessionHistory(sessions) {
 
 function setupMarkup(optionType, recommendation, data) {
   const isPut = optionType === "PUT";
-  const label = isPut ? "Put sell" : "Call sell";
+  const label = isPut ? "PUT SELL" : "CALL SELL";
   const badge = isPut ? "P" : "C";
   const side = isPut ? "put" : "call";
   const settings = data.settings;
@@ -2349,7 +2383,8 @@ document.querySelector("#session-calendar-days").addEventListener("click", async
   setSessionDate(day.dataset.sessionDate);
   toggleSessionCalendar(false);
   try {
-    await refreshDashboard();
+    if (isBuyingView()) await refreshBuyingDashboard();
+    else await refreshDashboard();
   } catch (error) {
     setSessionDate(previous);
     notify(error.message, "error");
@@ -2363,7 +2398,8 @@ document.addEventListener("click", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") toggleSessionCalendar(false);
 });
-document.querySelector("#refresh-button").addEventListener("click", () => refreshDashboard().catch((error) => notify(error.message, "error")));
+document.querySelector("#refresh-button").addEventListener("click", () =>
+  (isBuyingView() ? refreshBuyingDashboard() : refreshDashboard()).catch((error) => notify(error.message, "error")));
 document.querySelector("#export-pdf").addEventListener("click", () => window.print());
 document.querySelector("#session-history").addEventListener("click", async (event) => {
   const deleteButton = event.target.closest("[data-session-delete]");

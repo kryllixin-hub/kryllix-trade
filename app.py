@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
+import buying
+
 
 APP_NAME = "Kryllix Trade"
 HOLIDAY_CALENDAR_PAGE = "https://www.nseindia.com/resources/exchange-communication-holidays"
@@ -62,7 +64,7 @@ IST = timezone(timedelta(hours=5, minutes=30), "IST")
 SESSION_MORNING_CUTOFF = datetime_time(9, 15)
 SESSION_RETRY_MINUTES = 1
 STRATEGY_ID = "nifty-two-day-premium"
-STRATEGY_NAME = "NIFTY 2-Day Premium"
+STRATEGY_NAME = "NIFTY 2-Day Premium SELL"
 DEFAULT_SESSION_CUTOFF = "15:45"
 DEFAULT_SESSION_CUTOFF_TIME = datetime_time.fromisoformat(DEFAULT_SESSION_CUTOFF)
 DEFAULT_ENTRY_START = "09:30"
@@ -129,6 +131,7 @@ else:
 
 DB_PATH = DATA_DIR / "kryllix.sqlite3"
 RUNTIME_PATH = DATA_DIR / "runtime.json"
+buying.bind(sys.modules[__name__])
 
 
 def _read_app_version() -> str:
@@ -1014,6 +1017,7 @@ def initialize_db(path: Path = DB_PATH) -> None:
             """,
             (STRATEGY_ID, json.dumps(DEFAULT_ENTRY_START)),
         )
+        buying.initialize(db)
         db.execute("DELETE FROM holidays WHERE source = 'Workbook 2026'")
         db.execute("DELETE FROM settings WHERE key = 'seeded_workbook_holidays'")
         _repair_gap_windows_missing_open_candle(db)
@@ -6979,7 +6983,7 @@ def _build_pdf(data: dict[str, Any]) -> bytes:
         if first:
             pdf.text(left, 44, "Kryllix Trade — Market Report", 16, bold=True, rgb=ink)
             window = f"{data['from'] or 'first saved'} to {data['to'] or 'latest'}"
-            pdf.text(left, 60, f"{STRATEGY_NAME}  ·  Session dates {window}  ·  "
+            pdf.text(left, 60, f"{data.get('strategy_name', STRATEGY_NAME)}  ·  Session dates {window}  ·  "
                      f"Filter: {REPORT_OUTCOME_LABELS.get(data['outcome'], 'All')}  ·  "
                      f"Generated {datetime.now(IST):%d %b %Y %H:%M} IST", 8, rgb=muted)
             win = "—" if summary["win_rate"] is None else f"{summary['win_rate']}%"
@@ -8184,6 +8188,7 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
                WHERE status='complete' AND session_date BETWEEN ? AND ?""",
             (cutoff.isoformat(), today.isoformat()),
         ).fetchall()
+        jobs |= buying.collector_jobs(db, cutoff, today)
         current_contracts: dict[str, dict[str, Any]] = {}
         for row in sessions:
             day = date.fromisoformat(row["session_date"])
@@ -8806,6 +8811,7 @@ def _restore_database_backup(
                 SESSION_PREVIEWS.pop(key, None)
                 SESSION_LAST_ATTEMPT.pop(key, None)
                 SESSION_LAST_ERROR.pop(key, None)
+        buying.clear_previews(database_file)
         return {"ok": True, "credentials_included": False}
     except sqlite3.Error as exc:
         raise RequestError(f"Could not restore the selected database backup: {exc}") from exc
@@ -8908,6 +8914,24 @@ class AppHandler(BaseHTTPRequestHandler):
             while chunk := backup.read(64 * 1024):
                 self.wfile.write(chunk)
 
+    def _handle_buying(self, method: str, parsed: Any, body: dict[str, Any] | None = None) -> None:
+        try:
+            result = buying.route(method, parsed.path, parse_qs(parsed.query), body or {})
+            if result is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+            elif "download" in result:
+                self._send_download(*result["download"])
+            else:
+                self._send_json(HTTPStatus(result.get("status", 200)), result["json"])
+        except DhanApiError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+        except (RequestError, ValueError, TypeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+        except OSError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"External data request failed: {exc}"})
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path.rstrip("/") == DHAN_CALLBACK_PATH.rstrip("/"):
@@ -8953,6 +8977,9 @@ class AppHandler(BaseHTTPRequestHandler):
             )
             return
         if not self._require_active_license():
+            return
+        if parsed.path.startswith("/api/buying/"):
+            self._handle_buying("GET", parsed)
             return
         if parsed.path == "/api/backtest":
             run_ids = parse_qs(parsed.query).get("run_id", [])
@@ -9237,6 +9264,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, result)
                 return
             payload = _json_body(self)
+            if path.startswith("/api/buying/"):
+                self._handle_buying("POST", urlparse(self.path), payload)
+                return
             if path == "/api/backtest":
                 start = _parse_iso_date(payload.get("from_date"), "Start date")
                 end = _parse_iso_date(payload.get("to_date"), "End date")
@@ -9435,6 +9465,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 )
             return
         if not self._require_active_license():
+            return
+        if path.startswith("/api/buying/"):
+            self._handle_buying("DELETE", urlparse(self.path))
             return
         session_match = re.fullmatch(r"/api/sessions/(\d{4}-\d{2}-\d{2})", path)
         if session_match:
@@ -10330,6 +10363,12 @@ def main() -> int:
         target=_gap_scheduler,
         args=(stop_scheduler,),
         name="gap-check-scheduler",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=buying.scheduler,
+        args=(stop_scheduler,),
+        name="buying-scheduler",
         daemon=True,
     ).start()
     holiday_scheduler.start()

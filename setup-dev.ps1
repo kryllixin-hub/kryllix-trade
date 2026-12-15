@@ -22,8 +22,8 @@ function Find-InnoSetup {
 
 # Project files that the app and the release scripts rely on; a partial copy fails confusingly later.
 $Required = @(
-    "app.py", "version.txt", "make-portable.py", "build.ps1", "bundle.ps1", "installer.iss",
-    "static\index.html", "static\app.js", "static\app.css", "static\theme.js", "static\trading-chart.js",
+    "app.py", "buying.py", "version.txt", "make-portable.py", "build.ps1", "bundle.ps1", "installer.iss",
+    "static\index.html", "static\app.js", "static\buying.js", "static\app.css", "static\theme.js", "static\trading-chart.js",
     "static\vendor\lightweight-charts.js",
     "portable\run.sh", "portable\run.command", "portable\run.bat", "portable\README-PORTABLE.txt"
 )

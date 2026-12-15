@@ -1,0 +1,50 @@
+{
+  "dashboard": {
+    "strategy": {"id":"nifty-two-day-premium-buying","name":"NIFTY 2-Day Premium BUY"},
+    "as_of":"2026-12-10", "session_status":"complete", "calendar":{"is_trading_day":true,"reason":""},
+    "settings":{"session_cutoff_time":"15:45","entry_start_time":"09:30","gap_regeneration_time":"09:31","auto_generate_session":true,"auto_save_session":true,"buffer_pct":0.15,"strike_step":50,"min_open_interest":32500,"current_entry_pct":10,"current_target_pct":60,"current_msl_pct":60,"current_tsl_pct":10,"current_gap_pct":10,"next_entry_pct":7,"next_target_pct":45,"next_msl_pct":45,"next_tsl_pct":7,"next_gap_pct":7},
+    "schedule":{"next_session_date":"2026-12-10","data_as_of":"2026-12-09","cutoff":"15:45","contract_week":"current","weekday":"Thursday","generating":false,"last_error":""},
+    "session_history":[{"session_date":"2026-12-10","data_as_of":"2026-12-09","status":"saved"}],
+    "reference_history":[{"session_date":"2026-12-10","status":"saved","high":26142.05,"low":25840.2,"call_strike":26200,"put_strike":25800,"expiry":"2026-12-15","contract_week_label":"Current Week"}],
+    "holidays":[],
+    "session":{
+      "session_date":"2026-12-10","data_as_of":"2026-12-09","created_at":"2026-12-09T15:45:00+05:30","weekday":"Thursday","contract_week":"current","contract_week_label":"Current Week","expiry":"2026-12-15","expiries":["2026-12-15","2026-12-22","2026-12-29"],"buffer_pct":0.15,"strike_step":50,
+      "reference":{"high":26142.05,"low":25840.2,"bars":[{"date":"2026-12-08","high":26041.85,"low":25840.2},{"date":"2026-12-09","high":26142.05,"low":25873.25}]},
+      "buffered":{"CALL":26181.263075,"PUT":25801.4397},"strikes":{"CALL":26200,"PUT":25800},
+      "rules":{"entry_pct":10,"target_pct":60,"msl_pct":60,"tsl_pct":10,"gap_pct":10},
+      "legs":{
+        "CALL":{"option_type":"CALL","strike":26200,"expiry":"2026-12-15","label":"NIFTY 15 DEC 26200 CE","security_id":"mock-call","open_interest":45000,"high_2d":212.8,"low_2d":74,"status":"ready","levels":{"entry":234.08,"target":374.53,"main_stop":93.63,"trailing_stop":66.6,"stop_loss":93.63}},
+        "PUT":{"option_type":"PUT","strike":25800,"expiry":"2026-12-15","label":"NIFTY 15 DEC 25800 PE","security_id":"mock-put","open_interest":40000,"high_2d":200,"low_2d":100,"status":"ready","levels":{"entry":220,"target":352,"main_stop":88,"trailing_stop":90,"stop_loss":90}}
+      }
+    },
+    "gap":{
+      "CALL":{"status":"triggered","error":"","result":{"triggered":true,"entry_ceiling":235,"window":{"high":236,"low":180},"message":"Original high exceeded 235; regenerated CALL.","gap_market":{"nifty_high_15m":26200,"nifty_low_15m":25800,"CALL":26250,"PUT":25750},"leg":{"option_type":"CALL","strike":26250,"expiry":"2026-12-15","label":"NIFTY 15 DEC 26250 CE","security_id":"mock-gap-call","open_interest":34000,"high_15m":240,"low_15m":185,"high_2d":220,"low_2d":80,"levels":{"entry":264,"target":422.4,"main_stop":105.6,"trailing_stop":72,"stop_loss":105.6}}}},
+      "PUT":{"status":"not_triggered","error":"","result":{"triggered":false,"entry_ceiling":220,"window":{"high":220,"low":170},"message":"High equals the ceiling; the normal PUT setup stays active."}}
+    }
+  },
+  "holdings":{
+    "today":"2026-12-10","market_open":false,"generated_at":"2026-12-10T15:30:00+05:30","has_session":true,
+    "summary":{"open":1,"open_pnl":1500,"taken_today":1,"closed":1,"targets":0,"stop_losses":1,"expired":0,"realized_pnl":-10425,"total_pnl":9600,"total_points":128},
+    "holdings":[
+      {"session_date":"2026-12-10","option_type":"CALL","expiry":"2026-12-15","strike":26250,"lot_size":75,"entry_price":264,"entry_time":"2026-12-10T10:00:00+05:30","target":422.4,"stop":105.6,"planned_stop":105.6,"main_stop":105.6,"trailing_stop":72,"outcome":"open","exit_time":null,"exit_price":null,"last_price":284,"pnl_points":20,"pnl":1500,"stop_adjusted":false,"market_exit":false,"gap_generated":true},
+      {"session_date":"2026-12-09","option_type":"PUT","expiry":"2026-12-15","strike":25800,"lot_size":75,"entry_price":220,"entry_time":"2026-12-09T10:00:00+05:30","target":352,"stop":81,"planned_stop":100,"main_stop":88,"trailing_stop":117,"outcome":"stop_loss","exit_time":"2026-12-10T10:10:00+05:30","exit_price":81,"last_price":81,"pnl_points":-139,"pnl":-10425,"stop_adjusted":true,"stop_adjustments":[{"date":"2026-12-10","open":95,"window_low":90,"previous_stop":117,"stop":81,"reason":"gap_down"}],"market_exit":false,"gap_generated":false},
+      {"session_date":"2026-12-08","option_type":"CALL","expiry":"2026-12-15","strike":26100,"lot_size":75,"entry_price":200,"entry_time":"2026-12-08T10:00:00+05:30","target":290,"stop":110,"planned_stop":110,"main_stop":110,"trailing_stop":100,"outcome":"target","exit_time":"2026-12-09T09:15:00+05:30","exit_price":310,"last_price":310,"pnl_points":110,"pnl":8250,"stop_adjusted":false,"market_exit":true,"gap_generated":false},
+      {"session_date":"2026-12-07","option_type":"PUT","expiry":"2026-12-15","strike":25700,"lot_size":75,"entry_price":200,"entry_time":"2026-12-07T10:00:00+05:30","target":290,"stop":110,"planned_stop":110,"main_stop":110,"trailing_stop":100,"outcome":"target","exit_time":"2026-12-07T13:00:00+05:30","exit_price":290,"last_price":290,"pnl_points":90,"pnl":6750,"stop_adjusted":false,"market_exit":false,"gap_generated":false},
+      {"session_date":"2026-12-04","option_type":"CALL","expiry":"2026-12-08","strike":26000,"lot_size":75,"entry_price":200,"entry_time":"2026-12-04T10:00:00+05:30","target":320,"stop":80,"planned_stop":80,"main_stop":80,"trailing_stop":72,"outcome":"expired","exit_time":"2026-12-08T15:29:00+05:30","exit_price":247,"last_price":247,"pnl_points":47,"pnl":3525,"stop_adjusted":false,"market_exit":false,"gap_generated":false}
+    ]
+  },
+  "live":{
+    "has_session":true,"today":"2026-12-10","session_date":"2026-12-10","generated_at":"2026-12-10T15:30:00+05:30","market_open":false,"warnings":[],"contract_week_label":"Current Week","entry_start_time":"09:30",
+    "legs":[
+      {"option_type":"CALL","action":"BUY","strike":26250,"expiry":"2026-12-15","label":"NIFTY 15 DEC 26250 CE","entry":264,"target":422.4,"stop":105.6,"planned_stop":105.6,"main_stop":105.6,"trailing_stop":72,"status":"open","gap_generated":true,"last_price":284,"pnl_points":20,"pnl":1500,"entry_count":1,"entries":[{"sequence":1,"status":"open","entry_time":"2026-12-10T10:00:00+05:30","entry_price":264,"exit_time":null,"exit_price":null,"pnl_points":20,"pnl":1500}]},
+      {"option_type":"PUT","action":"BUY","strike":25800,"expiry":"2026-12-15","label":"NIFTY 15 DEC 25800 PE","entry":220,"target":352,"stop":90,"planned_stop":90,"main_stop":88,"trailing_stop":90,"status":"not_entered","last_price":200,"pnl_points":0,"pnl":0,"entry_count":0,"entries":[]}
+    ],
+    "candles":{
+      "CALL":[{"time":"2026-12-10T09:30:00+05:30","open":235,"high":245,"low":230,"close":240},{"time":"2026-12-10T09:45:00+05:30","open":240,"high":255,"low":238,"close":250},{"time":"2026-12-10T10:00:00+05:30","open":250,"high":270,"low":248,"close":267},{"time":"2026-12-10T10:15:00+05:30","open":267,"high":290,"low":260,"close":284}],
+      "PUT":[{"time":"2026-12-10T09:30:00+05:30","open":190,"high":205,"low":185,"close":200},{"time":"2026-12-10T09:45:00+05:30","open":200,"high":215,"low":195,"close":210},{"time":"2026-12-10T10:00:00+05:30","open":210,"high":219,"low":200,"close":205},{"time":"2026-12-10T10:15:00+05:30","open":205,"high":212,"low":195,"close":200}]
+    },
+    "pnl_series":[]
+  },
+  "events":{"events":[{"action":"holdings_recalculated","session_date":"2026-12-10","outcome":"success","trigger":"automatic","message":"Synthetic example: daily TSL raised the prior stop to 117.","created_at":"2026-12-09T15:45:00+05:30"}],"gap_history":[{"session_date":"2026-12-10","option_type":"CALL","status":"triggered","updated_at":"2026-12-10T09:31:00+05:30","message":"High 236 exceeded ceiling 235; CALL regenerated."},{"session_date":"2026-12-10","option_type":"PUT","status":"not_triggered","updated_at":"2026-12-10T09:31:00+05:30","message":"High 220 equalled ceiling 220; normal PUT remains active."}]},
+  "backtest_availability":{"sessions":1,"first_date":"2026-12-10","last_date":"2026-12-10","latest_run_id":null}
+}
