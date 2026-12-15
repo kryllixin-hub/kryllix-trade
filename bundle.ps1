@@ -1,10 +1,16 @@
 param(
     # Release version such as 1.2.0 (or 1.2.0.3). Omit it to reuse the version in version.txt.
-    [string]$Version
+    [string]$Version,
+    # Stop with an error instead of a warning when no code-signing certificate is set.
+    [switch]$RequireSigning
 )
 
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
+. (Join-Path $Root "sign.ps1")
+if ($RequireSigning -and -not (Test-SigningConfigured)) {
+    throw "No code-signing certificate is configured (see SIGNING.md). Set one, or run without -RequireSigning for a test build."
+}
 
 if ($Version) {
     & (Join-Path $Root "build.ps1") -Version $Version
@@ -50,7 +56,16 @@ foreach ($Legacy in "KryllixTrade-Setup.exe", "KryllixTrade-Setup.zip") {
 
 Push-Location $Root
 try {
-    & $IsccPath "/Qp" "/DAppVersion=$AppVersion" "/DAppVersionInfo=$VersionInfo" (Join-Path $Root "installer.iss")
+    $IsccArguments = @("/Qp", "/DAppVersion=$AppVersion", "/DAppVersionInfo=$VersionInfo")
+    if ($env:KRYLLIX_PUBLISHER) { $IsccArguments += "/DAppPublisherName=$env:KRYLLIX_PUBLISHER" }
+    $InnoSign = Get-InnoSignCommand
+    if ($InnoSign) {
+        # Inno Setup signs the installer and its uninstaller with this command.
+        $IsccArguments += @("/DSignBuild", "/Skryllixsign=$InnoSign")
+    } else {
+        Write-UnsignedWarning "The installer"
+    }
+    & $IsccPath @IsccArguments (Join-Path $Root "installer.iss")
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup could not create the installer." }
     $Portable = & $Python (Join-Path $Root "make-portable.py") --version $AppVersion --out $Dist
     if ($LASTEXITCODE -ne 0) { throw "The portable zip could not be created." }
@@ -61,3 +76,7 @@ Write-Host ""
 Write-Host "Version $AppVersion artifacts in ${Dist}:"
 Write-Host "  Installer (Windows): $(Join-Path $Dist "KryllixTrade-Setup-$AppVersion.exe")"
 Write-Host "  Portable (macOS / Linux / Windows, needs Python 3.10+): $Portable"
+if (-not (Test-SigningConfigured)) {
+    Write-Host ""
+    Write-UnsignedWarning "This build"
+}

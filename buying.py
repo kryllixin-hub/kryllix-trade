@@ -148,7 +148,7 @@ def initialize(db: sqlite3.Connection) -> None:
         # Entries were intraday-only before holdings were carried; they are rebuilt from saved sessions.
         db.execute("DROP TABLE buy_entries")
         db.execute("UPDATE buy_sessions SET finalized = 0")
-    db.executescript(SCHEMA)
+    core._run_script(db, SCHEMA)  # stays inside initialize_db's single transaction
     for key, value in (
         ("session_cutoff_time", DEFAULT_CUTOFF),
         ("entry_start_time", DEFAULT_ENTRY_START),
@@ -589,10 +589,12 @@ def get_preview(path: Path, session_date: str) -> dict[str, Any] | None:
         return json.loads(json.dumps(preview)) if preview else None
 
 
-def _underlying_bars(api: Any, underlying_id: int, as_of: date) -> list[dict[str, Any]]:
+def _underlying_bars(
+    api: Any, underlying_id: int, as_of: date, path: Path | None = None,
+) -> list[dict[str, Any]]:
     candles = core._dhan_daily_candles(
         api, security_id=underlying_id, segment="IDX_I", instrument="INDEX",
-        start=as_of - timedelta(days=10), end=as_of,
+        start=as_of - timedelta(days=10), end=as_of, path=path,
     )
     if as_of not in candles:
         try:
@@ -622,11 +624,13 @@ def _underlying_bars(api: Any, underlying_id: int, as_of: date) -> list[dict[str
     ]
 
 
-def _premium_bars(api: Any, security_id: str, sessions: list[date]) -> list[dict[str, Any]]:
+def _premium_bars(
+    api: Any, security_id: str, sessions: list[date], path: Path | None = None,
+) -> list[dict[str, Any]]:
     """The contract's own high/low for the two reference sessions (newest first)."""
     candles = core._dhan_daily_candles(
         api, security_id=security_id, segment="NSE_FNO", instrument="OPTIDX",
-        start=min(sessions) - timedelta(days=1), end=max(sessions),
+        start=min(sessions) - timedelta(days=1), end=max(sessions), path=path,
     )
     for day in sessions:
         if day not in candles:
@@ -764,7 +768,7 @@ def _generate(path: Path, now: datetime | None) -> dict[str, Any]:
             )
     api = core.DhanApi(credentials)
     core._load_profile(api)
-    bars = _underlying_bars(api, underlying_id, as_of)
+    bars = _underlying_bars(api, underlying_id, as_of, path)
     reference_days = [date.fromisoformat(bar["date"]) for bar in bars]
     high = max(bar["high"] for bar in bars)
     low = min(bar["low"] for bar in bars)
@@ -782,7 +786,7 @@ def _generate(path: Path, now: datetime | None) -> dict[str, Any]:
         if option is not None and meets_open_interest(_quote(option)["open_interest"]):
             time.sleep(0.21)
             try:
-                premium = _premium_bars(api, str(option["security_id"]), reference_days)
+                premium = _premium_bars(api, str(option["security_id"]), reference_days, path)
             except core.DhanAuthorizationError:
                 raise
             except core.DhanApiError as exc:
@@ -1202,7 +1206,7 @@ def compute_gap(
         return "unavailable", result, ""
     reference_days = [date.fromisoformat(bar["date"]) for bar in plan["reference"]["bars"]]
     time.sleep(0.21)
-    bars = _premium_bars(api, quote["security_id"], reference_days)
+    bars = _premium_bars(api, quote["security_id"], reference_days, path)
     if len(bars) < 2:
         return "failed", result, "The regenerated contract's two-day premium low is unavailable; the check is retried."
     low_2d = min(bar["low"] for bar in bars)
@@ -1989,7 +1993,7 @@ def scheduler(stop_event: threading.Event) -> None:
     last_logged = ""
     next_market_tick = 0.0
     while not stop_event.is_set():
-        if core._background_license_active():
+        if core.strategy_enabled("buy") and core._background_license_active():
             try:
                 scheduler_tick()
                 last_logged = ""

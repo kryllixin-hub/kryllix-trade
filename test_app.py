@@ -1,6 +1,10 @@
 import base64
 import io
 import json
+import logging
+import socket
+import urllib.error
+import sqlite3
 import tempfile
 import unittest
 import os
@@ -155,6 +159,41 @@ class StrategyTests(unittest.TestCase):
             (1, 2, 1),
         )
         self.assertEqual(cache["latest_failure"]["error_message"], "HTTP 429")
+
+    def test_no_internet_is_an_offline_pause_not_a_failed_download(self) -> None:
+        offline = urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+        with patch.object(app.urllib.request, "urlopen", side_effect=offline):
+            with self.assertRaises(app.DhanOfflineError) as raised:
+                app._request_dhan_json("https://api.dhan.co/v2/charts/intraday", method="POST", payload={})
+        self.assertIn("No internet connection", str(raised.exception))
+        self.assertNotIn("getaddrinfo", str(raised.exception))
+        now = datetime(2026, 12, 4, 16, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.executemany(
+                "INSERT INTO market_cache_attempts VALUES ('NSE_FNO', 'OPTIDX', ?, ?, ?, ?)",
+                [("1", "2026-12-01", now.isoformat(), app.MARKET_OFFLINE),
+                 ("2", "2026-12-02", now.isoformat(),
+                  "Could not connect to Dhan POST /charts/intraday: [Errno 11001] getaddrinfo failed."),
+                 ("3", "2026-12-03", now.isoformat(), "HTTP 429")],
+            )
+            cache = app._automation_status(db, now)["market_cache"]
+        self.assertEqual(cache["failed_attempts"], 1)
+        self.assertEqual(cache["latest_failure"]["security_id"], "3")
+
+    def test_market_cache_scheduler_backs_off_while_offline(self) -> None:
+        waits: list[int] = []
+        stop = MagicMock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = lambda seconds: waits.append(seconds) or len(waits) >= 5
+        with (
+            patch.object(app, "_license_snapshot", return_value={"active": True}),
+            patch.object(app, "_market_cache_collect_tick",
+                         side_effect=app.DhanOfflineError(app.DHAN_OFFLINE_MESSAGE)),
+            patch.dict(app.MARKET_CACHE_STATE, {"offline": False, "last_error": ""}),
+        ):
+            app._market_cache_scheduler(stop)
+            self.assertTrue(app.MARKET_CACHE_STATE["offline"])
+        self.assertEqual(waits, [60, 120, 240, 300, 300])
 
     def test_market_cache_reuses_only_complete_exact_opening_window(self) -> None:
         day = date(2026, 12, 1)
@@ -5937,6 +5976,334 @@ class BuyingStrategyTests(unittest.TestCase):
                     buying.update_settings(db, bad)
             self.assertEqual(buying.read_settings(db)["next_entry_pct"], 7)
             self.assertEqual(app._read_strategy_settings(db)["entry_start_time"], "09:30")
+
+
+class DailyCacheTests(unittest.TestCase):
+    """Completed days are served locally so session generation and retries skip Dhan."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+        today = datetime.now(app.IST).date()
+        days = []
+        with app.connect_db(self.db_path) as db:
+            day = today - timedelta(days=1)
+            while len(days) < 2:
+                if app._calendar_status(db, day)["is_trading_day"]:
+                    days.append(day)
+                day -= timedelta(days=1)
+        self.older, self.newer = sorted(days)
+
+    def _call(self):
+        return app._dhan_daily_candles(
+            None, security_id="13", segment="IDX_I", instrument="INDEX",
+            start=self.older, end=self.newer, path=self.db_path,
+        )
+
+    def test_second_request_is_served_from_the_cache(self) -> None:
+        bars = {self.older: {"high": 110.0, "low": 90.0}, self.newer: {"high": 120.0, "low": 95.0}}
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value=dict(bars)) as fetch:
+            self.assertEqual(self._call(), bars)
+            self.assertEqual(self._call(), bars)
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_only_missing_days_are_requested(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO market_daily_cache VALUES ('IDX_I', 'INDEX', '13', ?, 110, 90, '')",
+                (self.older.isoformat(),),
+            )
+        with patch.object(app, "_fetch_dhan_daily_candles",
+                          return_value={self.newer: {"high": 120.0, "low": 95.0}}) as fetch:
+            result = self._call()
+        self.assertEqual(fetch.call_args.kwargs["start"], self.newer)
+        self.assertEqual(result[self.older], {"high": 110.0, "low": 90.0})
+
+    def test_complete_one_minute_sessions_replace_the_daily_request(self) -> None:
+        now = datetime.now(app.IST)
+        for day in (self.older, self.newer):
+            opening = int(datetime.combine(day, app.datetime_time(9, 15), tzinfo=app.IST).timestamp())
+            candles = [
+                {"timestamp": opening + minute * 60, "open": 100, "high": 100 + (minute == 10) * 5,
+                 "low": 100 - (minute == 20) * 7, "close": 100, "volume": 1}
+                for minute in range(375)
+            ]
+            with app.connect_db(self.db_path) as db:
+                app._store_market_candles(db, "13", "IDX_I", "INDEX", day, candles, now)
+        with patch.object(app, "_fetch_dhan_daily_candles") as fetch:
+            result = self._call()
+        fetch.assert_not_called()
+        self.assertEqual(result[self.newer], {"high": 105.0, "low": 93.0})
+
+    def test_without_a_path_dhan_is_always_asked(self) -> None:
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value={}) as fetch:
+            app._dhan_daily_candles(None, security_id="13", segment="IDX_I", instrument="INDEX",
+                                    start=self.older, end=self.newer)
+        fetch.assert_called_once()
+
+
+class StrategySwitchTests(unittest.TestCase):
+    """Strategies can be switched off in Settings; the choice persists in the database."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+
+    def test_both_strategies_are_on_by_default(self) -> None:
+        self.assertTrue(app.strategy_enabled("sell", self.db_path))
+        self.assertTrue(app.strategy_enabled("buy", self.db_path))
+
+    def test_switching_off_persists_and_one_must_stay_on(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            settings = app.update_integration_settings(db, {"buy_enabled": False})
+            self.assertFalse(settings["buy_enabled"])
+            with self.assertRaisesRegex(app.RequestError, "at least one strategy"):
+                app.update_integration_settings(db, {"sell_enabled": False})
+            with self.assertRaisesRegex(app.RequestError, "switched on or off"):
+                app.update_integration_settings(db, {"sell_enabled": "no"})
+        self.assertFalse(app.strategy_enabled("buy", self.db_path))
+        self.assertTrue(app.strategy_enabled("sell", self.db_path))
+
+    def test_collector_skips_contracts_of_a_switched_off_strategy(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            app.update_integration_settings(db, {"buy_enabled": False})
+        now = datetime.now(app.IST).replace(hour=20, minute=0)
+        with patch.object(buying, "collector_jobs", return_value=set()) as buy_jobs, \
+                patch.object(app, "_ensure_dhan_credentials", return_value=None):
+            try:
+                app._market_cache_collect_tick(self.db_path, now)
+            except app.RequestError:
+                pass  # no Dhan credentials in the test; only the job list matters
+        buy_jobs.assert_not_called()
+
+
+class DatabaseUpgradeTests(unittest.TestCase):
+    """Installing a new build over the live SELL-only release must keep every SELL row."""
+
+    FIXTURE = Path(__file__).parent / "test_fixtures" / "sell-only-v0.1.18.sql"
+    SETTINGS_TABLES = {"settings", "strategy_settings"}  # new defaults may be added
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "kryllix.sqlite3"
+        with sqlite3.connect(self.db_path, factory=app.ClosingConnection) as db:
+            db.executescript(self.FIXTURE.read_text(encoding="utf-8"))
+        self.before = self._snapshot(self.db_path)
+        self.console = patch.object(app, "_console_log").start()
+        self.addCleanup(patch.stopall)
+
+    @staticmethod
+    def _snapshot(path: Path) -> dict[str, list[tuple]]:
+        with sqlite3.connect(path, factory=app.ClosingConnection) as db:
+            tables = [row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'sqlite_sequence'"
+            )]
+            return {table: sorted(db.execute(f'SELECT * FROM "{table}"').fetchall(), key=repr)
+                    for table in tables}
+
+    def _version(self, path: Path) -> int:
+        with sqlite3.connect(path, factory=app.ClosingConnection) as db:
+            return db.execute("PRAGMA user_version").fetchone()[0]
+
+    def _backups(self) -> list[Path]:
+        return sorted((self.db_path.parent / "backups").glob("*.sqlite3"))
+
+    def test_fixture_is_a_sell_only_release_database(self) -> None:
+        self.assertEqual(self._version(self.db_path), 0)
+        self.assertFalse(any(name.startswith("buy_") for name in self.before))
+        self.assertTrue(self.before["market_entries"] and self.before["trade_sessions"])
+
+    def test_switches_survive_upgrade_and_reinstall(self) -> None:
+        """Every on/off switch the user set in 0.1.18 keeps its value after upgrading,
+        and keeps it again after a reinstall that reuses the same data folder."""
+        with sqlite3.connect(self.db_path, factory=app.ClosingConnection) as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO strategy_settings VALUES (?, ?, ?)",
+                [(app.STRATEGY_ID, "auto_save_session", "true"),
+                 (app.STRATEGY_ID, "auto_generate_session", "true"),
+                 (app.STRATEGY_ID, "session_cutoff_time", '"16:10"')],
+            )
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('desktop_alerts', 'false')")
+        for _ in range(2):  # upgrade, then a reinstall that starts the app again
+            app.initialize_db(self.db_path)
+            with app.connect_db(self.db_path) as db:
+                strategy = app._read_strategy_settings(db)
+                integration = app._read_integration_settings(db)
+            self.assertTrue(strategy["auto_save_session"])
+            self.assertTrue(strategy["auto_generate_session"])
+            self.assertEqual(strategy["session_cutoff_time"], "16:10")
+            self.assertFalse(integration["desktop_alerts"])
+        with app.connect_db(self.db_path) as db:
+            buying.update_settings(db, {"auto_save_session": True})
+        app.initialize_db(self.db_path)
+        with app.connect_db(self.db_path) as db:
+            self.assertTrue(buying.read_settings(db)["auto_save_session"])
+
+    def test_upgrade_keeps_every_sell_row_and_adds_the_buy_tables(self) -> None:
+        app.initialize_db(self.db_path)
+        after = self._snapshot(self.db_path)
+        for table, rows in self.before.items():
+            if table in self.SETTINGS_TABLES:
+                self.assertTrue(set(rows) <= set(after[table]), table)
+            else:
+                self.assertEqual(after[table], rows, table)
+        self.assertTrue({"buy_sessions", "buy_entries", "market_daily_cache"} <= set(after))
+        self.assertEqual(self._version(self.db_path), app.SCHEMA_VERSION)
+        with app.connect_db(self.db_path) as db:
+            self.assertFalse(app._read_integration_settings(db)["desktop_alerts"])  # user choice kept
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_upgrade_first_saves_a_restorable_copy(self) -> None:
+        app.initialize_db(self.db_path)
+        backups = self._backups()
+        self.assertEqual(len(backups), 1)
+        self.assertIn("before-upgrade-v0-to-v", backups[0].name)
+        self.assertEqual(self._snapshot(backups[0]), self.before)
+        self.assertEqual(self._version(backups[0]), 0)
+
+    def test_later_starts_are_idempotent_and_make_no_more_copies(self) -> None:
+        app.initialize_db(self.db_path)
+        upgraded = self._snapshot(self.db_path)
+        app.initialize_db(self.db_path)
+        app.initialize_db(self.db_path)
+        self.assertEqual(self._snapshot(self.db_path), upgraded)
+        self.assertEqual(len(self._backups()), 1)
+
+    def test_a_failed_step_rolls_everything_back(self) -> None:
+        with patch.object(buying, "initialize", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaises(sqlite3.OperationalError):
+                app.initialize_db(self.db_path)
+        self.assertEqual(self._snapshot(self.db_path), self.before)  # no buy_ tables, rows intact
+        self.assertEqual(self._version(self.db_path), 0)
+        self.assertEqual(len(self._backups()), 1)
+        self.assertIn("rolled back", self.console.call_args.args[0])
+        app.initialize_db(self.db_path)  # the next start retries and succeeds
+        self.assertEqual(self._version(self.db_path), app.SCHEMA_VERSION)
+
+    def test_a_new_install_needs_no_backup(self) -> None:
+        fresh = Path(self.temp_dir.name) / "fresh" / "kryllix.sqlite3"
+        app.initialize_db(fresh)
+        self.assertEqual(self._version(fresh), app.SCHEMA_VERSION)
+        self.assertFalse((fresh.parent / "backups").exists())
+
+    def test_only_the_newest_copies_are_kept(self) -> None:
+        folder = self.db_path.parent / "backups"
+        folder.mkdir()
+        for index in range(7):
+            (folder / f"kryllix-before-upgrade-v0-to-v1-2026010{index}-000000.sqlite3").write_bytes(b"")
+        app.initialize_db(self.db_path)
+        self.assertEqual(len(self._backups()), app.UPGRADE_BACKUPS_KEPT)
+
+
+class PerformanceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "kryllix.sqlite3"
+        app.initialize_db(self.db_path)
+
+    def test_database_uses_write_ahead_logging(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+
+    def test_market_cache_is_pruned_once_a_day(self) -> None:
+        app._MARKET_CACHE_PRUNED.pop(str(self.db_path), None)
+        with patch.object(app, "_prune_market_cache") as prune, app.connect_db(self.db_path) as db:
+            for _ in range(3):
+                app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 15))
+            app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 16))
+        self.assertEqual(prune.call_count, 2)
+
+
+class ErrorHandlingAndLogTests(unittest.TestCase):
+    """Unexpected errors are logged and answered clearly; the log folder can be opened."""
+
+    def setUp(self) -> None:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.AppHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 3)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def _post(self, path: str):
+        return urlopen(Request(f"{self.base}{path}", data=b"{}", method="POST",
+                               headers={"Content-Type": "application/json"}), timeout=5)
+
+    def test_an_unexpected_error_is_logged_and_answered_with_a_readable_message(self) -> None:
+        with patch.object(app, "_log_folder_info", side_effect=KeyError("boom")), \
+                patch.object(app, "_log_exception") as logged:
+            with self.assertRaises(HTTPError) as context:
+                urlopen(f"{self.base}/api/logs", timeout=5)
+            with context.exception:
+                self.assertEqual(context.exception.code, 500)
+                message = json.loads(context.exception.read())["error"]
+        self.assertIn("Something went wrong (KeyError)", message)
+        self.assertIn("Settings & data", message)
+        self.assertIn("/api/logs failed", logged.call_args.args[0])
+
+    def test_log_folder_details_and_open_from_this_pc(self) -> None:
+        with urlopen(f"{self.base}/api/logs", timeout=5) as response:
+            info = json.loads(response.read())
+        self.assertEqual(info["folder"], str(app.LOG_DIR))
+        self.assertTrue(info["can_open"])
+        with patch.object(app, "_open_log_folder") as opened, self._post("/api/logs/open") as response:
+            self.assertEqual(json.loads(response.read())["folder"], str(app.LOG_DIR))
+        opened.assert_called_once()
+
+    def test_license_poll_uses_the_cached_check(self) -> None:
+        with patch.object(app, "_refresh_license_status", return_value={"active": True}) as check:
+            with urlopen(f"{self.base}/api/license/status", timeout=5) as response:
+                self.assertTrue(json.loads(response.read())["active"])
+            with urlopen(f"{self.base}/api/license/status?refresh=1", timeout=5):
+                pass
+        self.assertEqual([c.kwargs["force"] for c in check.call_args_list], [False, True])
+
+    def test_other_lan_devices_cannot_open_the_folder(self) -> None:
+        with patch.object(app, "_is_this_pc", return_value=False), \
+                patch.object(app, "_open_log_folder") as opened:
+            with self.assertRaises(HTTPError) as context:
+                self._post("/api/logs/open")
+            with context.exception:
+                self.assertEqual(context.exception.code, 403)
+        opened.assert_not_called()
+        self.assertFalse(app._is_this_pc("203.0.113.9"))
+        self.assertTrue(app._is_this_pc("127.0.0.1"))
+
+    def test_a_database_that_cannot_open_stops_startup_with_a_clear_message(self) -> None:
+        with patch.object(app.sys, "argv", ["KryllixTrade.exe"]), \
+                patch.object(app, "_acquire_app_mutex", return_value=object()), \
+                patch.object(app, "_setup_logging"), \
+                patch.object(app, "_log_exception") as logged, \
+                patch.object(app, "initialize_db", side_effect=sqlite3.DatabaseError("file is not a database")), \
+                patch.object(app, "_show_fatal_error") as shown, \
+                patch.object(app, "ThreadingHTTPServer") as server:
+            self.assertEqual(app.main(), 1)
+        server.assert_not_called()
+        logged.assert_called_once()
+        self.assertIn("file is not a database", shown.call_args.args[0])
+        self.assertIn(str(app.LOG_FILE), shown.call_args.args[0])
+
+    def test_messages_and_server_errors_reach_the_log_file(self) -> None:
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        app._LOGGER.addHandler(handler)
+        previous = app._LOGGER.level
+        app._LOGGER.setLevel(logging.INFO)
+        self.addCleanup(app._LOGGER.setLevel, previous)
+        self.addCleanup(app._LOGGER.removeHandler, handler)
+        with patch.object(app.sys, "stdout", None):
+            app._console_log("Market cache: HTTP 429")
+            app._console_log("GET /x 200", level=logging.DEBUG)
+        self.assertIn("Market cache: HTTP 429", stream.getvalue())
+        self.assertNotIn("GET /x 200", stream.getvalue())
 
 
 if __name__ == "__main__":

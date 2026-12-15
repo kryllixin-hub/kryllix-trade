@@ -722,6 +722,10 @@ body { font-size: 13px; }
 
 /* Banners: hide empty ones, tighten the rest */
 .chart-warning:empty { display: none; }
+.setup-glossary { margin: -2px 0 10px; color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.log-summary { grid-template-columns: 1fr; margin-bottom: 12px; }
+.log-summary strong { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.setup-glossary b { color: var(--text); font-weight: 600; }
 .automation-banner { margin: 0 0 14px; padding: 10px 14px; }
 .calendar-warning { margin-bottom: 12px; padding: 10px 14px; }
 .chart-warning { margin-top: 10px; padding: 8px 12px; }
@@ -739,7 +743,7 @@ body { font-size: 13px; }
 .expiry-panel { margin-top: 10px; padding: 12px 14px; }
 .expiry-list { margin-top: 10px; gap: 6px; }
 .expiry-item { padding: 8px 10px; }
-.status-strip { margin-bottom: 12px; }
+.status-strip { margin-bottom: 12px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 .status-tile { padding: 10px 12px; }
 .status-tile strong { font-size: 14px; }
 .strategy-panel { padding: 16px; }

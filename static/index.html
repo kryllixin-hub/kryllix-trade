@@ -181,8 +181,6 @@
             <div class="progress-bar" id="build-progress" role="progressbar" aria-label="Fetching data from Dhan" hidden></div>
           </div>
 
-          <p class="chart-warning" id="market-cache-status" role="status"></p>
-
           <div class="section-heading">
             <div><div class="eyebrow">YOUR MARKET SNAPSHOT</div><h2>Session at a glance</h2><span class="report-status" id="report-status"></span></div>
             <span class="subtle" id="snapshot-date"></span>
@@ -727,10 +725,13 @@
           </div>
           <div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Settings sections">
             <button type="button" class="active" role="tab" data-settings-tab="license"><svg class="icon"><use href="#i-key"/></svg>License</button>
+            <button type="button" role="tab" data-settings-tab="strategies" class="licensed-only"><svg class="icon"><use href="#i-layers"/></svg>Strategies</button>
             <button type="button" role="tab" data-settings-tab="dhan"><svg class="icon"><use href="#i-link"/></svg>Dhan</button>
             <button type="button" role="tab" data-settings-tab="alerts"><svg class="icon"><use href="#i-bell"/></svg>Alerts</button>
             <button type="button" role="tab" data-settings-tab="calendar"><svg class="icon"><use href="#i-calendar"/></svg>Holiday calendar</button>
             <button type="button" role="tab" data-settings-tab="backup"><svg class="icon"><use href="#i-database"/></svg>Backup</button>
+            <button type="button" role="tab" data-settings-tab="market-data"><svg class="icon"><use href="#i-candles"/></svg>Market data</button>
+            <button type="button" role="tab" data-settings-tab="logs"><svg class="icon"><use href="#i-info"/></svg>Logs</button>
             <button type="button" role="tab" data-settings-tab="appearance"><svg class="icon"><use href="#i-sun"/></svg>Appearance</button>
           </div>
 
@@ -784,6 +785,15 @@
             <p class="integration-note" id="dhan-help">With PIN and TOTP saved, the access token is renewed automatically whenever the app is running. No order-placement endpoints are used.</p>
           </article>
 
+          <article class="panel" data-settings-panel="strategies" hidden>
+            <div class="panel-heading">
+              <div><span class="panel-icon blue"><svg class="icon"><use href="#i-layers"/></svg></span><div><h2>Strategies</h2><p>Choose which strategies you use. Your choice is kept when the app restarts.</p></div></div>
+            </div>
+            <label class="switch-row"><input type="checkbox" id="strategy-sell-toggle" data-strategy-switch="sell_enabled" checked><span class="switch"></span><span><strong>NIFTY 2-Day Premium SELL</strong><small>Weekly option selling</small></span></label>
+            <label class="switch-row"><input type="checkbox" id="strategy-buy-toggle" data-strategy-switch="buy_enabled" checked><span class="switch"></span><span><strong>NIFTY 2-Day Premium BUY</strong><small>Weekly option buying</small></span></label>
+            <p class="form-help">A switched-off strategy is hidden from the menu and Dashboard. It creates no sessions, runs no gap checks, alerts or entries, and downloads no contract data, so it makes no Dhan calls. Its saved sessions and history stay on this PC and come back when you switch it on. At least one strategy stays on. The shared NIFTY history keeps downloading for whichever strategy is on.</p>
+          </article>
+
           <article class="panel" data-settings-panel="alerts" hidden>
             <div class="panel-heading">
               <div><span class="panel-icon blue"><svg class="icon"><use href="#i-bell"/></svg></span><div><h2>Desktop alerts</h2><p>Native notifications for live trading days.</p></div></div>
@@ -834,6 +844,22 @@
               </div>
             </div>
             <p class="disclaimer">Backups exclude machine-protected Dhan credentials and access tokens.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="market-data" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-candles"/></svg></span><div><h2>Market data on this PC</h2><p>The last 3 months of NIFTY and option candles are kept here, so sessions, backtests and charts don't have to ask Dhan again.</p></div></div><span class="count-badge" id="market-data-days">—</span></div>
+            <div class="settings-summary"><div><span>Status</span><strong id="market-data-state">—</strong></div><div><span>Saved since</span><strong id="market-data-since">—</strong></div></div>
+            <p class="form-help" id="market-cache-status" role="status"></p>
+          </article>
+
+          <article class="panel" data-settings-panel="logs" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-info"/></svg></span><div><h2>App logs</h2><p>Errors and background activity are written here. Send these files when you report a problem.</p></div></div><span class="count-badge" id="log-size">—</span></div>
+            <div class="settings-summary log-summary"><div><span>Log folder</span><strong id="log-folder">—</strong></div></div>
+            <div class="license-actions">
+              <button class="primary-button" id="open-log-folder" type="button"><svg class="icon"><use href="#i-external"/></svg>Open log folder</button>
+              <button class="secondary-button" id="copy-log-path" type="button">Copy path</button>
+            </div>
+            <p class="form-help" id="log-help">The newest file is kryllix-trade.log. Older entries roll over into numbered files (up to 5 × 2 MB), so the folder never grows large. Logs never contain your Dhan PIN, TOTP secret or access token.</p>
           </article>
 
           <article class="panel" data-settings-panel="appearance" hidden>

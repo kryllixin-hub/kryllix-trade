@@ -636,6 +636,7 @@ function buyingCardMarkup(strategy, data, status) {
       ${refs ? `<div class="ref-strip">${refs}</div>` : ""}
       ${contract}
       <div class="section-label">Potential setups</div>
+      ${setupGlossary("buy")}
       ${setups}
       <footer class="strategy-actions">
         <button class="primary-button" type="button" data-view="buy-overview">Open strategy →</button>
@@ -647,6 +648,7 @@ function buyingCardMarkup(strategy, data, status) {
 }
 
 async function refreshBuyingHome() {
+  if (state.integrationSettings?.buy_enabled === false) return;
   state.buyingHome = await request("/api/buying/dashboard").catch(() => state.buyingHome || null);
 }
 
@@ -1593,11 +1595,29 @@ document.querySelector("#bz-cutoff-form").addEventListener("submit", (event) => 
   auto_generate_session: form.elements.auto_generate_session.checked,
   auto_save_session: form.elements.auto_generate_session.checked && form.elements.auto_save_session.checked,
 }), "Session settings saved."));
-document.querySelector("#bz-auto-generate").addEventListener("change", (event) => {
+// Session switches save the moment they are flipped (stored in the database).
+async function buySaveSessionSwitches() {
+  const generate = document.querySelector("#bz-auto-generate");
   const save = document.querySelector("#bz-auto-save");
-  save.disabled = !event.currentTarget.checked;
-  if (!event.currentTarget.checked) save.checked = false;
-});
+  save.disabled = !generate.checked;
+  if (!generate.checked) save.checked = false;
+  try {
+    const settings = await buyPost("/api/buying/settings", {
+      auto_generate_session: generate.checked,
+      auto_save_session: generate.checked && save.checked,
+    });
+    if (buy.dashboard) buy.dashboard.settings = settings;
+    renderBuyRules(settings);
+    notify(`Saved: BUY sessions are ${settings.auto_generate_session
+      ? (settings.auto_save_session ? "generated and saved automatically" : "generated automatically, saved on your confirmation")
+      : "generated manually"}.`);
+  } catch (error) {
+    notify(error.message, "error");
+    if (buy.dashboard?.settings) renderBuyRules(buy.dashboard.settings);
+  }
+}
+document.querySelector("#bz-auto-generate").addEventListener("change", buySaveSessionSwitches);
+document.querySelector("#bz-auto-save").addEventListener("change", buySaveSessionSwitches);
 document.querySelector("#bz-start-form").addEventListener("submit", (event) => buySaveSettings(event, (form) => ({
   entry_start_time: form.elements.entry_start_time.value,
   gap_regeneration_time: form.elements.gap_regeneration_time.value,
@@ -1607,5 +1627,5 @@ window.setInterval(() => {
   if (document.hidden || !state.license?.active || !isBuyingView()) return;
   const view = document.querySelector(".view.active")?.id;
   if (view === "view-buy-holdings" && buy.holdings?.market_open) refreshBuyingHoldings(true);
-  if (view === "view-buy-backtest" && buy.liveTab && buy.live?.market_open) refreshBuyLive().catch(() => {});
+  if (view === "view-buy-backtest" && buy.liveTab && buy.live?.market_open) refreshBuyLive().catch(quietError);
 }, 30000);

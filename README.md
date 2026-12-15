@@ -48,6 +48,42 @@ under the strategy id `nifty-two-day-premium-buying`). It never places orders.
   for buying screens; its buying endpoints are read-only and its chart candles are
   illustrative, not complete replay history.
 
+## Upgrading an existing install (database migration)
+
+Installing a new build over an existing one never touches the data folder. The
+first time the new version starts, `initialize_db()` upgrades the database:
+
+- The schema version is kept in SQLite's `PRAGMA user_version` (`SCHEMA_VERSION`
+  in `app.py`). Databases from 0.1.18 and earlier (SELL only) are version 0;
+  version 1 adds the BUY tables (`buy_*`) and `market_daily_cache`. The upgrade is
+  additive: no SELL table or column is changed or dropped.
+- Before upgrading an existing database to a newer version, the app copies it
+  with SQLite's backup API to `<data folder>\backups\kryllix-before-upgrade-v<old>-to-v<new>-<time>.sqlite3`,
+  checks the copy's integrity and keeps the newest five copies.
+- Every create, alter and repair runs in one transaction. If any step fails, all
+  of it is rolled back, the database stays exactly as the old version left it, the
+  error is logged and the app does not start on a half-upgraded database. The next
+  start tries again.
+- `DatabaseUpgradeTests` in `test_app.py` upgrade a real 0.1.18 SELL-only database
+  (`test_fixtures/sell-only-v0.1.18.sql`) and check that every row survives, that
+  a failed step leaves the database untouched, and that later starts are no-ops.
+- When a future change adds a table, column or data repair, bump `SCHEMA_VERSION`.
+
+The installer and uninstaller use the branded artwork in `assets\installer`
+(side banner and header icon at 100/150/200% scaling, and the uninstall banner).
+Uninstall keeps the data folder, including these backups, unless the user
+chooses to delete it.
+
+## Turning strategies on and off
+
+**Settings & data → Strategies** has one switch per strategy (SELL and BUY, both on
+by default; at least one must stay on). The choice is saved in the database
+(`sell_enabled` / `buy_enabled`) and survives restarts and updates. A switched-off
+strategy is hidden from the menu and Dashboard, and its background work stops:
+no session generation, gap checks, live monitor, alerts or entry processing, and
+the market-data collector skips its contracts, so it makes no Dhan requests. Its
+saved sessions and history are kept and reappear when it is switched on again.
+
 ## Dashboard, alerts and trade rules
 
 - **Desktop alerts.** Once today's session exists (saved or preview), the app
@@ -293,8 +329,20 @@ as empty is not requested again for an hour, and Holdings does not warn about
 contracts that expired before today because it lists only open or today's entries. Older completed
 backtest results are not retroactively recalculated.
 
-Only cache candles, coverage, snapshots and collection attempts older than the
-three-calendar-month boundary are pruned. Saved sessions, trades and backtest
+**Daily high/low reuse (fewer Dhan calls).** Both strategies read the two-day
+NIFTY and contract high/low through `_dhan_daily_candles(..., path=...)`. Each
+closed day is answered locally first: from `market_daily_cache` (filled the first
+time Dhan returns a closed day, or today's day after 15:35 IST), otherwise from a
+complete 375-candle day in the one-minute cache (its max/min is the day's
+high/low). Only the days still missing are requested, as one range. A session
+that is generated again, or retried after a Dhan rate limit, therefore does not
+repeat the requests it already made. The Dashboard's **Market data · 3 months**
+tile shows how many closed NIFTY trading days in the window are fully saved; the
+Overview note appears only while that history is still downloading or a download
+failed.
+
+Only cache candles, daily high/low, coverage, snapshots and collection attempts
+older than the three-calendar-month boundary are pruned. Saved sessions, trades and backtest
 results are retained. Database backups include the cache and exclude
 credentials and the license. If a backup exceeds the existing 100 MB restore
 limit, export reports an error instead of producing an unrestorable backup.
@@ -482,6 +530,12 @@ variable. Run the focused backend tests with
 `.\.venv\Scripts\python.exe -m unittest -v`.
 
 ## Release artifacts (installer and portable zip)
+
+**Code signing:** to stop the Windows "Unknown publisher" warning on other PCs, sign
+releases with a code-signing certificate. See [SIGNING.md](SIGNING.md) for which
+certificate to buy and the one-time setup; then run
+`.\bundle.ps1 -Version <version> -RequireSigning`. Without a certificate the build
+still works and warns that the files are unsigned.
 
 Install Inno Setup 6.6 or later, run `.\setup-dev.ps1`, then run `.\bundle.ps1`.
 If script execution is restricted, use the process-scoped PowerShell invocation
