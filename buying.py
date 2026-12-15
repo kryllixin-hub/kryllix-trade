@@ -600,7 +600,7 @@ def _underlying_bars(
         try:
             intraday = core._dhan_intraday_daily_candles(
                 api, security_id=underlying_id, segment="IDX_I", instrument="INDEX",
-                session_date=as_of,
+                session_date=as_of, path=path,
             )
         except core.DhanApiError as exc:
             raise core.DhanApiError(
@@ -637,7 +637,7 @@ def _premium_bars(
             time.sleep(0.21)
             intraday = core._dhan_intraday_daily_candles(
                 api, security_id=security_id, segment="NSE_FNO", instrument="OPTIDX",
-                session_date=day,
+                session_date=day, path=path,
             )
             if day in intraday:
                 candles[day] = intraday[day]
@@ -827,7 +827,11 @@ def generate_session(
         try:
             plan = _generate(path, now)
         except Exception as exc:
-            record_event(path, "session_generated", "failed", str(exc), trigger=trigger, now=now)
+            record_event(path, "session_generated", "failed", core.waiting_for_data_message(exc),
+                         trigger=trigger, now=now)
+            if core.is_dhan_no_data(exc) and not isinstance(exc, core.DhanDataNotReady):
+                core._console_log(f"BUY session data not published yet: {exc}", level=core.logging.INFO)
+                raise core.DhanDataNotReady(core.DHAN_DATA_NOT_READY_MESSAGE) from exc
             raise
         if plan.get("status") == "preview":
             with PREVIEW_LOCK:
@@ -1920,13 +1924,24 @@ def collector_jobs(db: sqlite3.Connection, cutoff: date, today: date) -> set[tup
     ).fetchall():
         plan = json.loads(row["plan_json"])
         day = date.fromisoformat(row["session_date"])
-        last = day
-        if db.execute(
-            "SELECT 1 FROM buy_entries WHERE session_date = ? AND outcome = 'open'", (row["session_date"],)
-        ).fetchone():
-            last = min(today, date.fromisoformat(plan["expiry"]))
+        # Each traded leg is followed until it closed (or, while open, until today/expiry),
+        # so holdings, reports and backtests of multi-day trades read only saved candles.
+        entries = {
+            entry["option_type"]: entry for entry in db.execute(
+                "SELECT option_type, outcome, exit_time, expiry FROM buy_entries WHERE session_date = ?",
+                (row["session_date"],),
+            )
+        }
         effective = effective_plan(plan, gap_rows(db, row["session_date"]))
         for record in _records(effective):
+            entry = entries.get(record["option_type"])
+            last = day
+            if entry is not None:
+                expiry = date.fromisoformat(str(entry["expiry"] or record["expiry"]))
+                if entry["outcome"] == "open":
+                    last = min(today, expiry)
+                elif entry["exit_time"]:
+                    last = min(today, expiry, date.fromisoformat(str(entry["exit_time"])[:10]))
             for offset in range((last - day).days + 1):
                 current_day = day + timedelta(days=offset)
                 if core._calendar_status(db, current_day)["is_trading_day"]:
@@ -1966,7 +1981,12 @@ def scheduler_tick(path: Path = None, current: datetime | None = None) -> None:
             generate_session(path, current, trigger="automatic")
         except Exception as exc:
             with PREVIEW_LOCK:
-                LAST_ERROR[key] = str(exc)[:500]
+                LAST_ERROR[key] = core.waiting_for_data_message(exc, session_date)
+                if core.is_dhan_no_data(exc):
+                    # Data not published yet: check again in a few minutes, not every minute.
+                    LAST_ATTEMPT[key] = current + timedelta(
+                        seconds=core.SESSION_WAIT_FOR_DATA_MINUTES * 60 - RETRY_SECONDS
+                    )
             core._console_log(f"Automatic buying session preview failed: {exc}")
             return
         with PREVIEW_LOCK:

@@ -1873,7 +1873,30 @@ function renderMarketDataPanel(status) {
   setText("#market-data-days", days);
   setText("#market-data-state", detail);
   setText("#market-data-since", cache.from_date ? dateLabel(cache.from_date) : "—");
+  const coverage = cache.coverage;
+  setText("#market-data-checked", coverage?.checked_at ? stampLabel(coverage.checked_at) : "Starting…");
+  const part = (item, unit, side) => {
+    if (!item) return "Checking…";
+    if (!item.enabled) return "Strategy switched off";
+    // Option candles are only needed for contracts in saved sessions; NIFTY is shared above.
+    if (!item.total) return side ? `Nothing due yet · ${side} contracts download from their session day` : "Nothing to download yet";
+    const left = item.total - item.saved;
+    return left <= 0 ? `All ${integer(item.total)} ${unit} saved` : `${integer(item.saved)} of ${integer(item.total)} ${unit} · ${integer(left)} to go`;
+  };
+  setText("#market-data-nifty", part(coverage?.nifty, "days"));
+  setText("#market-data-sell", part(coverage?.sell, "contract-days", "SELL"));
+  setText("#market-data-buy", part(coverage?.buy, "contract-days", "BUY"));
   setText("#market-cache-status", marketCacheMessage(cache));
+  const pending = coverage?.pending || [];
+  const count = coverage?.pending_count || 0;
+  setText("#market-pending-summary", !coverage
+    ? "Checking what is missing…"
+    : count === 0
+      ? "Nothing is missing: every day and contract SELL and BUY need is saved on this PC."
+      : `${integer(count)} item${count === 1 ? "" : "s"} not saved yet${count > pending.length ? ` (showing the oldest ${pending.length})` : ""}. They download automatically.`);
+  document.querySelector("#market-pending-wrap").hidden = pending.length === 0;
+  setHtml("#market-pending-body", pending.map((item) =>
+    `<tr><td>${h(dateLabel(item.session_date))}</td><td>${h(item.part)}</td><td>${h(item.contract)}</td><td>${h(item.reason)}</td></tr>`).join(""));
 }
 
 function marketCacheMessage(cache) {

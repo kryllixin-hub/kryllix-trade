@@ -747,13 +747,14 @@ function renderBuyAutomation(data) {
   const nextSaved = data.session_history.some((item) => item.session_date === schedule.next_session_date && item.status === "saved");
   const generating = buy.generating || schedule.generating;
   const preview = data.session_status === "preview";
-  const tone = generating ? "wait" : preview ? "wait" : data.session_status === "complete" ? "ok" : "idle";
-  document.querySelector("#bz-indicator").className = `automation-indicator ${tone}`;
+  // Same colours as SELL: green = saved, orange = working or waiting for you, grey = nothing yet.
+  const tone = generating || preview ? "waiting" : data.session_status === "complete" ? "ready" : schedule.last_error ? "waiting" : "";
+  document.querySelector("#bz-indicator").className = `automation-indicator ${tone}`.trim();
   document.querySelector("#bz-spinner").hidden = !generating;
   document.querySelector("#bz-indicator").hidden = generating;
   setText("#bz-auto-title", generating ? "Fetching data from Dhan…"
     : preview ? `Preview ready for ${dateLabel(data.session.session_date)} · not saved`
-      : data.session_status === "complete" ? `Saved session for ${dateLabel(data.session.session_date)}`
+      : data.session_status === "complete" ? `Session saved · ${dateLabel(data.session.session_date)}`
         : `Next session: ${dateLabel(schedule.next_session_date)}`);
   setText("#bz-auto-detail", generating ? "Reading NIFTY, the option chain and the contracts' daily candles."
     : schedule.last_error ? `Last automatic attempt failed: ${schedule.last_error}`

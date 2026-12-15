@@ -848,8 +848,16 @@
 
           <article class="panel" data-settings-panel="market-data" hidden>
             <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-candles"/></svg></span><div><h2>Market data on this PC</h2><p>The last 3 months of NIFTY and option candles are kept here, so sessions, backtests and charts don't have to ask Dhan again.</p></div></div><span class="count-badge" id="market-data-days">—</span></div>
-            <div class="settings-summary"><div><span>Status</span><strong id="market-data-state">—</strong></div><div><span>Saved since</span><strong id="market-data-since">—</strong></div></div>
+            <div class="settings-summary"><div><span>Status</span><strong id="market-data-state">—</strong></div><div><span>Saved since</span><strong id="market-data-since">—</strong></div><div><span>Last checked</span><strong id="market-data-checked">—</strong></div></div>
+            <div class="settings-summary market-data-parts">
+              <div><span>NIFTY 1-minute history</span><strong id="market-data-nifty">—</strong></div>
+              <div><span>SELL contracts</span><strong id="market-data-sell">—</strong></div>
+              <div><span>BUY contracts</span><strong id="market-data-buy">—</strong></div>
+            </div>
             <p class="form-help" id="market-cache-status" role="status"></p>
+            <div class="panel-heading compact"><div><div><h2>Still to download</h2><p id="market-pending-summary">Every day and contract SELL and BUY need, that is not on this PC yet.</p></div></div></div>
+            <div class="table-wrap" id="market-pending-wrap" hidden><table class="holdings-table"><thead><tr><th>Day</th><th>For</th><th>Data</th><th>Why it is not saved yet</th></tr></thead><tbody id="market-pending-body"></tbody></table></div>
+            <p class="form-help">This runs on its own: when the app starts and then every 30 seconds it checks what is missing from the last 3 months and downloads only those days, one paced request at a time. SELL and BUY both read from this one store, so data already saved here is never asked from Dhan again. It is kept in the database, so it survives upgrades and reinstalls that keep your data.</p>
           </article>
 
           <article class="panel" data-settings-panel="logs" hidden>

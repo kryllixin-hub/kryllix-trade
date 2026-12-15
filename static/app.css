@@ -723,6 +723,7 @@ body { font-size: 13px; }
 /* Banners: hide empty ones, tighten the rest */
 .chart-warning:empty { display: none; }
 .setup-glossary { margin: -2px 0 10px; color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.market-data-parts { margin-top: 12px; }
 .log-summary { grid-template-columns: 1fr; margin-bottom: 12px; }
 .log-summary strong { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
 .setup-glossary b { color: var(--text); font-weight: 600; }

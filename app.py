@@ -2300,7 +2300,31 @@ def _dhan_intraday_daily_candles(
     segment: str,
     instrument: str,
     session_date: date,
+    path: Path | None = None,
 ) -> dict[date, dict[str, float]]:
+    """A day's high/low from its 1-minute candles. With `path`, the candles come from (and
+    are saved to) the shared 3-month store, so SELL, BUY and the collector reuse them."""
+    if path is not None:
+        try:
+            bars = _cached_market_bars(
+                path, api, str(security_id), session_date, session_date,
+                exchange_segment=segment, instrument=instrument,
+            ).get(session_date, [])
+        except DhanOfflineError:
+            raise
+        except DhanApiError as exc:
+            if _is_dhan_rate_limit(exc) or "DH-906" in str(exc) or is_dhan_no_data(exc):
+                raise
+            # An answer the store cannot use counts as "no candles"; it is not requested twice.
+            _console_log(f"1-minute candles for {security_id} on {session_date} unusable: {exc}",
+                         level=logging.INFO)
+            return {}
+        if not bars:
+            return {}
+        return {session_date: {
+            "high": max(float(bar["high"]) for bar in bars),
+            "low": min(float(bar["low"]) for bar in bars),
+        }}
     payload = api.post(
         "/charts/intraday",
         {
@@ -2356,6 +2380,38 @@ def _daily_cache_lookup(
     return found, missing
 
 
+DHAN_NO_DATA_CODE = "DH-907"
+# After a "not published yet" answer the automatic session is tried again after this long,
+# instead of every minute.
+SESSION_WAIT_FOR_DATA_MINUTES = 5
+
+
+class DhanDataNotReady(RequestError):
+    """The market data a session needs is not published by Dhan yet (a wait, not a fault)."""
+
+
+DHAN_DATA_NOT_READY_MESSAGE = (
+    "Dhan has not published the market data this session needs yet. "
+    f"Kryllix Trade checks again automatically every {SESSION_WAIT_FOR_DATA_MINUTES} minutes."
+)
+
+
+def is_dhan_no_data(exc: BaseException) -> bool:
+    """Dhan's DH-907 ("incorrect parameters or no data present"): for a valid request this
+    means the candles are not published yet (today, a new contract) - not a real failure."""
+    return isinstance(exc, DhanDataNotReady) or (
+        isinstance(exc, DhanApiError)
+        and (DHAN_NO_DATA_CODE in str(exc) or "returned no NIFTY daily candle" in str(exc))
+    )
+
+
+def waiting_for_data_message(exc: BaseException, session_date: str = "") -> str:
+    """Plain wording for the screen; the technical detail stays in the log."""
+    if is_dhan_no_data(exc):
+        return DHAN_DATA_NOT_READY_MESSAGE
+    return str(exc)[:500]
+
+
 def _dhan_daily_candles(
     api: DhanApi,
     *,
@@ -2376,6 +2432,9 @@ def _dhan_daily_candles(
     security = str(security_id)
     with connect_db(path) as db:
         found, missing = _daily_cache_lookup(db, security, segment, instrument, start, end)
+    # Dhan's daily (historical) candles only cover finished days, and asking for today or
+    # a future day returns DH-907. Those days are left to the callers' 1-minute fallback.
+    missing = [day for day in missing if day < now.date()]
     if not missing:
         return found
     fetched = _fetch_dhan_daily_candles(
@@ -2406,18 +2465,29 @@ def _fetch_dhan_daily_candles(
     start: date,
     end: date,
 ) -> dict[date, dict[str, float]]:
-    payload = api.post(
-        "/charts/historical",
-        {
-            "securityId": str(security_id),
-            "exchangeSegment": segment,
-            "instrument": instrument,
-            "expiryCode": 0,
-            "oi": False,
-            "fromDate": start.isoformat(),
-            "toDate": (end + timedelta(days=1)).isoformat(),
-        },
-    )
+    try:
+        payload = api.post(
+            "/charts/historical",
+            {
+                "securityId": str(security_id),
+                "exchangeSegment": segment,
+                "instrument": instrument,
+                "expiryCode": 0,
+                "oi": False,
+                "fromDate": start.isoformat(),
+                "toDate": (end + timedelta(days=1)).isoformat(),
+            },
+        )
+    except DhanApiError as exc:
+        if not is_dhan_no_data(exc):
+            raise
+        # No daily candles published for this range yet: an empty answer, so callers fall
+        # back to 1-minute data or report "waiting for data". Not retried, not rate-limited.
+        _console_log(
+            f"Dhan has no daily candles for {security_id} {start}..{end} yet: {exc}",
+            level=logging.INFO,
+        )
+        return {}
     return _candle_map(payload)
 
 
@@ -2620,9 +2690,12 @@ def create_next_trade_session(
         except Exception as exc:
             if trigger == "automatic":
                 _record_automation_event(
-                    path, "cutoff", "session_generated", "failed", str(exc)[:300],
-                    trigger=trigger, now=now,
+                    path, "cutoff", "session_generated", "failed",
+                    waiting_for_data_message(exc)[:300], trigger=trigger, now=now,
                 )
+            if is_dhan_no_data(exc) and not isinstance(exc, DhanDataNotReady):
+                _console_log(f"Session data not published yet: {exc}", level=logging.INFO)
+                raise DhanDataNotReady(DHAN_DATA_NOT_READY_MESSAGE) from exc
             raise
         if result.get("status") == "preview":
             key = _session_state_key(path, result["session_date"])
@@ -2716,6 +2789,7 @@ def _create_next_trade_session(
                 segment="IDX_I",
                 instrument="INDEX",
                 session_date=as_of,
+                path=path,
             )
         except DhanApiError as exc:
             raise DhanApiError(
@@ -2832,6 +2906,7 @@ def _create_next_trade_session(
                                 segment="NSE_FNO",
                                 instrument="OPTIDX",
                                 session_date=missing_date,
+                                path=path,
                             )
                             if missing_date in intraday_candles:
                                 candles[missing_date] = intraday_candles[missing_date]
@@ -3506,8 +3581,15 @@ def _market_cached_window(
 def _store_market_candles(
     db: sqlite3.Connection, security_id: str, segment: str, instrument: str,
     session_day: date, candles: list[dict[str, Any]], now: datetime,
-    *, source: str = "dhan_intraday",
+    *, source: str = "dhan_intraday", covers_close: bool = False,
 ) -> None:
+    """Saves candles and marks the day complete once nothing more can arrive for it.
+
+    A day is complete when all 375 minutes are present, or when Dhan's own 1-minute data was
+    fetched for the whole day after the market closed (`covers_close`): Dhan sends no candle
+    for a minute in which a contract did not trade, so a thinly traded option never has 375,
+    and asking again cannot add any. Approximate sources (expired-contract rolling data) are
+    only complete with all 375 minutes."""
     if not candles or session_day < _market_cache_cutoff(now.date()) or session_day > now.date():
         return
     stamp = now.isoformat(timespec="seconds")
@@ -3532,9 +3614,10 @@ def _store_market_candles(
         (segment, instrument, security_id, session_day.isoformat()),
     ).fetchall()
     sources = {row["source"] for row in rows}
-    complete = (
-        (session_day < now.date() or now.time() >= datetime_time(15, 30))
-        and _market_session_complete(session_day, [dict(row) for row in rows])
+    closed = session_day < now.date() or now.time() >= datetime_time(15, 30)
+    complete = closed and (
+        _market_session_complete(session_day, [dict(row) for row in rows])
+        or (covers_close and source == "dhan_intraday" and sources == {"dhan_intraday"})
     )
     db.execute(
         """INSERT INTO market_candle_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -3664,8 +3747,15 @@ def _cached_market_bars(
                              now.isoformat(timespec="seconds"), MARKET_NO_CANDLES),
                         )
                     continue
+                session_close = datetime.combine(day, datetime_time(15, 30), tzinfo=IST)
                 _store_market_candles(
-                    db, security_id, exchange_segment, instrument, day, fetched, now
+                    db, security_id, exchange_segment, instrument, day, fetched, now,
+                    covers_close=(
+                        # Today counts only from 15:45, once Dhan has processed the close.
+                        (day < now.date() or now >= session_close + timedelta(minutes=15))
+                        and (request_end is None or request_end >= session_close
+                             or day != range_end)
+                    ),
                 )
                 results[day] = fetched
     return results
@@ -4019,7 +4109,7 @@ def _complete_gap_tsl(
                 time.sleep(0.21)
                 candles.update(_dhan_intraday_daily_candles(
                     api, security_id=security_id, segment="NSE_FNO",
-                    instrument="OPTIDX", session_date=day,
+                    instrument="OPTIDX", session_date=day, path=path,
                 ))
         if any(day not in candles for day in (previous, as_of)):
             raise DhanApiError(
@@ -5950,8 +6040,19 @@ def _holdings_market_data(
                     f"{security_id}: no candles for {len(missing_days)} trading day(s) "
                     f"starting {missing_days[0].isoformat()}; holding results may be inaccurate."
                 )
+            with connect_db(path) as db:
+                final_days = {
+                    date.fromisoformat(row["session_date"]) for row in db.execute(
+                        """SELECT session_date FROM market_candle_coverage
+                           WHERE segment='NSE_FNO' AND instrument='OPTIDX' AND security_id=?
+                             AND complete=1""", (security_id,),
+                    )
+                }
             for day, candles in days_by_security[security_id].items():
+                # A finished day with Dhan's full-day data is final even with gaps: those
+                # are minutes in which the contract did not trade.
                 if (day < today or current.time() >= datetime_time(15, 30)) and candles \
+                        and day not in final_days \
                         and not _market_session_complete(day, candles):
                     warnings.append(
                         f"{security_id} on {day.isoformat()}: incomplete or approximate candles; "
@@ -8505,7 +8606,12 @@ def _session_scheduler_tick(
             result = create_next_trade_session(path, current, trigger="automatic")
         except Exception as exc:
             with SESSION_PREVIEW_LOCK:
-                SESSION_LAST_ERROR[key] = str(exc)[:500]
+                SESSION_LAST_ERROR[key] = waiting_for_data_message(exc, session_date)
+                if is_dhan_no_data(exc):
+                    # Data not published yet: check again in a few minutes, not every minute.
+                    SESSION_LAST_ATTEMPT[key] = current + timedelta(
+                        minutes=SESSION_WAIT_FOR_DATA_MINUTES - SESSION_RETRY_MINUTES
+                    )
             _console_log(f"Automatic Dhan session preview failed: {exc}")
             return
         with SESSION_PREVIEW_LOCK:
@@ -8581,6 +8687,8 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
                 day < today or current.time() >= datetime_time(9, 40)
             ):
                 jobs.add(("IDX_I", "INDEX", underlying, day))
+        nifty_jobs = set(jobs)
+        buy_jobs: set[tuple[str, str, str, date]] = set()
         # Switched-off strategies add no contracts, so they cost no Dhan requests.
         sessions = db.execute(
             """SELECT session_date FROM trade_sessions
@@ -8588,7 +8696,8 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
             (cutoff.isoformat(), today.isoformat()),
         ).fetchall() if enabled["sell_enabled"] else []
         if enabled["buy_enabled"]:
-            jobs |= buying.collector_jobs(db, cutoff, today)
+            buy_jobs = buying.collector_jobs(db, cutoff, today)
+            jobs |= buy_jobs
         current_contracts: dict[str, dict[str, Any]] = {}
         for row in sessions:
             day = date.fromisoformat(row["session_date"])
@@ -8633,6 +8742,11 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
              date.fromisoformat(row["session_date"]))
             for row in db.execute("SELECT * FROM market_candle_coverage WHERE complete=1")
         }
+        _record_market_cache_coverage(
+            current, attempts, complete, nifty_jobs,
+            jobs - nifty_jobs - buy_jobs if enabled["sell_enabled"] else set(),
+            buy_jobs, sell_on=enabled["sell_enabled"], buy_on=enabled["buy_enabled"], db=db,
+        )
         snapshot_groups: dict[str, list[dict[str, Any]]] = {}
         if trading_today and datetime_time(9, 40) <= current.time() < datetime_time(15, 30):
             for contract in current_contracts.values():
@@ -8723,7 +8837,14 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
                          for day in empty],
                     )
     except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
-        message = MARKET_OFFLINE if isinstance(exc, DhanOfflineError) else str(exc)[:300]
+        if isinstance(exc, DhanOfflineError):
+            message = MARKET_OFFLINE
+        elif is_dhan_no_data(exc):
+            # DH-907: nothing published for these days yet. Recorded like an empty answer
+            # (checked again later), not as a failed download.
+            message = MARKET_NO_CANDLES
+        else:
+            message = str(exc)[:300]
         with connect_db(path) as db:
             db.executemany(
                 """UPDATE market_cache_attempts SET error_message=? WHERE
@@ -8731,11 +8852,93 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
                 [(message, job[0], job[1], job[2], day.isoformat())
                  for day in batch_days],
             )
+        if message == MARKET_NO_CANDLES:
+            _console_log(f"Market cache: no candles yet for {job[2]}: {exc}", level=logging.INFO)
+            return True
         raise
     return True
 
 
-MARKET_CACHE_STATE: dict[str, Any] = {"last_run": "", "last_error": "", "offline": False}
+MARKET_CACHE_STATE: dict[str, Any] = {
+    "last_run": "", "last_error": "", "offline": False, "coverage": None,
+}
+
+
+MARKET_PENDING_SHOWN = 25
+
+
+def _contract_labels(db: sqlite3.Connection | None, security_ids: set[str]) -> dict[str, str]:
+    """'26100 PUT · 08 Dec' for option security ids, from saved sessions and entries."""
+    labels: dict[str, str] = {}
+    if db is None or not security_ids:
+        return labels
+    marks = ",".join("?" * len(security_ids))
+    for table in ("market_entries", "buy_entries", "session_option_quotes"):
+        try:
+            rows = db.execute(
+                f"SELECT security_id, strike, option_type, expiry FROM {table} WHERE security_id IN ({marks})",
+                tuple(security_ids),
+            ).fetchall()
+        except sqlite3.Error:
+            continue
+        for row in rows:
+            strike = float(row["strike"])
+            labels.setdefault(str(row["security_id"]), (
+                f"{int(strike) if strike.is_integer() else strike} {row['option_type']} · "
+                f"{date.fromisoformat(str(row['expiry'])).strftime('%d %b')}"
+            ))
+    return labels
+
+
+def _record_market_cache_coverage(
+    current: datetime, attempts: dict, complete: set,
+    nifty: set, sell: set, buy: set, *, sell_on: bool, buy_on: bool,
+    db: sqlite3.Connection | None = None,
+) -> None:
+    """How much of the 3-month data each part needs and already has on this PC, for the
+    Settings & data -> Market data page. A finished day on which Dhan has no candles for a
+    contract (it did not trade) counts as done: there is nothing left to download."""
+    def done(job: tuple) -> bool:
+        return job in complete or (
+            job[3] < current.date() and attempts.get(job, (None, ""))[1] == MARKET_NO_CANDLES
+        )
+
+    def summary(group: set, enabled: bool = True) -> dict[str, Any]:
+        return {"enabled": enabled, "total": len(group), "saved": sum(done(job) for job in group)}
+
+    def reason(job: tuple) -> str:
+        attempted, error = attempts.get(job, (None, ""))
+        if job[3] == current.date() and current.time() < datetime_time(15, 30):
+            return "Today's market is still open; completes after 3:30 PM"
+        if attempted is None:
+            return "Queued, not tried yet"
+        if error == MARKET_OFFLINE:
+            return "Waiting for the internet connection"
+        if error == MARKET_NO_CANDLES:
+            return "Dhan had no candles yet; checked again later"
+        if error:
+            return f"Last try failed, retrying: {error[:160]}"
+        return "Downloaded part of the day; will finish on the next try"
+
+    pending = sorted(
+        [(part, job) for part, group in (("NIFTY", nifty), ("SELL", sell), ("BUY", buy))
+         for job in group if not done(job)],
+        key=lambda item: (item[1][3], item[0], item[1][2]),
+    )
+    labels = _contract_labels(db, {job[2] for _, job in pending if job[0] == "NSE_FNO"})
+    MARKET_CACHE_STATE["coverage"] = {
+        "checked_at": current.isoformat(timespec="seconds"),
+        "nifty": summary(nifty),
+        "sell": summary(sell, sell_on),
+        "buy": summary(buy, buy_on),
+        "pending_count": len(pending),
+        "pending": [
+            {"part": part, "session_date": job[3].isoformat(),
+             "contract": "NIFTY index" if job[0] == "IDX_I" else labels.get(job[2], f"Contract {job[2]}"),
+             "reason": reason(job)}
+            for part, job in pending[:MARKET_PENDING_SHOWN]
+        ],
+    }
 # While offline the collector checks again after 1, 2, 4 and then every 5 minutes.
 MARKET_OFFLINE_BACKOFF = (60, 120, 240, 300)
 

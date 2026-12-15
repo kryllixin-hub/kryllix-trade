@@ -95,13 +95,24 @@ class StrategyTests(unittest.TestCase):
         self.assertFalse(complete)
         self.assertEqual(stored[0]["high"], 105)
         self.assertEqual(stored[0]["source"], "dhan_intraday")
+        # A thin contract: Dhan's full-day answer for a finished day has only the minutes
+        # that traded. Nothing more can arrive, so it is saved as final and not asked again.
         with patch.object(app, "_dhan_intraday_option_bars", return_value={day: [candle]}) as fetch:
             for _ in range(2):
                 app._cached_market_bars(
                     self.db_path, MagicMock(), "123", day, day,
                     exchange_segment="NSE_FNO", instrument="OPTIDX"
                 )
-        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_count, 1)
+        # A partial window (09:15-09:30) of a past day is not final: the full day is fetched later.
+        other = date(2026, 12, 2)
+        early = {**candle, "timestamp": int(datetime(2026, 12, 2, 9, 15, tzinfo=app.IST).timestamp())}
+        with patch.object(app, "_dhan_intraday_option_bars", return_value={other: [early]}):
+            app._cached_market_bars(
+                self.db_path, MagicMock(), "124", other, other, exchange_segment="NSE_FNO",
+                instrument="OPTIDX", end_time=datetime(2026, 12, 2, 9, 30, tzinfo=app.IST))
+        with app.connect_db(self.db_path) as db:
+            self.assertFalse(app._load_market_candles(db, "124", "NSE_FNO", "OPTIDX", other)[1])
 
     def test_market_cache_does_not_rerequest_a_past_day_dhan_reported_empty(self) -> None:
         day = date(2026, 12, 1)
@@ -5462,11 +5473,13 @@ class StrategyTests(unittest.TestCase):
                         option_history_requests.append(payload)
                         return {
                             "timestamp": [epoch(19)],
+                            "open": [300], "close": [300],
                             "high": [390],
                             "low": [240],
                         }
                     return {
                         "timestamp": [epoch(19), epoch(19, 1)],
+                        "open": [25200, 25200], "close": [25200, 25200],
                         "high": [25390.8, 25395],
                         "low": [25141.8, 25135],
                     }
@@ -6001,6 +6014,115 @@ class DailyCacheTests(unittest.TestCase):
             None, security_id="13", segment="IDX_I", instrument="INDEX",
             start=self.older, end=self.newer, path=self.db_path,
         )
+
+    def test_today_and_future_days_are_never_asked_from_the_daily_endpoint(self) -> None:
+        today = datetime.now(app.IST).date()
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value={}) as fetch:
+            app._dhan_daily_candles(None, security_id="13", segment="IDX_I", instrument="INDEX",
+                                    start=today, end=today + timedelta(days=3), path=self.db_path)
+        fetch.assert_not_called()
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value={}) as fetch:
+            app._dhan_daily_candles(None, security_id="13", segment="IDX_I", instrument="INDEX",
+                                    start=self.older, end=today + timedelta(days=3), path=self.db_path)
+        self.assertLess(fetch.call_args.kwargs["end"], today)
+
+    def test_dh907_no_data_is_an_empty_answer_and_not_retried(self) -> None:
+        api = MagicMock()
+        api.post.side_effect = app.DhanApiError(
+            "Dhan POST /charts/historical failed with HTTP 400: DH-907: System is unable to "
+            "fetch data due to incorrect parameters or no data present")
+        with patch.object(app, "_console_log"):
+            result = app._fetch_dhan_daily_candles(
+                api, security_id="13", segment="IDX_I", instrument="INDEX",
+                start=self.older, end=self.newer)
+        self.assertEqual(result, {})
+        self.assertEqual(api.post.call_count, 1)
+        self.assertFalse(app._is_dhan_rate_limit(api.post.side_effect))
+
+    def test_waiting_for_data_shows_a_plain_message_and_retries_later(self) -> None:
+        current = datetime(2026, 12, 15, 19, 0, tzinfo=app.IST)
+        error = app.DhanApiError("Dhan POST /charts/historical failed with HTTP 400: DH-907: no data")
+        app.SESSION_LAST_ATTEMPT.clear()
+        app.SESSION_LAST_ERROR.clear()
+        with patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "t"}), \
+                patch.object(app, "_dhan_token_is_valid", return_value=True), \
+                patch.object(app, "_refresh_gap_scenarios"), \
+                patch.object(app, "_console_log"), \
+                patch.object(app, "create_next_trade_session", side_effect=error) as create:
+            app._session_scheduler_tick(self.db_path, current)
+            for minutes in (1, 2, 4):  # no new Dhan attempt in the next few minutes
+                app._session_scheduler_tick(self.db_path, current + timedelta(minutes=minutes))
+            self.assertEqual(create.call_count, 1)
+            app._session_scheduler_tick(self.db_path, current + timedelta(minutes=5))
+            self.assertEqual(create.call_count, 2)
+        message = next(iter(app.SESSION_LAST_ERROR.values()))
+        self.assertIn("has not published", message)
+        self.assertNotIn("DH-907", message)
+        app.SESSION_LAST_ATTEMPT.clear()
+        app.SESSION_LAST_ERROR.clear()
+
+    def test_generate_now_reports_waiting_for_data_plainly(self) -> None:
+        error = app.DhanApiError("Dhan POST /charts/historical failed with HTTP 400: DH-907: no data")
+        with patch.object(app, "_create_next_trade_session", side_effect=error), \
+                patch.object(app, "_console_log"):
+            with self.assertRaises(app.DhanDataNotReady) as raised:
+                app.create_next_trade_session(self.db_path)
+        self.assertNotIn("DH-907", str(raised.exception))
+        self.assertIn("checks again automatically", str(raised.exception))
+
+    def test_one_minute_high_low_fallback_reuses_the_shared_store(self) -> None:
+        opening = datetime.combine(self.newer, datetime_time(9, 15), tzinfo=app.IST)
+        stamps = [int((opening + timedelta(minutes=i)).timestamp()) for i in range(375)]
+        api = MagicMock()
+        api.post.return_value = {"timestamp": stamps, "open": [100] * 375, "close": [100] * 375,
+                                 "high": [100 + i % 7 for i in range(375)], "low": [90] * 375}
+        for _ in range(2):  # SELL asks first, BUY asks the same day later
+            bars = app._dhan_intraday_daily_candles(
+                api, security_id="13", segment="IDX_I", instrument="INDEX",
+                session_date=self.newer, path=self.db_path)
+            self.assertEqual(bars[self.newer], {"high": 106.0, "low": 90.0})
+        self.assertEqual(api.post.call_count, 1)
+
+    def test_collector_reports_what_each_strategy_still_needs(self) -> None:
+        current = datetime(2026, 12, 15, 16, tzinfo=app.IST)
+        nifty = {("IDX_I", "INDEX", "13", date(2026, 12, 11)), ("IDX_I", "INDEX", "13", date(2026, 12, 14))}
+        sell = {("NSE_FNO", "OPTIDX", "1", date(2026, 12, 11))}
+        buy = {("NSE_FNO", "OPTIDX", "2", date(2026, 12, 11)), ("NSE_FNO", "OPTIDX", "2", date(2026, 12, 14))}
+        attempts = {("NSE_FNO", "OPTIDX", "2", date(2026, 12, 11)): (current, app.MARKET_NO_CANDLES)}
+        with patch.dict(app.MARKET_CACHE_STATE, {"coverage": None}):
+            app._record_market_cache_coverage(
+                current, attempts, {next(iter(sell)), ("IDX_I", "INDEX", "13", date(2026, 12, 11))},
+                nifty, sell, buy, sell_on=True, buy_on=True)
+            coverage = app.MARKET_CACHE_STATE["coverage"]
+        self.assertEqual((coverage["nifty"]["saved"], coverage["nifty"]["total"]), (1, 2))
+        self.assertEqual((coverage["sell"]["saved"], coverage["sell"]["total"]), (1, 1))
+        self.assertEqual((coverage["buy"]["saved"], coverage["buy"]["total"]), (1, 2))
+        self.assertEqual(coverage["pending_count"], 2)
+        self.assertEqual([(item["part"], item["contract"]) for item in coverage["pending"]],
+                         [("BUY", "Contract 2"), ("NIFTY", "NIFTY index")])
+        self.assertEqual(coverage["pending"][0]["reason"], "Queued, not tried yet")
+
+    def test_buy_contracts_are_collected_until_their_trade_closed(self) -> None:
+        session, exit_day, today = date(2026, 12, 7), date(2026, 12, 9), date(2026, 12, 15)
+        with app.connect_db(self.db_path) as db:
+            db.execute("INSERT INTO buy_sessions VALUES (?, ?, ?, ?, 0)",
+                       (session.isoformat(), "2026-12-04", "x", json.dumps({"expiry": "2026-12-15"})))
+            db.execute(
+                """INSERT INTO buy_entries (session_date, option_type, expiry, strike, security_id,
+                   lot_size, entry_level, target, stop, entry_time, entry_price, outcome, exit_time,
+                   pnl_points, pnl, created_at, updated_at)
+                   VALUES (?, 'CALL', '2026-12-15', 26200, '777', 65, 1, 2, 0.5, ?, 1, 'target', ?, 1, 65, 'x', 'x')""",
+                (session.isoformat(), f"{session}T09:31:00+05:30", f"{exit_day}T11:00:00+05:30"),
+            )
+            records = [{"option_type": "CALL", "security_id": "777", "expiry": "2026-12-15"},
+                       {"option_type": "PUT", "security_id": "888", "expiry": "2026-12-15"}]
+            with patch.object(buying, "effective_plan", side_effect=lambda plan, gaps: plan), \
+                    patch.object(buying, "_records", return_value=records):
+                jobs = buying.collector_jobs(db, date(2026, 9, 15), today)
+        call_days = sorted(job[3] for job in jobs if job[2] == "777")
+        put_days = sorted(job[3] for job in jobs if job[2] == "888")
+        self.assertEqual(call_days, [session, date(2026, 12, 8), exit_day])  # traded until exit
+        self.assertEqual(put_days, [session])  # never entered: only its session day
 
     def test_second_request_is_served_from_the_cache(self) -> None:
         bars = {self.older: {"high": 110.0, "low": 90.0}, self.newer: {"high": 120.0, "low": 95.0}}
