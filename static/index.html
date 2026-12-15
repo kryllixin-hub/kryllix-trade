@@ -731,6 +731,7 @@
             <button type="button" role="tab" data-settings-tab="calendar"><svg class="icon"><use href="#i-calendar"/></svg>Holiday calendar</button>
             <button type="button" role="tab" data-settings-tab="backup"><svg class="icon"><use href="#i-database"/></svg>Backup</button>
             <button type="button" role="tab" data-settings-tab="market-data"><svg class="icon"><use href="#i-candles"/></svg>Market data</button>
+            <button type="button" role="tab" data-settings-tab="remote"><svg class="icon"><use href="#i-shield"/></svg>Remote access</button>
             <button type="button" role="tab" data-settings-tab="logs"><svg class="icon"><use href="#i-info"/></svg>Logs</button>
             <button type="button" role="tab" data-settings-tab="appearance"><svg class="icon"><use href="#i-sun"/></svg>Appearance</button>
           </div>
@@ -858,6 +859,23 @@
             <div class="panel-heading compact"><div><div><h2>Still to download</h2><p id="market-pending-summary">Every day and contract SELL and BUY need, that is not on this PC yet.</p></div></div></div>
             <div class="table-wrap" id="market-pending-wrap" hidden><table class="holdings-table"><thead><tr><th>Day</th><th>For</th><th>Data</th><th>Why it is not saved yet</th></tr></thead><tbody id="market-pending-body"></tbody></table></div>
             <p class="form-help">This runs on its own: when the app starts and then every 30 seconds it checks what is missing from the last 3 months and downloads only those days, one paced request at a time. SELL and BUY both read from this one store, so data already saved here is never asked from Dhan again. It is kept in the database, so it survives upgrades and reinstalls that keep your data.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="remote" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-shield"/></svg></span><div><h2>Open Kryllix Trade from your phone or another PC</h2><p>Over your home Wi-Fi, or from anywhere with Tailscale.</p></div></div><span class="count-badge" id="remote-badge">—</span></div>
+            <p class="form-help remote-warning" id="remote-warning" hidden></p>
+            <div class="settings-summary remote-urls" id="remote-urls"></div>
+            <label class="switch-row"><input type="checkbox" id="remote-network" name="network_access"><span class="switch"></span><span><strong>Allow other devices</strong><small>Off: only this PC can open the app.</small></span></label>
+            <form id="remote-form" class="form-grid quote-form">
+              <label>Port<input name="app_port" id="remote-port" type="number" min="1024" max="65535" inputmode="numeric" required></label>
+              <label>Password for other devices<input name="password" id="remote-password" type="password" autocomplete="new-password" minlength="8" placeholder="At least 8 characters"></label>
+              <div class="dhan-actions form-wide">
+                <button class="secondary-button" id="remote-clear-password" type="button">Remove password</button>
+                <button class="primary-button" type="submit">Save</button>
+              </div>
+            </form>
+            <p class="form-help" id="remote-help">Set a password before you open the app from outside. Other devices are asked for it once, then stay signed in for 30 days on that browser. Changing the password signs every other device out. This PC never needs it. Switching off refuses other devices straight away. Switching on, or a new port, takes effect after you restart Kryllix Trade.</p>
+            <div class="license-actions" id="remote-signout-row" hidden><button class="secondary-button" id="remote-signout" type="button">Sign out of this device</button></div>
           </article>
 
           <article class="panel" data-settings-panel="logs" hidden>

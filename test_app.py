@@ -4947,7 +4947,7 @@ class StrategyTests(unittest.TestCase):
         ):
             self.assertEqual(app.main(), 0)
             timer.call_args.args[1]()
-        factory.assert_called_once_with(("0.0.0.0", 0), app.AppHandler)
+        factory.assert_called_once_with(("0.0.0.0", app.DEFAULT_APP_PORT), app.AppHandler)
         self.assertTrue(write_state.call_args.kwargs["lan_access"])
         browser.assert_called_once_with(url)
         self.assertEqual(tray.call_args.args[0], url)
@@ -6341,6 +6341,112 @@ class PerformanceTests(unittest.TestCase):
                 app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 15))
             app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 16))
         self.assertEqual(prune.call_count, 2)
+
+
+class RemoteAccessTests(unittest.TestCase):
+    """Other devices (home network or Tailscale) need the password once one is set."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "kryllix.sqlite3"
+        app.initialize_db(self.db_path)
+        original = app.connect_db
+        patch.object(app, "connect_db", side_effect=lambda path=None: original(self.db_path)).start()
+        patch.object(app, "_console_log").start()
+        self.addCleanup(patch.stopall)
+        app._REMOTE_CACHE["settings"] = None
+        app._LOGIN_FAILURES.clear()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.AppHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 3)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def _call(self, path, body=None, cookie=""):
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        request = Request(f"{self.base}{path}", data=None if body is None else json.dumps(body).encode(),
+                          method="GET" if body is None else "POST", headers=headers)
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status, response.read(), response.headers
+        except HTTPError as error:
+            with error:
+                return error.code, error.read(), error.headers
+
+    def _set_password(self, password):
+        with app.connect_db(self.db_path) as db:
+            app.update_remote_settings(db, {"password": password})
+
+    def test_no_password_keeps_todays_behaviour(self) -> None:
+        with patch.object(app, "_is_this_pc", return_value=False):
+            self.assertEqual(self._call("/api/version")[0], 200)
+
+    def test_other_devices_sign_in_with_the_password(self) -> None:
+        self._set_password("tailscale-pass")
+        with patch.object(app, "_is_this_pc", return_value=False):
+            status, body, _ = self._call("/")
+            self.assertEqual(status, 401)
+            self.assertIn(b"Sign in", body)
+            self.assertEqual(self._call("/api/version")[0], 401)
+            self.assertEqual(self._call("/api/remote/login", {"password": "wrong-one"})[0], 401)
+            status, _, headers = self._call("/api/remote/login", {"password": "tailscale-pass"})
+            self.assertEqual(status, 200)
+            cookie = headers["Set-Cookie"].split(";", 1)[0]
+            self.assertIn("HttpOnly", headers["Set-Cookie"])
+            self.assertEqual(self._call("/api/version", cookie=cookie)[0], 200)
+            # Changing the password signs every other device out.
+            self._set_password("a-new-password")
+            app._REMOTE_CACHE["settings"] = None
+            self.assertEqual(self._call("/api/version", cookie=cookie)[0], 401)
+        # The PC running the app never needs the password.
+        self.assertEqual(self._call("/api/version")[0], 200)
+
+    def test_switching_off_blocks_other_devices_at_once(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            app.update_remote_settings(db, {"network_access": False})
+        with patch.object(app, "_is_this_pc", return_value=False):
+            self.assertEqual(self._call("/")[0], 403)
+            self.assertEqual(self._call("/api/version")[0], 403)
+        self.assertEqual(self._call("/api/version")[0], 200)
+
+    def test_wrong_passwords_are_throttled(self) -> None:
+        self._set_password("tailscale-pass")
+        with patch.object(app, "_is_this_pc", return_value=False):
+            for _ in range(5):
+                self.assertEqual(self._call("/api/remote/login", {"password": "nope-nope"})[0], 401)
+            self.assertEqual(self._call("/api/remote/login", {"password": "tailscale-pass"})[0], 429)
+
+    def test_settings_change_only_on_this_pc(self) -> None:
+        status, body, _ = self._call("/api/remote-access", {"app_port": 47900, "password": "longenough"})
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual((result["app_port"], result["password_set"]), (47900, True))
+        self.assertNotIn("password_hash", result)
+        with patch.object(app, "_is_this_pc", return_value=False):
+            app._REMOTE_CACHE["settings"] = None
+            status, _, _ = self._call("/api/remote/login", {"password": "longenough"})
+        with patch.object(app, "_is_this_pc", side_effect=lambda client: False), \
+                patch.object(app, "_authorize_remote", return_value=True):
+            self.assertEqual(self._call("/api/remote-access", {"network_access": False})[0], 403)
+        for bad in ({"app_port": 80}, {"app_port": app.DHAN_CALLBACK_PORT}, {"password": "short"}):
+            self.assertEqual(self._call("/api/remote-access", bad)[0], 400)
+
+    def test_busy_port_falls_back_to_a_free_one(self) -> None:
+        busy = ThreadingHTTPServer(("127.0.0.1", 0), app.AppHandler)
+        self.addCleanup(busy.server_close)
+        with app.connect_db(self.db_path) as db:
+            app.update_remote_settings(db, {"app_port": busy.server_port, "network_access": False})
+        server, port, network = app._start_app_server()
+        self.addCleanup(server.server_close)
+        self.assertFalse(network)
+        self.assertNotEqual(port, busy.server_port)
+        self.assertTrue(app.REMOTE_STATE["port_fallback"])
+        app.REMOTE_STATE.update(active_port=None, port_fallback=False, network_access=None)
 
 
 class ErrorHandlingAndLogTests(unittest.TestCase):

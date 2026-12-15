@@ -5,3 +5,8 @@ dist/
 *.sqlite3
 *.pfx
 *.p12
+*.log
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+req/

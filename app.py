@@ -42,6 +42,7 @@ except (ImportError, ValueError):
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from html.parser import HTMLParser
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -8549,6 +8550,261 @@ def _is_this_pc(address: str) -> bool:
     return address in own
 
 
+# ---------------------------------------------------------------------------
+# Remote access (other devices on the network, or over Tailscale)
+# ---------------------------------------------------------------------------
+# The port is fixed so the address does not change between restarts. Settings are kept in
+# the database; port and on/off changes apply the next time the app starts.
+DEFAULT_APP_PORT = 47820
+REMOTE_COOKIE = "kryllix_auth"
+REMOTE_SESSION_DAYS = 30
+REMOTE_PASSWORD_MIN = 8
+_PBKDF2_ROUNDS = 240_000
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+REMOTE_STATE: dict[str, Any] = {"active_port": None, "port_fallback": False, "network_access": None}
+_REMOTE_CACHE: dict[str, Any] = {"loaded_at": 0.0, "settings": None}
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+_LOGIN_LOCK = threading.Lock()
+
+
+def _read_remote_settings(db: sqlite3.Connection) -> dict[str, Any]:
+    stored = {
+        row["key"]: json.loads(row["value"]) for row in db.execute(
+            """SELECT key, value FROM settings WHERE key IN
+               ('network_access', 'app_port', 'remote_password_hash', 'remote_session_secret')"""
+        )
+    }
+    port = stored.get("app_port", DEFAULT_APP_PORT)
+    return {
+        # On by default: this is how the app has always worked on the local network.
+        "network_access": stored.get("network_access", True) is not False,
+        "app_port": port if isinstance(port, int) and 1024 <= port <= 65535 else DEFAULT_APP_PORT,
+        "password_hash": str(stored.get("remote_password_hash") or ""),
+        "session_secret": str(stored.get("remote_session_secret") or ""),
+    }
+
+
+def _remote_settings_cached() -> dict[str, Any]:
+    """Read on every request from another device, so kept for a few seconds."""
+    if _REMOTE_CACHE["settings"] is None or time.monotonic() - _REMOTE_CACHE["loaded_at"] > 5:
+        with connect_db() as db:
+            _REMOTE_CACHE["settings"] = _read_remote_settings(db)
+        _REMOTE_CACHE["loaded_at"] = time.monotonic()
+    return _REMOTE_CACHE["settings"]
+
+
+def _hash_password(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PBKDF2_ROUNDS)
+    return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt.hex()}${digest.hex()}"
+
+
+def _check_password(password: str, stored: str) -> bool:
+    try:
+        _scheme, rounds, salt, expected = stored.split("$")
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(rounds))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(digest.hex(), expected)
+
+
+def _remote_token(secret: str, expires: int) -> str:
+    signature = hmac.new(secret.encode("ascii"), str(expires).encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{expires}.{signature}"
+
+
+def _remote_token_valid(token: str, secret: str) -> bool:
+    try:
+        expires = int(token.split(".", 1)[0])
+    except ValueError:
+        return False
+    return bool(secret) and expires > time.time() and hmac.compare_digest(token, _remote_token(secret, expires))
+
+
+def update_remote_settings(db: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    """Changes are only accepted from the PC running the app (checked by the caller)."""
+    updates: dict[str, Any] = {}
+    if "network_access" in payload:
+        if not isinstance(payload["network_access"], bool):
+            raise RequestError("Network access must be on or off.")
+        updates["network_access"] = payload["network_access"]
+    if "app_port" in payload:
+        port = payload["app_port"]
+        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535 \
+                or port == DHAN_CALLBACK_PORT:
+            raise RequestError(f"Choose a port from 1024 to 65535 (not {DHAN_CALLBACK_PORT}).")
+        updates["app_port"] = port
+    if "password" in payload:
+        password = payload["password"]
+        if password in (None, ""):
+            updates["remote_password_hash"] = ""
+        elif not isinstance(password, str) or len(password) < REMOTE_PASSWORD_MIN or len(password) > 256:
+            raise RequestError(f"Use a password of at least {REMOTE_PASSWORD_MIN} characters.")
+        else:
+            updates["remote_password_hash"] = _hash_password(password)
+        # A new or removed password signs every other device out.
+        updates["remote_session_secret"] = secrets.token_hex(32)
+    if not updates:
+        raise RequestError("Choose a remote access setting to save.")
+    for key, value in updates.items():
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value)),
+        )
+    _REMOTE_CACHE["settings"] = None
+    return _remote_access_status(db)
+
+
+def _local_ipv4_addresses() -> list[ipaddress.IPv4Address]:
+    found: list[ipaddress.IPv4Address] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM):
+            address = ipaddress.IPv4Address(info[4][0])
+            if not (address.is_loopback or address.is_link_local or address.is_unspecified) \
+                    and address not in found:
+                found.append(address)
+    except OSError:
+        pass
+    return found
+
+
+def _remote_access_status(db: sqlite3.Connection, client: str = "127.0.0.1") -> dict[str, Any]:
+    settings = _read_remote_settings(db)
+    port = REMOTE_STATE["active_port"] or settings["app_port"]
+    addresses = _local_ipv4_addresses()
+    tailscale = [str(a) for a in addresses if a in TAILSCALE_NETWORK]
+    lan = [str(a) for a in addresses if a.is_private and a not in TAILSCALE_NETWORK]
+    running_network = REMOTE_STATE["network_access"]
+    return {
+        "network_access": settings["network_access"],
+        "app_port": settings["app_port"],
+        "active_port": REMOTE_STATE["active_port"],
+        "port_fallback": REMOTE_STATE["port_fallback"],
+        "restart_needed": (
+            REMOTE_STATE["active_port"] is not None
+            and ((settings["network_access"] and not running_network)
+                 or (not REMOTE_STATE["port_fallback"] and REMOTE_STATE["active_port"] != settings["app_port"]))
+        ),
+        "password_set": bool(settings["password_hash"]),
+        "is_this_pc": _is_this_pc(client),
+        "urls": {
+            "this_pc": f"http://127.0.0.1:{port}/",
+            "lan": [f"http://{ip}:{port}/" for ip in lan] if running_network else [],
+            "tailscale": [f"http://{ip}:{port}/" for ip in tailscale] if running_network else [],
+        },
+    }
+
+
+def _login_throttled(client: str) -> bool:
+    """At most 5 wrong passwords per device in 5 minutes."""
+    with _LOGIN_LOCK:
+        recent = [t for t in _LOGIN_FAILURES.get(client, []) if time.monotonic() - t < 300]
+        _LOGIN_FAILURES[client] = recent
+        return len(recent) >= 5
+
+
+def _record_login_failure(client: str) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_FAILURES.setdefault(client, []).append(time.monotonic())
+
+
+LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Kryllix Trade · Sign in</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1722;color:#e8edf3;
+font:15px/1.5 "Segoe UI",system-ui,sans-serif}form{width:min(340px,90vw);padding:28px;border-radius:14px;
+background:#17212f;border:1px solid #263345}h1{margin:0 0 4px;font-size:20px}p{margin:0 0 18px;color:#9fb0c3}
+input,button{width:100%;box-sizing:border-box;padding:11px 12px;border-radius:9px;font:inherit}
+input{border:1px solid #33445a;background:#0f1722;color:inherit;margin-bottom:12px}
+button{border:0;background:#2f81f7;color:#fff;font-weight:600;cursor:pointer}#e{color:#ff8b8b;min-height:22px;margin:8px 0 0}</style>
+</head><body><form id="f"><h1>Kryllix Trade</h1><p>Enter the remote access password set on the PC running the app.</p>
+<input id="p" type="password" autocomplete="current-password" placeholder="Password" autofocus required>
+<button>Sign in</button><p id="e" role="alert"></p></form><script>
+document.getElementById("f").addEventListener("submit",async(ev)=>{ev.preventDefault();
+const r=await fetch("/api/remote/login",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({password:document.getElementById("p").value})});
+if(r.ok){location.replace("/");}else{const b=await r.json().catch(()=>({}));
+document.getElementById("e").textContent=b.error||"Could not sign in.";}});</script></body></html>"""
+
+
+def _authorize_remote(handler: "AppHandler") -> bool:
+    """Requests from other devices need the remote access password, when one is set.
+
+    The PC running the app (and Dhan's loopback callback) never needs it. Returns False after
+    answering the request itself (sign-in page, sign-in result or 401)."""
+    client = handler.client_address[0]
+    if handler.server.server_port == DHAN_CALLBACK_PORT or _is_this_pc(client):
+        return True
+    path = urlparse(handler.path).path
+    try:
+        settings = _remote_settings_cached()
+    except sqlite3.Error:
+        settings = {"network_access": True, "password_hash": "", "session_secret": ""}
+    if not settings["network_access"]:
+        # Switched off in Settings: refuse other devices at once, not only after a restart.
+        body = ("<!DOCTYPE html><meta charset=utf-8><title>Kryllix Trade</title>"
+                "<p style='font:16px system-ui;margin:40px'>Kryllix Trade is set to this PC only. "
+                "Turn on <b>Allow other devices</b> in Settings &rarr; Remote access on that PC.</p>").encode()
+        if path.startswith("/api/"):
+            handler._send_json(HTTPStatus.FORBIDDEN, {"error": "Kryllix Trade is set to this PC only."})
+        else:
+            handler.send_response(HTTPStatus.FORBIDDEN)
+            handler.send_header("Content-Type", "text/html; charset=utf-8")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        return False
+    if not settings["password_hash"]:
+        return True
+    if path == "/api/remote/login" and handler.command == "POST":
+        if _login_throttled(client):
+            handler._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many wrong passwords. Try again in 5 minutes."})
+            return False
+        try:
+            password = str(_json_body(handler).get("password") or "")
+        except (RequestError, ValueError):
+            password = ""
+        if not _check_password(password, settings["password_hash"]):
+            _record_login_failure(client)
+            _console_log(f"Remote sign-in refused for {client}.", level=logging.INFO)
+            handler._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Wrong password."})
+            return False
+        expires = int(time.time()) + REMOTE_SESSION_DAYS * 86400
+        body = b'{"ok":true}'
+        handler.send_response(HTTPStatus.OK)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header(
+            "Set-Cookie",
+            f"{REMOTE_COOKIE}={_remote_token(settings['session_secret'], expires)}; Max-Age={REMOTE_SESSION_DAYS * 86400}; "
+            "Path=/; HttpOnly; SameSite=Strict",
+        )
+        handler.end_headers()
+        handler.wfile.write(body)
+        _console_log(f"Remote sign-in from {client}.", level=logging.INFO)
+        return False
+    cookies = SimpleCookie()
+    try:
+        cookies.load(handler.headers.get("Cookie", ""))
+    except Exception:  # a malformed cookie header is simply not signed in
+        cookies = SimpleCookie()
+    token = cookies[REMOTE_COOKIE].value if REMOTE_COOKIE in cookies else ""
+    if _remote_token_valid(token, settings["session_secret"]):
+        return True
+    if path.startswith("/api/"):
+        handler._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in with the remote access password.", "signin_required": True})
+    else:
+        page = LOGIN_PAGE.encode("utf-8")
+        handler.send_response(HTTPStatus.UNAUTHORIZED)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.send_header("Content-Length", str(len(page)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(page)
+    return False
+
+
+
 def _session_scheduler_tick(
     path: Path = DB_PATH, current: datetime | None = None
 ) -> None:
@@ -9596,6 +9852,10 @@ class AppHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/version":
             self._send_json(HTTPStatus.OK, {"name": APP_NAME, "version": APP_VERSION})
             return
+        if parsed.path == "/api/remote-access":
+            with connect_db() as db:
+                self._send_json(HTTPStatus.OK, _remote_access_status(db, self.client_address[0]))
+            return
         if parsed.path == "/api/logs":
             self._send_json(HTTPStatus.OK, {
                 **_log_folder_info(), "can_open": _is_this_pc(self.client_address[0]),
@@ -9874,6 +10134,26 @@ class AppHandler(BaseHTTPRequestHandler):
             if path == "/api/license/activate":
                 result = activate_license(_json_body(self), DB_PATH)
                 self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/remote-access":
+                if not _is_this_pc(self.client_address[0]):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "error": "Remote access can only be changed on the PC running Kryllix Trade.",
+                    })
+                    return
+                with connect_db() as db:
+                    result = update_remote_settings(db, _json_body(self))
+                    result["is_this_pc"] = True
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/remote/logout":
+                body = b'{"ok":true}'
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Set-Cookie", f"{REMOTE_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if path == "/api/logs/open":
                 if not _is_this_pc(self.client_address[0]):
@@ -10177,6 +10457,8 @@ def _guard_handler(method: Callable[[AppHandler], None]) -> Callable[[AppHandler
     traceback and answered with a readable message instead of a dropped connection."""
     def guarded(self: AppHandler) -> None:
         try:
+            if not _authorize_remote(self):
+                return
             method(self)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass  # the browser went away; nothing to answer
@@ -10286,15 +10568,48 @@ def _acquire_app_mutex() -> Any | None:
     return handle
 
 
+def _start_app_server() -> tuple[ThreadingHTTPServer, int, bool]:
+    """Listens on the fixed port from Settings & data -> Remote access (all network
+    interfaces when network access is on, only this PC when it is off). If that port is
+    taken by another program, a free port is used for this run and the page says so."""
+    try:
+        with connect_db() as db:
+            settings = _read_remote_settings(db)
+    except sqlite3.Error as exc:
+        _console_log(f"Could not read the remote access settings, using defaults: {exc}")
+        settings = {"network_access": True, "app_port": DEFAULT_APP_PORT}
+    host = "0.0.0.0" if settings["network_access"] else "127.0.0.1"
+    try:
+        server = ThreadingHTTPServer((host, settings["app_port"]), AppHandler)
+        fallback = False
+    except OSError as exc:
+        _console_log(
+            f"Port {settings['app_port']} is in use by another program ({exc}); using a free port "
+            "for this run. Choose another port in Settings & data -> Remote access.")
+        server = ThreadingHTTPServer((host, 0), AppHandler)
+        fallback = True
+    port = server.server_address[1]
+    REMOTE_STATE.update(active_port=port, port_fallback=fallback, network_access=settings["network_access"])
+    _console_log(
+        f"Listening on {'all networks' if settings['network_access'] else 'this PC only'}, port {port}.",
+        level=logging.INFO)
+    return server, port, settings["network_access"]
+
+
 def _app_network_url(port: int) -> str:
     try:
         addresses = socket.getaddrinfo(
             socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM
         )
-        for _family, _type, _proto, _name, sockaddr in addresses:
-            address = ipaddress.IPv4Address(sockaddr[0])
-            if not (address.is_loopback or address.is_link_local or address.is_unspecified):
-                return f"http://{address}:{port}/"
+        candidates = [
+            ipaddress.IPv4Address(sockaddr[0]) for _f, _t, _p, _n, sockaddr in addresses
+        ]
+        usable = [a for a in candidates
+                  if not (a.is_loopback or a.is_link_local or a.is_unspecified)]
+        # The home-network address first; a Tailscale (100.64.0.0/10) address only if alone.
+        usable.sort(key=lambda a: a in ipaddress.ip_network("100.64.0.0/10"))
+        if usable:
+            return f"http://{usable[0]}:{port}/"
     except OSError as exc:
         _console_log(f"Could not discover this PC's LAN IP: {exc}")
     _console_log("No LAN IPv4 address is available. Connect to Wi-Fi or Ethernet for network access.")
@@ -11002,11 +11317,10 @@ def main() -> int:
             f"Your data was not changed. Details are in the log:\n{LOG_FILE}"
         )
         return 1
-    server = ThreadingHTTPServer(("0.0.0.0", 0), AppHandler)
-    _host, port = server.server_address
-    url = _app_network_url(port)
+    server, port, network_access = _start_app_server()
+    url = _app_network_url(port) if network_access else f"http://127.0.0.1:{port}/"
     APP_SHUTDOWN_TOKEN = secrets.token_urlsafe(32)
-    _write_runtime_state(port, APP_SHUTDOWN_TOKEN, lan_access=True)
+    _write_runtime_state(port, APP_SHUTDOWN_TOKEN, lan_access=network_access)
     stop_scheduler = threading.Event()
     session_scheduler = threading.Thread(
         target=_session_scheduler,

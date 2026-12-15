@@ -726,6 +726,13 @@ body { font-size: 13px; }
 .market-data-parts { margin-top: 12px; }
 .log-summary { grid-template-columns: 1fr; margin-bottom: 12px; }
 .log-summary strong { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.remote-urls { grid-template-columns: 1fr; gap: 8px; margin: 12px 0; }
+.remote-urls > div { min-height: 0; padding: 8px 12px; gap: 2px; }
+.remote-urls .secondary-button { padding: 4px 10px; min-height: 0; }
+.remote-urls strong { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.remote-urls small { color: var(--text-2); font-size: 12px; }
+#remote-form .form-wide { grid-column: 1 / -1; }
+.remote-warning { margin: 12px 0 0; padding: 10px 12px; border: 1px solid var(--warn-border); border-radius: var(--radius-sm); background: var(--warn-bg); color: var(--warn); }
 .setup-glossary b { color: var(--text); font-weight: 600; }
 .automation-banner { margin: 0 0 14px; padding: 10px 14px; }
 .calendar-warning { margin-bottom: 12px; padding: 10px 14px; }

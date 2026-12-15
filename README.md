@@ -468,26 +468,34 @@ endpoint and HTTP status while live quote and P&L refreshes continue. Use
 Backtest for a saved session after market close. It is a paper test only and
 never places orders.
 
-## Access from another device on the same network
+## Access from another device (home Wi-Fi or Tailscale)
 
-The application listens on all IPv4 interfaces and opens a LAN-IP URL, for
-example `http://192.168.29.32:43210/`, rather than a localhost URL. Start or
-restart the app, then copy the exact URL (including its port) from the browser
-to another device on the same Wi-Fi or Ethernet network. The automatically
-assigned port may change when the app restarts, and DHCP may change the IP.
-If no LAN address is available, the app logs a warning and opens locally.
+Settings → **Remote access** controls this. The app listens on a fixed port,
+**47820** by default (changeable there; 8765 is reserved for the Dhan
+callback). If that port is busy it falls back to a free one for that run and
+says so in the tab. With **Allow other devices** on (the default, as before)
+it listens on all IPv4 interfaces; off, it listens on this PC only. Port and
+on/off changes apply after a restart.
 
-Windows Firewall must allow the app's executable (or the virtual environment's
-Python executable when running from source) on **Private networks**. If the
-other device cannot connect, check the firewall and whether guest Wi-Fi or
-router client isolation blocks communication between devices. The host PC
-must remain running. No firewall rules are changed automatically.
+Set a **password** before opening the app from outside. Other devices then get
+a sign-in page; a correct password sets an HttpOnly cookie valid for 30 days.
+Five wrong passwords in five minutes lock that device out for a few minutes.
+Changing or removing the password signs every other device out. The PC that
+runs the app never needs the password, and only that PC can change these
+settings. The password is stored as a salted PBKDF2 hash.
 
-**Trusted networks only:** the app has no separate LAN-user login; connected
-devices can access its data and controls, not just a read-only dashboard.
-Do not expose or port-forward it to the internet, or allow it on public
-networks. HTTP is not encrypted. Dhan's OAuth callback remains loopback-only;
-complete Dhan authorization in a browser on the PC running the app.
+The installer adds Windows Firewall rules for `KryllixTrade.exe`: allowed from
+the local subnet and from the Tailscale range `100.64.0.0/10`, on any network
+type (Windows often marks a home Wi-Fi or the Tailscale adapter Public). It first
+removes any older rule for the program, including a "Block" left by a past
+firewall prompt. Uninstall removes them.
+
+For use away from home, install Tailscale on both devices, sign in to the same
+account, and open `http://<this PC's 100.x Tailscale address>:47820/` — the tab
+shows the exact address with a Copy button. See [REMOTE-ACCESS.md](REMOTE-ACCESS.md).
+Do not port-forward the app on your router: HTTP is not encrypted, and
+Tailscale already encrypts the connection. Dhan's OAuth callback remains
+loopback-only; complete Dhan authorization on the PC running the app.
 The isolated PowerShell mock demo remains local-only.
 
 ## Development
@@ -530,6 +538,9 @@ variable. Run the focused backend tests with
 `.\.venv\Scripts\python.exe -m unittest -v`.
 
 ## Release artifacts (installer and portable zip)
+
+GitHub can build these for you on every branch push and every `v*` tag; see
+[GITHUB-BUILD.md](GITHUB-BUILD.md).
 
 **Code signing:** to stop the Windows "Unknown publisher" warning on other PCs, sign
 releases with a code-signing certificate. See [SIGNING.md](SIGNING.md) for which

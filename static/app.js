@@ -276,6 +276,10 @@ async function request(path, options = {}) {
     throw new Error(`Unexpected server response (${response.status}).`);
   }
   if (!response.ok) {
+    if (response.status === 401 && result.signin_required) {
+      window.location.reload();
+      throw new Error(result.error || "Sign in again.");
+    }
     if (response.status === 403 && result.license_required) {
       applyLicenseStatus({ active: false, message: result.error });
     }
@@ -601,8 +605,86 @@ async function refreshLogInfo() {
   open.title = info.can_open ? "" : "Available on the PC that runs Kryllix Trade";
 }
 
+function remoteUrlRow(label, url, note = "") {
+  const row = document.createElement("div");
+  const title = document.createElement("span");
+  title.textContent = label;
+  const value = document.createElement("strong");
+  const link = document.createElement("span");
+  link.textContent = url;
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "secondary-button";
+  copy.textContent = "Copy";
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      notify("Address copied.");
+    } catch {
+      notify(`Copy this address: ${url}`, "alert");
+    }
+  });
+  value.append(link, copy);
+  row.append(title, value);
+  if (note) {
+    const small = document.createElement("small");
+    small.textContent = note;
+    row.append(small);
+  }
+  return row;
+}
+
+function renderRemoteAccess(info) {
+  state.remoteAccess = info;
+  const thisPc = info.is_this_pc;
+  setText("#remote-badge", !info.network_access ? "This PC only" : info.password_set ? "On · password set" : "On · no password");
+  const urls = document.querySelector("#remote-urls");
+  urls.replaceChildren();
+  urls.append(remoteUrlRow("On this PC", info.urls.this_pc));
+  info.urls.tailscale.forEach((url) => urls.append(remoteUrlRow("From anywhere with Tailscale", url, "Open this on a phone or PC signed in to the same Tailscale account, with Tailscale switched on.")));
+  info.urls.lan.forEach((url) => urls.append(remoteUrlRow("On your home Wi-Fi", url, "Works only on the same network as this PC.")));
+  if (info.network_access && !info.urls.tailscale.length) {
+    const row = document.createElement("div");
+    row.innerHTML = "<span>From anywhere with Tailscale</span><small>No Tailscale address found on this PC. Install Tailscale, sign in and switch it on, then reopen this tab.</small>";
+    urls.append(row);
+  }
+  const warnings = [];
+  if (info.network_access && !info.password_set) warnings.push("No password is set, so anyone who can reach this PC can open the app. Set a password before you use it from outside.");
+  if (info.port_fallback) warnings.push(`Port ${info.app_port} was busy, so the app is using ${info.active_port} for now. Choose another port or close the program that uses it, then restart Kryllix Trade.`);
+  if (info.restart_needed) warnings.push("Restart Kryllix Trade to use the new setting.");
+  const warning = document.querySelector("#remote-warning");
+  warning.textContent = warnings.join(" ");
+  warning.hidden = !warnings.length;
+  const form = document.querySelector("#remote-form");
+  document.querySelector("#remote-network").checked = info.network_access;
+  form.querySelector("#remote-port").value = info.app_port;
+  form.querySelector("#remote-password").value = "";
+  form.querySelector("#remote-password").placeholder = info.password_set ? "Leave blank to keep the current password" : "At least 8 characters";
+  form.querySelectorAll("input, button").forEach((control) => { control.disabled = !thisPc; });
+  document.querySelector("#remote-network").disabled = !thisPc;
+  form.querySelector("#remote-clear-password").hidden = !info.password_set;
+  setText("#remote-help", thisPc
+    ? "Set a password before you open the app from outside. Other devices are asked for it once, then stay signed in for 30 days on that browser. Changing the password signs every other device out. This PC never needs it. Switching off refuses other devices straight away. Switching on, or a new port, takes effect after you restart Kryllix Trade."
+    : "These settings can be changed only on the PC that runs Kryllix Trade.");
+  document.querySelector("#remote-signout-row").hidden = thisPc || !info.password_set;
+}
+
+async function refreshRemoteAccess() {
+  renderRemoteAccess(await request("/api/remote-access"));
+}
+
+async function saveRemoteAccess(payload, message) {
+  try {
+    renderRemoteAccess(await request("/api/remote-access", { method: "POST", body: JSON.stringify(payload) }));
+    notify(state.remoteAccess.restart_needed ? `${message} Restart Kryllix Trade to apply it.` : message);
+  } catch (error) {
+    notify(error.message, "error");
+  }
+}
+
 function selectSettingsTab(name) {
   if (name === "logs") refreshLogInfo().catch((error) => notify(error.message, "error"));
+  if (name === "remote") refreshRemoteAccess().catch((error) => notify(error.message, "error"));
   document.querySelectorAll("[data-settings-tab]").forEach((button) =>
     button.classList.toggle("active", button.dataset.settingsTab === name));
   document.querySelectorAll("[data-settings-panel]").forEach((panel) => {
@@ -2367,6 +2449,43 @@ document.querySelectorAll("[data-strategy-switch]").forEach((toggle) => toggle.a
     notify(error.message, "error");
   }
 }));
+document.querySelector("#remote-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const payload = {
+    network_access: document.querySelector("#remote-network").checked,
+    app_port: Number(form.querySelector("#remote-port").value),
+  };
+  const password = form.querySelector("#remote-password").value;
+  if (password) payload.password = password;
+  saveRemoteAccess(payload, password ? "Saved. Other devices now need the new password." : "Saved.");
+});
+// Like every other switch, this one saves as soon as it changes.
+document.querySelector("#remote-network").addEventListener("change", async (event) => {
+  const toggle = event.currentTarget;
+  try {
+    renderRemoteAccess(await request("/api/remote-access", {
+      method: "POST",
+      body: JSON.stringify({ network_access: toggle.checked }),
+    }));
+    notify(toggle.checked
+      ? (state.remoteAccess.restart_needed ? "Other devices allowed. Restart Kryllix Trade to apply it." : "Other devices allowed.")
+      : "Only this PC can open the app now. Other devices are refused straight away.");
+  } catch (error) {
+    toggle.checked = !toggle.checked;
+    notify(error.message, "error");
+  }
+});
+document.querySelector("#remote-clear-password").addEventListener("click", () => {
+  saveRemoteAccess({ password: "" }, "Password removed.");
+});
+document.querySelector("#remote-signout").addEventListener("click", async () => {
+  try {
+    await request("/api/remote/logout", { method: "POST", body: "{}" });
+  } finally {
+    window.location.reload();
+  }
+});
 document.querySelector("#open-log-folder").addEventListener("click", async () => {
   try {
     const result = await request("/api/logs/open", { method: "POST", body: "{}" });

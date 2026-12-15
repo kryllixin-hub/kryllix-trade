@@ -80,7 +80,19 @@ Name: "{group}\Kryllix Trade"; Filename: "{app}\KryllixTrade.exe"; IconFilename:
 Name: "{autodesktop}\Kryllix Trade"; Filename: "{app}\KryllixTrade.exe"; IconFilename: "{app}\KryllixTrade.exe"; IconIndex: 0; Tasks: desktopicon
 
 [Run]
+; Windows Firewall: let other devices reach the app only when it is switched on in
+; Settings > Remote access (the app itself listens on this PC only otherwise).
+; Any older or auto-created rule for this program (including a "Block" from a past
+; firewall prompt) is removed first, then: devices on the same local network, plus the
+; Tailscale range 100.64.0.0/10, on any network type, because Windows often marks a home
+; Wi-Fi or the Tailscale adapter as Public. The password in Remote access still protects every request.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=all program=""{app}\KryllixTrade.exe"""; Flags: runhidden; StatusMsg: "Setting up Windows Firewall..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Kryllix Trade"" dir=in action=allow program=""{app}\KryllixTrade.exe"" protocol=TCP remoteip=localsubnet profile=any enable=yes"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Kryllix Trade (Tailscale)"" dir=in action=allow program=""{app}\KryllixTrade.exe"" protocol=TCP remoteip=100.64.0.0/10 profile=any enable=yes"; Flags: runhidden
 Filename: "{app}\KryllixTrade.exe"; Description: "Launch Kryllix Trade"; Flags: postinstall nowait skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=all program=""{app}\KryllixTrade.exe"""; Flags: runhidden; RunOnceId: "RemoveFirewallRules"
 
 [Code]
 var
