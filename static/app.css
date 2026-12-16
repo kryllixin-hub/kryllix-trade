@@ -943,9 +943,9 @@ td { padding: 7px 10px; }
   .app-shell { padding-top: 0; }
   .main-area { margin: 0; padding: 0; }
   .view { display: none !important; padding: 0; }
-  #view-overview.view.active { display: block !important; }
+  #view-overview.view.active, #view-buy-overview.view.active { display: block !important; }
   .page-heading { margin-bottom: 15px; }
-  .setup-card, .metric-card, .expiry-panel { break-inside: avoid; }
+  .setup-card, .metric-card, .expiry-panel, .gap-reference-panel { break-inside: avoid; }
   .section-heading { break-after: avoid; }
 }
 

@@ -6650,5 +6650,13 @@ class ErrorHandlingAndLogTests(unittest.TestCase):
         self.assertNotIn("GET /x 200", stream.getvalue())
 
 
+class PrintStylesheetTests(unittest.TestCase):
+    def test_print_css_keeps_option_buying_overview_visible(self) -> None:
+        css = (Path(__file__).resolve().parent / "static" / "app.css").read_text(encoding="utf-8")
+        print_block = css.split("@media print", 1)[1]
+        self.assertIn("#view-overview.view.active", print_block)
+        self.assertIn("#view-buy-overview.view.active", print_block)
+
+
 if __name__ == "__main__":
     unittest.main()
