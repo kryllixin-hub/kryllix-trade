@@ -6439,6 +6439,19 @@ class AppUpdateTests(unittest.TestCase):
         self.assertEqual(service.call_args.kwargs["extra"], {"asset_id": "77"})
         self.assertIn("/SILENT", startfile.call_args[0][2])
         self.assertIn("/RELAUNCH=1", startfile.call_args[0][2])
+        self.assertIn('/LOG="', startfile.call_args[0][2])
+
+    def test_installer_log_is_reviewed_after_restart(self) -> None:
+        app.UPDATE_DIR.mkdir(parents=True)
+        log = app.UPDATE_DIR / "install.log"
+        log.write_text("2026-12-16 19:42:40.1   Log opened.\n2026-12-16 19:42:41.0   Installation process succeeded.\n")
+        app._review_last_install()
+        self.assertIsNone(app.UPDATE_STATE["install_error"])
+        self.assertFalse(log.exists())
+        log.write_text("2026-12-16 19:42:40.1   Log opened.\n2026-12-16 19:42:41.0   Fatal exception during installation process (EAbort):\n")
+        app._review_last_install()
+        self.assertIn("did not finish: Fatal exception", app.UPDATE_STATE["install_error"])
+        self.assertTrue((app.UPDATE_DIR / "install-last.log").exists())
 
     def test_tray_offers_the_update(self) -> None:
         controller = app._TrayController("http://127.0.0.1:1/", lambda: None, self.db_path)

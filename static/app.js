@@ -245,6 +245,9 @@ function setHtml(selector, html) {
 }
 
 function notify(message, type = "success") {
+  // While the app restarts for an update, lost-connection errors are expected; the
+  // update banner explains what is happening instead.
+  if (state.upgrading && type === "error") return;
   const notice = document.querySelector("#notice");
   notice.textContent = message;
   notice.className = `notice ${type}`;
@@ -691,6 +694,7 @@ function checkedLabel(value) {
 
 function renderUpdate(info) {
   state.update = info;
+  if (state.upgrading) return;
   const latest = info.latest;
   const available = info.available;
   const version = latest?.version;
@@ -738,10 +742,59 @@ async function installUpdate() {
   }
   try {
     renderUpdate(await request("/api/update/install", { method: "POST", body: "{}" }));
-    notify("Downloading the update. Kryllix Trade will close, upgrade and open again.");
+    waitForUpgrade(info.current_version, info.latest.version);
   } catch (error) {
     notify(error.message, "error");
   }
+}
+
+// Shows progress while the installer replaces the app, then reloads the page on the
+// new version. Works from another device too, as long as it can reach this PC.
+function waitForUpgrade(fromVersion, toVersion) {
+  state.upgrading = true;
+  const banner = document.querySelector("#update-banner");
+  banner.hidden = false;
+  document.querySelector("#update-banner-more").hidden = true;
+  document.querySelector("#update-banner-install").hidden = true;
+  setText("#update-banner-title", `Upgrading to Kryllix Trade ${toVersion}…`);
+  setText("#update-banner-detail", "Downloading, then the app closes and opens again by itself. This page reloads when it is back. Windows may ask for permission on the PC.");
+  const started = Date.now();
+  let sawRestart = false;
+  const timer = window.setInterval(async () => {
+    try {
+      const response = await fetch("/api/version", { cache: "no-store" });
+      const { version } = await response.json();
+      if (version !== fromVersion) {
+        window.clearInterval(timer);
+        setText("#update-banner-title", `Updated to ${version}. Reloading…`);
+        window.setTimeout(() => window.location.reload(), 800);
+        return;
+      }
+      if (sawRestart) {
+        // Back on the old version: the installer did not finish.
+        window.clearInterval(timer);
+        state.upgrading = false;
+        await refreshUpdate().catch(quietError);
+        notify("The update did not finish. See Settings → Updates for the reason.", "error");
+        return;
+      }
+      const status = await (await fetch("/api/update", { cache: "no-store" })).json();
+      if (!status.installing && status.install_error) {
+        window.clearInterval(timer);
+        state.upgrading = false;
+        renderUpdate(status);
+        notify(status.install_error, "error");
+      }
+    } catch {
+      sawRestart = true; // the app is closed while the installer runs
+    }
+    if (Date.now() - started > 4 * 60 * 1000) {
+      window.clearInterval(timer);
+      state.upgrading = false;
+      setText("#update-banner-title", "The update is taking longer than expected");
+      setText("#update-banner-detail", "Check the PC: Windows may be waiting for permission. Reload this page when Kryllix Trade is running again.");
+    }
+  }, 2000);
 }
 
 function openUpdates() {

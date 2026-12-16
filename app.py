@@ -11111,7 +11111,32 @@ def _announce_update(latest: dict[str, Any], path: Path | None = None) -> None:
             pass
 
 
+def _review_last_install() -> None:
+    """After an in-app update, read the installer's log once: a failure is shown in
+    Settings > Updates and copied into the app log, so it can be diagnosed later."""
+    install_log = UPDATE_DIR / "install.log"
+    try:
+        text = install_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if any("Installation process succeeded" in line for line in lines):
+        _console_log(f"Update installed: now running {APP_VERSION}.", level=logging.INFO)
+    else:
+        failures = [line for line in lines if re.search(r"error|fail|abort|cancel|exception", line, re.I)]
+        detail = (failures or lines or ["The installer stopped without a reason."])[-1]
+        detail = re.sub(r"^\d{4}-\d\d-\d\d [\d:.]+\s+", "", detail)[:300]
+        _console_log("Update did not finish. Installer log:\n  " + "\n  ".join(lines[-25:]), level=logging.WARNING)
+        with _UPDATE_LOCK:
+            UPDATE_STATE["install_error"] = f"The last update did not finish: {detail}"
+    try:
+        install_log.replace(UPDATE_DIR / "install-last.log")
+    except OSError:
+        pass
+
+
 def _update_scheduler(stop: threading.Event) -> None:
+    _review_last_install()
     if stop.wait(UPDATE_FIRST_CHECK_SECONDS):
         return
     while True:
@@ -11177,7 +11202,12 @@ def install_update() -> dict[str, Any]:
                 raise RequestError("The license service did not return a download link. Try again in a minute.")
             installer = _download_update(latest, link)
             _console_log(f"Starting the installer for {latest['version']}", level=logging.INFO)
-            os.startfile(str(installer), "open", "/SILENT /SP- /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1")  # type: ignore[attr-defined]
+            install_log = UPDATE_DIR / "install.log"
+            install_log.unlink(missing_ok=True)
+            os.startfile(  # type: ignore[attr-defined]
+                str(installer), "open",
+                f'/SILENT /SP- /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1 /LOG="{install_log}"',
+            )
         except (RequestError, OSError, sqlite3.Error) as exc:
             message = str(exc) if isinstance(exc, RequestError) else f"The update could not start: {exc}"
             _console_log(f"Update install failed: {message}", level=logging.WARNING)
