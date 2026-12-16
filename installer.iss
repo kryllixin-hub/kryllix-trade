@@ -90,11 +90,18 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Kryllix Trade"" dir=in action=allow program=""{app}\KryllixTrade.exe"" protocol=TCP remoteip=localsubnet profile=any enable=yes"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Kryllix Trade (Tailscale)"" dir=in action=allow program=""{app}\KryllixTrade.exe"" protocol=TCP remoteip=100.64.0.0/10 profile=any enable=yes"; Flags: runhidden
 Filename: "{app}\KryllixTrade.exe"; Description: "Launch Kryllix Trade"; Flags: postinstall nowait skipifsilent
+; An in-app update runs this installer silently with /RELAUNCH=1, so start the app again after it.
+Filename: "{app}\KryllixTrade.exe"; Flags: nowait; Check: RelaunchAfterUpdate
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=all program=""{app}\KryllixTrade.exe"""; Flags: runhidden; RunOnceId: "RemoveFirewallRules"
 
 [Code]
+function RelaunchAfterUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
+
 var
   KeepApplicationData: Boolean;
   ClearDhanCredentials: Boolean;

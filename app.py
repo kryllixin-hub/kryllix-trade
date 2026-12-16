@@ -463,17 +463,22 @@ def _request_license_validation(
     machine_id: str,
     *,
     activate: bool = False,
+    action: str = "",
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "email": email,
+        "license": license_key,
+        "machine_id": machine_id,
+        "activate": activate,
+        "currentVersion": APP_VERSION,
+    }
+    if action:
+        payload.update(extra or {}, action=action)
     request = urllib.request.Request(
         service_url,
         data=json.dumps(
-            {
-                "email": email,
-                "license": license_key,
-                "machine_id": machine_id,
-                "activate": activate,
-                "currentVersion": APP_VERSION,
-            },
+            payload,
             separators=(",", ":"),
         ).encode("utf-8"),
         headers={
@@ -509,6 +514,10 @@ def _request_license_validation(
         "message": message[:240] if isinstance(message, str) else "",
         "end_date": expiry[:32] if isinstance(expiry, str) else "",
         "name": name[:120] if isinstance(name, str) else "",
+        # Update answers (license service actions "update_check" / "update_download").
+        "has_update_info": "update" in result,
+        "update": result.get("update") if isinstance(result.get("update"), dict) else None,
+        "download_url": result.get("download_url") if isinstance(result.get("download_url"), str) else "",
     }
 
 
@@ -9852,6 +9861,9 @@ class AppHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/version":
             self._send_json(HTTPStatus.OK, {"name": APP_NAME, "version": APP_VERSION})
             return
+        if parsed.path == "/api/update":
+            self._send_json(HTTPStatus.OK, {**_update_status(), "is_this_pc": _is_this_pc(self.client_address[0])})
+            return
         if parsed.path == "/api/remote-access":
             with connect_db() as db:
                 self._send_json(HTTPStatus.OK, _remote_access_status(db, self.client_address[0]))
@@ -10154,6 +10166,15 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.send_header("Set-Cookie", f"{REMOTE_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if path in ("/api/update/check", "/api/update/install"):
+                if path == "/api/update/install" and not _is_this_pc(self.client_address[0]):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "error": "Install updates on the PC running Kryllix Trade.",
+                    })
+                    return
+                result = check_for_update() if path == "/api/update/check" else install_update()
+                self._send_json(HTTPStatus.OK, {**result, "is_this_pc": _is_this_pc(self.client_address[0])})
                 return
             if path == "/api/logs/open":
                 if not _is_this_pc(self.client_address[0]):
@@ -10955,6 +10976,219 @@ def _set_autostart(enabled: bool) -> None:
                 pass
 
 
+# ---------------------------------------------------------------------------
+# App updates: published GitHub Releases
+# ---------------------------------------------------------------------------
+# Releases live in a PRIVATE GitHub repository. The app never holds a GitHub token: it asks
+# the license service (Apps Script), which checks the license and then reads the newest
+# *published* release with a token kept in its Script Properties. Drafts are never offered.
+UPDATE_CHECK_SECONDS = 6 * 3600
+UPDATE_FIRST_CHECK_SECONDS = 60
+UPDATE_DIR = DATA_DIR / "updates"
+_UPDATE_LOCK = threading.Lock()
+UPDATE_STATE: dict[str, Any] = {
+    "checked_at": None, "latest": None, "error": None, "installing": False, "install_error": None,
+}
+UPDATE_LISTENERS: list[Any] = []
+
+
+def _license_update_request(action: str, path: Path | None = None, **extra: Any) -> dict[str, Any]:
+    with connect_db(path or DB_PATH) as db:
+        credentials = _load_license_credentials(db)
+    if credentials is None:
+        raise RequestError("Activate your license to get updates.")
+    result = _request_license_validation(
+        _validate_license_service_url(LICENSE_SERVICE_URL),
+        credentials["email"], credentials["license_key"], credentials["machine_id"],
+        action=action, extra=extra,
+    )
+    if not result["active"]:
+        raise RequestError(result["message"] or "Updates need an active license.")
+    return result
+
+
+def _version_tuple(version: str) -> tuple[int, ...] | None:
+    text = str(version or "").strip().lstrip("vV")
+    if not re.fullmatch(r"\d+(\.\d+){1,3}", text):
+        return None
+    parts = [int(part) for part in text.split(".")]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _update_available(latest: dict[str, Any] | None) -> bool:
+    current, newer = _version_tuple(APP_VERSION), _version_tuple((latest or {}).get("version", ""))
+    return bool(current and newer and newer > current and latest.get("asset_id"))
+
+
+def _can_install_update() -> bool:
+    return os.name == "nt" and bool(getattr(sys, "frozen", False))
+
+
+def _update_status() -> dict[str, Any]:
+    with _UPDATE_LOCK:
+        state = dict(UPDATE_STATE)
+    latest = state["latest"]
+    return {
+        "configured": True,
+        "current_version": APP_VERSION,
+        "available": _update_available(latest),
+        "latest": latest,
+        "checked_at": state["checked_at"],
+        "error": state["error"],
+        "installing": state["installing"],
+        "install_error": state["install_error"],
+        "can_install": _can_install_update(),
+    }
+
+
+def _parse_update(update: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The license service's summary of the newest published release."""
+    if not update or not _version_tuple(str(update.get("version", ""))):
+        return None
+    asset_id = str(update.get("asset_id") or "")
+    sha256 = str(update.get("sha256") or "").lower()
+    return {
+        "version": str(update["version"]).lstrip("vV"),
+        "title": str(update.get("title") or f"{APP_NAME} {update['version']}")[:200],
+        "notes": str(update.get("notes") or "")[:4000],
+        "published_at": update.get("published_at"),
+        "asset_id": asset_id if asset_id.isdigit() else "",
+        "file_name": str(update.get("file_name") or "")[:200],
+        "size": int(update.get("size") or 0),
+        "sha256": sha256 if re.fullmatch(r"[0-9a-f]{64}", sha256) else "",
+    }
+
+
+def check_for_update(path: Path | None = None) -> dict[str, Any]:
+    latest, error = None, None
+    try:
+        result = _license_update_request("update_check", path)
+        if not result["has_update_info"]:
+            error = "Updates need the newest license service. Paste the new license-service.gs into Apps Script and deploy a new version."
+        else:
+            latest = _parse_update(result["update"])
+    except RequestError as exc:
+        error = str(exc)
+    except sqlite3.Error:
+        error = "Could not read the license on this PC."
+    if error:
+        _console_log(f"Update check: {error}", level=logging.INFO)
+    with _UPDATE_LOCK:
+        UPDATE_STATE["checked_at"] = datetime.now(IST).isoformat(timespec="seconds")
+        UPDATE_STATE["error"] = error
+        if error is None:
+            UPDATE_STATE["latest"] = latest
+    status = _update_status()
+    if status["available"]:
+        _announce_update(status["latest"], path)
+    return status
+
+
+def _announce_update(latest: dict[str, Any], path: Path | None = None) -> None:
+    """One desktop notification per new version, even across restarts."""
+    try:
+        with connect_db(path or DB_PATH) as db:
+            row = db.execute("SELECT value FROM settings WHERE key = 'update_notified_version'").fetchone()
+            if row and json.loads(row["value"]) == latest["version"]:
+                return
+            db.execute(
+                "INSERT INTO settings (key, value) VALUES ('update_notified_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps(latest["version"]),),
+            )
+    except sqlite3.Error:
+        return
+    _console_log(f"Update available: {APP_VERSION} -> {latest['version']}", level=logging.INFO)
+    _send_desktop_notification(
+        f"{APP_NAME} {latest['version']} is available",
+        "Open the app, or right-click the tray icon, to install it.",
+        "app-update",
+    )
+    for listener in list(UPDATE_LISTENERS):
+        try:
+            listener()
+        except Exception:  # a tray refresh must never stop the check
+            pass
+
+
+def _update_scheduler(stop: threading.Event) -> None:
+    if stop.wait(UPDATE_FIRST_CHECK_SECONDS):
+        return
+    while True:
+        try:
+            check_for_update()
+        except Exception:
+            _log_exception("Update check failed.")
+        if stop.wait(UPDATE_CHECK_SECONDS):
+            return
+
+
+def _download_update(latest: dict[str, Any], url: str) -> Path:
+    # A short-lived signed link from GitHub, fetched by the license service for this file.
+    host = urlparse(url).hostname or ""
+    if urlparse(url).scheme != "https" or not (host == "github.com" or host.endswith(".githubusercontent.com")):
+        raise RequestError("The update link is not a GitHub download, so it was not used.")
+    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+    for old in UPDATE_DIR.glob("KryllixTrade-Setup-*"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    target = UPDATE_DIR / f"KryllixTrade-Setup-{latest['version']}.exe"
+    partial = target.with_suffix(".part")
+    digest = hashlib.sha256()
+    request = urllib.request.Request(url, headers={"User-Agent": f"KryllixTrade/{APP_VERSION}"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response, partial.open("wb") as handle:
+            while chunk := response.read(1024 * 256):
+                digest.update(chunk)
+                handle.write(chunk)
+    except (urllib.error.URLError, OSError) as exc:
+        partial.unlink(missing_ok=True)
+        raise RequestError(f"The update could not be downloaded: {exc}") from exc
+    size = partial.stat().st_size
+    if (latest.get("size") and size != latest["size"]) or (
+        latest.get("sha256") and digest.hexdigest() != latest["sha256"]
+    ):
+        partial.unlink(missing_ok=True)
+        raise RequestError("The downloaded update did not match the published file, so it was not installed.")
+    partial.replace(target)
+    return target
+
+
+def install_update() -> dict[str, Any]:
+    """Downloads the published installer and starts it. The installer closes this app,
+    upgrades it (keeping all data), and starts it again."""
+    status = _update_status()
+    if not status["available"]:
+        raise RequestError("There is no newer version to install.")
+    if not status["can_install"]:
+        raise RequestError("Updates install on the Windows app. Install the new version there.")
+    with _UPDATE_LOCK:
+        if UPDATE_STATE["installing"]:
+            return _update_status()
+        UPDATE_STATE.update(installing=True, install_error=None)
+    latest = status["latest"]
+
+    def run() -> None:
+        try:
+            link = _license_update_request("update_download", asset_id=latest["asset_id"])["download_url"]
+            if not link:
+                raise RequestError("The license service did not return a download link. Try again in a minute.")
+            installer = _download_update(latest, link)
+            _console_log(f"Starting the installer for {latest['version']}", level=logging.INFO)
+            os.startfile(str(installer), "open", "/SILENT /SP- /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1")  # type: ignore[attr-defined]
+        except (RequestError, OSError, sqlite3.Error) as exc:
+            message = str(exc) if isinstance(exc, RequestError) else f"The update could not start: {exc}"
+            _console_log(f"Update install failed: {message}", level=logging.WARNING)
+            with _UPDATE_LOCK:
+                UPDATE_STATE.update(installing=False, install_error=message)
+            _send_desktop_notification(f"{APP_NAME} update", message, "app-update-failed")
+
+    threading.Thread(target=run, name="app-update", daemon=True).start()
+    return _update_status()
+
+
 class _TrayController:
     """Menu contents and actions for the system-tray icon (no windowing code here)."""
 
@@ -11001,7 +11235,14 @@ class _TrayController:
             lines, alerts = ["Status unavailable", ""], True
             strategy = {"auto_generate_session": True, "auto_save_session": False}
         separator: dict[str, Any] = {"separator": True}
+        update = _update_status()
+        update_items: list[dict[str, Any]] = []
+        if update["available"]:
+            label = (f"Installing version {update['latest']['version']}…" if update["installing"]
+                     else f"Install update: version {update['latest']['version']}")
+            update_items = [{"key": "update", "label": label, "enabled": not update["installing"]}, separator]
         return [
+            *update_items,
             {"key": "open", "label": f"Open {APP_NAME}", "default": True},
             {"key": "holdings", "label": "Market & Holdings"},
             {"key": "report", "label": "Market Report"},
@@ -11079,6 +11320,15 @@ class _TrayController:
                 _set_autostart(not _autostart_enabled())
             except (RequestError, OSError) as exc:
                 _send_desktop_notification(APP_NAME, str(exc), "tray-autostart")
+        elif key == "update":
+            try:
+                if _can_install_update():
+                    install_update()
+                    _send_desktop_notification(APP_NAME, "Downloading the update. The installer starts when it is ready.", "app-update")
+                else:
+                    webbrowser.open(self.url)
+            except RequestError as exc:
+                _send_desktop_notification(APP_NAME, str(exc), "app-update-failed")
         elif key == "exit":
             self.shutdown()
 
@@ -11176,6 +11426,7 @@ class _WindowsTray:
         if not icon:
             icon = user32.LoadIconW(None, ctypes.c_void_p(32512))
         callback_message = self.WM_USER + 20
+        refresh_message = self.WM_USER + 21
         taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
 
         def notify(action: int) -> None:
@@ -11186,7 +11437,11 @@ class _WindowsTray:
             data.uFlags = 0x1 | 0x2 | 0x4
             data.uCallbackMessage = callback_message
             data.hIcon = icon
-            data.szTip = f"{APP_NAME} — running in the background"
+            update = _update_status()
+            data.szTip = (
+                f"{APP_NAME} — update {update['latest']['version']} available" if update["available"]
+                else f"{APP_NAME} — running in the background"
+            )
             shell32.Shell_NotifyIconW(action, ctypes.byref(data))
 
         def show_menu(hwnd: int) -> None:
@@ -11225,6 +11480,9 @@ class _WindowsTray:
                 if message == taskbar_created:
                     notify(0)
                     return 0
+                if message == refresh_message:
+                    notify(1)
+                    return 0
                 if message == self.WM_CLOSE:
                     user32.DestroyWindow(hwnd)
                     return 0
@@ -11252,6 +11510,8 @@ class _WindowsTray:
             self.ready.set()
             return
         notify(0)
+        hwnd = self.hwnd
+        UPDATE_LISTENERS.append(lambda: user32.PostMessageW(hwnd, refresh_message, 0, 0))
         self.ready.set()
         message = wt.MSG()
         while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
@@ -11364,6 +11624,12 @@ def main() -> int:
         target=buying.scheduler,
         args=(stop_scheduler,),
         name="buying-scheduler",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=_update_scheduler,
+        args=(stop_scheduler,),
+        name="update-scheduler",
         daemon=True,
     ).start()
     holiday_scheduler.start()

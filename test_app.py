@@ -7,6 +7,7 @@ import urllib.error
 import sqlite3
 import tempfile
 import unittest
+import hashlib
 import os
 import re
 import threading
@@ -6341,6 +6342,121 @@ class PerformanceTests(unittest.TestCase):
                 app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 15))
             app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 16))
         self.assertEqual(prune.call_count, 2)
+
+
+class AppUpdateTests(unittest.TestCase):
+    """Updates come through the license service, so the releases repo stays private."""
+
+    UPDATE = {
+        "version": "9.1.0", "title": "Kryllix Trade 9.1.0", "notes": "Fixes", "published_at": "2026-12-16T10:00:00Z",
+        "asset_id": "77", "file_name": "KryllixTrade-Setup-9.1.0.exe", "size": 11,
+        "sha256": hashlib.sha256(b"installer!!").hexdigest(),
+    }
+    LINK = "https://release-assets.githubusercontent.com/github-production-release-asset/77?sig=x"
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "kryllix.sqlite3"
+        app.initialize_db(self.db_path)
+        patch.object(app, "APP_VERSION", "0.1.20").start()
+        patch.object(app, "UPDATE_DIR", Path(self.temp_dir.name) / "updates").start()
+        patch.object(app, "_console_log").start()
+        patch.object(app, "_load_license_credentials", return_value={
+            "email": "a@b.co", "license_key": "k", "machine_id": "0" * 32}).start()
+        self.notify = patch.object(app, "_send_desktop_notification", return_value=True).start()
+        self.addCleanup(patch.stopall)
+        saved = dict(app.UPDATE_STATE)
+        self.addCleanup(lambda: app.UPDATE_STATE.update(saved))
+        app.UPDATE_STATE.update(checked_at=None, latest=None, error=None, installing=False, install_error=None)
+
+    def _service(self, update=None, active=True, has_update=True, link=""):
+        return {"active": active, "message": "" if active else "This license has been deactivated.",
+                "end_date": "", "name": "", "has_update_info": has_update, "update": update, "download_url": link}
+
+    def _download(self, body):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        chunks = iter([body])
+        response.read.side_effect = lambda size=-1: next(chunks, b"")
+        return response
+
+    def test_versions_compare_numerically(self) -> None:
+        self.assertGreater(app._version_tuple("v0.1.20"), app._version_tuple("0.1.9.99"))
+        self.assertEqual(app._version_tuple("0.2"), (0, 2, 0, 0))
+        self.assertIsNone(app._version_tuple("dev"))
+
+    def test_license_service_is_asked_and_update_announced_once(self) -> None:
+        with patch.object(app, "_request_license_validation", return_value=self._service(self.UPDATE)) as service:
+            status = app.check_for_update(self.db_path)
+            app.check_for_update(self.db_path)
+        self.assertEqual(service.call_args.kwargs["action"], "update_check")
+        self.assertTrue(status["available"])
+        self.assertEqual(status["latest"]["version"], "9.1.0")
+        self.assertEqual(self.notify.call_count, 1)
+
+    def test_same_version_or_nothing_published_is_not_offered(self) -> None:
+        for update in ({**self.UPDATE, "version": "0.1.20"}, None):
+            with patch.object(app, "_request_license_validation", return_value=self._service(update)):
+                self.assertFalse(app.check_for_update(self.db_path)["available"])
+        self.notify.assert_not_called()
+
+    def test_inactive_license_or_old_service_explains_why(self) -> None:
+        with patch.object(app, "_request_license_validation", return_value=self._service(active=False)):
+            self.assertIn("deactivated", app.check_for_update(self.db_path)["error"])
+        with patch.object(app, "_request_license_validation", return_value=self._service(has_update=False)):
+            self.assertIn("license-service.gs", app.check_for_update(self.db_path)["error"])
+
+    def test_offline_check_keeps_the_last_answer(self) -> None:
+        with patch.object(app, "_request_license_validation", return_value=self._service(self.UPDATE)):
+            app.check_for_update(self.db_path)
+        with patch.object(app, "_request_license_validation", side_effect=app.RequestError("Could not reach")):
+            status = app.check_for_update(self.db_path)
+        self.assertTrue(status["available"])
+        self.assertIn("Could not reach", status["error"])
+
+    def test_download_is_verified_before_it_runs(self) -> None:
+        latest = app._parse_update(self.UPDATE)
+        with patch.object(app.urllib.request, "urlopen", return_value=self._download(b"installer!!")):
+            self.assertEqual(app._download_update(latest, self.LINK).read_bytes(), b"installer!!")
+        with patch.object(app.urllib.request, "urlopen", return_value=self._download(b"tampered!!!")), \
+                self.assertRaisesRegex(app.RequestError, "did not match"):
+            app._download_update(latest, self.LINK)
+        with self.assertRaisesRegex(app.RequestError, "not a GitHub download"):
+            app._download_update(latest, "https://example.com/KryllixTrade-Setup.exe")
+
+    def test_install_gets_a_fresh_link_and_starts_the_silent_installer(self) -> None:
+        with patch.object(app, "_request_license_validation", return_value=self._service(self.UPDATE)):
+            app.check_for_update(self.db_path)
+        started = threading.Event()
+        startfile = MagicMock(side_effect=lambda *args: started.set())
+        with patch.object(app, "_can_install_update", return_value=True), \
+                patch.object(app, "_request_license_validation", return_value=self._service(link=self.LINK)) as service, \
+                patch.object(app.os, "startfile", startfile, create=True), \
+                patch.object(app.urllib.request, "urlopen", return_value=self._download(b"installer!!")):
+            app.install_update()
+            self.assertTrue(started.wait(5))
+        self.assertEqual(service.call_args.kwargs["extra"], {"asset_id": "77"})
+        self.assertIn("/SILENT", startfile.call_args[0][2])
+        self.assertIn("/RELAUNCH=1", startfile.call_args[0][2])
+
+    def test_tray_offers_the_update(self) -> None:
+        controller = app._TrayController("http://127.0.0.1:1/", lambda: None, self.db_path)
+        self.assertNotEqual(controller.menu()[0]["key"], "update")
+        with patch.object(app, "_request_license_validation", return_value=self._service(self.UPDATE)):
+            app.check_for_update(self.db_path)
+        self.assertEqual(controller.menu()[0]["label"], "Install update: version 9.1.0")
+
+    def test_license_request_carries_the_action(self) -> None:
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps({"active": True, "update": self.UPDATE}).encode()
+        with patch.object(app.urllib.request, "urlopen", return_value=response) as urlopen:
+            result = app._request_license_validation("https://script.google.com/x", "a@b.co", "k", "0" * 32,
+                                                     action="update_download", extra={"asset_id": "77"})
+        sent = json.loads(urlopen.call_args[0][0].data)
+        self.assertEqual((sent["action"], sent["asset_id"]), ("update_download", "77"))
+        self.assertTrue(result["has_update_info"])
 
 
 class RemoteAccessTests(unittest.TestCase):
