@@ -1,6 +1,10 @@
 import base64
 import io
 import json
+import logging
+import socket
+import urllib.error
+import sqlite3
 import tempfile
 import unittest
 import os
@@ -17,7 +21,7 @@ from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, call, patch
 
 import app
-
+import buying
 
 class StrategyTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -91,13 +95,24 @@ class StrategyTests(unittest.TestCase):
         self.assertFalse(complete)
         self.assertEqual(stored[0]["high"], 105)
         self.assertEqual(stored[0]["source"], "dhan_intraday")
+        # A thin contract: Dhan's full-day answer for a finished day has only the minutes
+        # that traded. Nothing more can arrive, so it is saved as final and not asked again.
         with patch.object(app, "_dhan_intraday_option_bars", return_value={day: [candle]}) as fetch:
             for _ in range(2):
                 app._cached_market_bars(
                     self.db_path, MagicMock(), "123", day, day,
                     exchange_segment="NSE_FNO", instrument="OPTIDX"
                 )
-        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_count, 1)
+        # A partial window (09:15-09:30) of a past day is not final: the full day is fetched later.
+        other = date(2026, 12, 2)
+        early = {**candle, "timestamp": int(datetime(2026, 12, 2, 9, 15, tzinfo=app.IST).timestamp())}
+        with patch.object(app, "_dhan_intraday_option_bars", return_value={other: [early]}):
+            app._cached_market_bars(
+                self.db_path, MagicMock(), "124", other, other, exchange_segment="NSE_FNO",
+                instrument="OPTIDX", end_time=datetime(2026, 12, 2, 9, 30, tzinfo=app.IST))
+        with app.connect_db(self.db_path) as db:
+            self.assertFalse(app._load_market_candles(db, "124", "NSE_FNO", "OPTIDX", other)[1])
 
     def test_market_cache_does_not_rerequest_a_past_day_dhan_reported_empty(self) -> None:
         day = date(2026, 12, 1)
@@ -155,6 +170,41 @@ class StrategyTests(unittest.TestCase):
             (1, 2, 1),
         )
         self.assertEqual(cache["latest_failure"]["error_message"], "HTTP 429")
+
+    def test_no_internet_is_an_offline_pause_not_a_failed_download(self) -> None:
+        offline = urllib.error.URLError(socket.gaierror(11001, "getaddrinfo failed"))
+        with patch.object(app.urllib.request, "urlopen", side_effect=offline):
+            with self.assertRaises(app.DhanOfflineError) as raised:
+                app._request_dhan_json("https://api.dhan.co/v2/charts/intraday", method="POST", payload={})
+        self.assertIn("No internet connection", str(raised.exception))
+        self.assertNotIn("getaddrinfo", str(raised.exception))
+        now = datetime(2026, 12, 4, 16, tzinfo=app.IST)
+        with app.connect_db(self.db_path) as db:
+            db.executemany(
+                "INSERT INTO market_cache_attempts VALUES ('NSE_FNO', 'OPTIDX', ?, ?, ?, ?)",
+                [("1", "2026-12-01", now.isoformat(), app.MARKET_OFFLINE),
+                 ("2", "2026-12-02", now.isoformat(),
+                  "Could not connect to Dhan POST /charts/intraday: [Errno 11001] getaddrinfo failed."),
+                 ("3", "2026-12-03", now.isoformat(), "HTTP 429")],
+            )
+            cache = app._automation_status(db, now)["market_cache"]
+        self.assertEqual(cache["failed_attempts"], 1)
+        self.assertEqual(cache["latest_failure"]["security_id"], "3")
+
+    def test_market_cache_scheduler_backs_off_while_offline(self) -> None:
+        waits: list[int] = []
+        stop = MagicMock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = lambda seconds: waits.append(seconds) or len(waits) >= 5
+        with (
+            patch.object(app, "_license_snapshot", return_value={"active": True}),
+            patch.object(app, "_market_cache_collect_tick",
+                         side_effect=app.DhanOfflineError(app.DHAN_OFFLINE_MESSAGE)),
+            patch.dict(app.MARKET_CACHE_STATE, {"offline": False, "last_error": ""}),
+        ):
+            app._market_cache_scheduler(stop)
+            self.assertTrue(app.MARKET_CACHE_STATE["offline"])
+        self.assertEqual(waits, [60, 120, 240, 300, 300])
 
     def test_market_cache_reuses_only_complete_exact_opening_window(self) -> None:
         day = date(2026, 12, 1)
@@ -2584,7 +2634,7 @@ class StrategyTests(unittest.TestCase):
 
         self.assertEqual([item["kind"] for item in sent], ["entry"])
         self.assertIn("re-entry #2", sent[0]["title"])
-        self.assertIn("NIFTY 2-Day Premium", sent[0]["title"])
+        self.assertIn("NIFTY 2-Day Premium SELL", sent[0]["title"])
         with app.connect_db(self.db_path) as db:
             kinds = [row["kind"] for row in db.execute("SELECT kind FROM alerts ORDER BY event_time")]
         self.assertEqual(kinds, ["entry", "target", "entry"])
@@ -4897,7 +4947,7 @@ class StrategyTests(unittest.TestCase):
         ):
             self.assertEqual(app.main(), 0)
             timer.call_args.args[1]()
-        factory.assert_called_once_with(("0.0.0.0", 0), app.AppHandler)
+        factory.assert_called_once_with(("0.0.0.0", app.DEFAULT_APP_PORT), app.AppHandler)
         self.assertTrue(write_state.call_args.kwargs["lan_access"])
         browser.assert_called_once_with(url)
         self.assertEqual(tray.call_args.args[0], url)
@@ -5423,11 +5473,13 @@ class StrategyTests(unittest.TestCase):
                         option_history_requests.append(payload)
                         return {
                             "timestamp": [epoch(19)],
+                            "open": [300], "close": [300],
                             "high": [390],
                             "low": [240],
                         }
                     return {
                         "timestamp": [epoch(19), epoch(19, 1)],
+                        "open": [25200, 25200], "close": [25200, 25200],
                         "high": [25390.8, 25395],
                         "low": [25141.8, 25135],
                     }
@@ -5591,6 +5643,895 @@ class StrategyTests(unittest.TestCase):
 
         self.assertIsNone(session)
         self.assertEqual(bar_count, 0)
+
+
+def _buy_candles(day: date, prices: list[tuple[float, float, float, float]], start=(9, 15)) -> list[dict]:
+    """One-minute candles from `start`; each tuple is (open, high, low, close)."""
+    opening = datetime(day.year, day.month, day.day, *start, tzinfo=app.IST)
+    candles = []
+    for index, (open_, high, low, close) in enumerate(prices):
+        moment = opening + timedelta(minutes=index)
+        candles.append({
+            "timestamp": int(moment.timestamp()), "time": moment.isoformat(timespec="seconds"),
+            "open": open_, "high": high, "low": low, "close": close, "volume": 1,
+        })
+    return candles
+
+
+class BuyingStrategyTests(unittest.TestCase):
+    """NIFTY 2-Day Premium BUY, using the worked example in req/option-buying.xlsx."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+        app._set_license_state(active=True, message="Test license active.")
+        self.addCleanup(buying.clear_previews, str(self.db_path.expanduser().resolve()))
+
+    def test_strikes_and_levels_match_the_workbook(self) -> None:
+        strikes = buying.buffered_strikes(26142.05, 25840.2, 0.15, 50)
+        self.assertEqual((strikes["CALL"], strikes["PUT"]), (26200.0, 25800.0))
+        self.assertAlmostEqual(strikes["call_buffered"], 26181.263, places=3)
+        self.assertEqual(buying.buffered_strikes(26150, 25850.0, 0, 50)["CALL"], 26150.0)
+
+        call = buying.compute_levels(212.8, 74, buying.rules_for_week(buying.RULES, "current"))
+        self.assertEqual(call, {
+            "entry": 234.08, "target": 374.53, "main_stop": 93.63,
+            "trailing_stop": 66.6, "stop_loss": 93.63,
+        })
+        put = buying.compute_levels(158.8, 63.2, buying.rules_for_week(buying.RULES, "current"))
+        self.assertEqual((put["entry"], put["stop_loss"]), (174.68, 69.87))
+        # A TSL above the MSL becomes the stop loss (the smaller loss).
+        tight = buying.compute_levels(100, 95, buying.rules_for_week(buying.RULES, "next"))
+        self.assertEqual((tight["main_stop"], tight["trailing_stop"], tight["stop_loss"]), (58.85, 88.35, 88.35))
+        self.assertEqual(buying.rules_for_week(buying.RULES, "next")["gap_pct"], 7)
+
+    def test_contract_week_follows_the_weekday_and_holidays(self) -> None:
+        cases = {
+            date(2026, 12, 10): ("current", date(2026, 12, 15)),  # Thursday
+            date(2026, 12, 11): ("current", date(2026, 12, 15)),  # Friday
+            date(2026, 12, 9): ("current", date(2026, 12, 15)),  # Wednesday
+            date(2026, 12, 14): ("next", date(2026, 12, 22)),  # Monday
+            date(2026, 12, 15): ("next", date(2026, 12, 22)),  # Tuesday (expiry day)
+        }
+        for trade_date, (week, expiry) in cases.items():
+            self.assertEqual(buying.contract_week(trade_date), week, trade_date)
+            self.assertEqual(buying.nominal_expiry(trade_date, set()), expiry, trade_date)
+        # A Tuesday holiday moves the expiry back to Monday.
+        self.assertEqual(buying.nominal_expiry(date(2026, 12, 14), {date(2026, 12, 22)}), date(2026, 12, 21))
+        listed = [date(2026, 12, 15), date(2026, 12, 21)]
+        self.assertEqual(buying.pick_expiry(date(2026, 12, 14), {date(2026, 12, 22)}, listed), date(2026, 12, 21))
+        with self.assertRaises(app.DhanApiError):
+            buying.pick_expiry(date(2026, 12, 14), set(), [date(2026, 12, 15)])
+
+    def _hold(self, days, **overrides) -> dict:
+        params = dict(
+            entry=110, target=160, stop=80, main_stop=80, tsl_pct=10, gap_pct=10, lot_size=75,
+            entry_start=datetime_time(9, 30), session_over=True,
+            prior_lows={date(2026, 12, 8): 95.0, date(2026, 12, 9): 100.0},
+        )
+        params.update(overrides)
+        return buying.simulate_holding(days, **params)
+
+    def test_buy_breakout_enters_on_cross_and_exits_on_target_or_stop(self) -> None:
+        day = date(2026, 12, 10)
+        quiet = [(100, 101, 99, 100)] * 15  # 09:15-09:29 never fills before the start time
+
+        def run(path: list[tuple[float, float, float, float]], **kwargs) -> dict:
+            return self._hold([(day, _buy_candles(day, quiet + path))], **kwargs)
+
+        target = run([(105, 112, 104, 111), (111, 165, 110, 160)])
+        self.assertEqual((target["status"], target["exit_reason"]), ("closed", "Target"))
+        self.assertEqual((target["entry_price"], target["exit_price"]), (110, 160))
+        self.assertEqual((target["pnl_points"], target["pnl"]), (50, 3750))
+
+        stopped = run([(105, 112, 104, 111), (111, 112, 70, 75)])
+        self.assertEqual(stopped["exit_reason"], "Stop loss")
+        self.assertEqual(stopped["pnl_points"], -30)
+
+        # The crossing candle's own low may precede the fill, so it cannot stop the entry out.
+        crossing = run([(105, 112, 70, 111), (111, 120, 100, 115)])
+        self.assertEqual((crossing["status"], crossing["pnl_points"]), ("open", 5))
+
+        self.assertEqual(run([(100, 101, 99, 100), (120, 125, 119, 121)])["entry_price"], 110)
+        already_above = self._hold([(day, _buy_candles(day, [(120, 125, 119, 121)] * 15 + [(121, 130, 120, 125)] * 3))])
+        self.assertEqual(already_above["status"], "not_entered")
+        self.assertEqual(run([(100, 101, 99, 100)], session_over=False)["status"], "waiting")
+        # A holding is carried, not closed at the end of the session.
+        held = run([(105, 112, 104, 111), (111, 130, 100, 125)])
+        self.assertEqual((held["status"], held["pnl_points"]), ("open", 15))
+
+        # A stop loss is never executed before 09:30; a target is.
+        early = _buy_candles(day, [(105, 112, 70, 111), (111, 112, 70, 75)] + [(75, 76, 70, 75)] * 14 + [(75, 76, 70, 75)])
+        paused = self._hold([(day, early)], entry_start=datetime_time(9, 15))
+        self.assertEqual(paused["exit_time"][11:16], "09:30")
+        self.assertEqual(paused["exit_reason"], "Stop loss")
+
+    def test_holdings_follow_the_daily_tsl_and_gap_up_down_rules(self) -> None:
+        day1, day2 = date(2026, 12, 10), date(2026, 12, 11)
+        quiet = [(100, 101, 99, 100)] * 15
+        first = _buy_candles(day1, quiet + [(105, 112, 104, 111), (111, 115, 100, 112)])
+
+        # Open at the end of day 1: the stop for the next session is max(80, MSL 80, 99 x 0.9).
+        carried = self._hold([(day1, first)])
+        self.assertEqual((carried["status"], carried["trailing_stop"], carried["stop"]), ("open", 89.1, 89.1))
+
+        flat = [(112, 113, 111, 112)] * 16
+        stopped = self._hold([(day1, first), (day2, _buy_candles(day2, flat + [(112, 113, 88, 90)]))])
+        self.assertEqual((stopped["exit_reason"], stopped["exit_price"]), ("Stop loss", 89.1))
+        self.assertAlmostEqual(stopped["pnl"], (89.1 - 110) * 75)
+        self.assertEqual(stopped["exit_time"][:10], "2026-12-11")
+
+        gap_up = self._hold([(day1, first), (day2, _buy_candles(day2, [(170, 175, 169, 172)] * 3))])
+        self.assertEqual((gap_up["exit_reason"], gap_up["exit_price"], gap_up["market_exit"]), ("Market exit", 170, True))
+        self.assertEqual(gap_up["pnl"], 60 * 75)
+
+        # Gap down: the stop becomes window low x (1 - gap %) from 09:30 and is then used.
+        down = [(80, 82, 60, 70)] + [(70, 72, 65, 70)] * 14 + [(70, 72, 56, 60), (60, 62, 50, 55)]
+        gap_down = self._hold([(day1, first), (day2, _buy_candles(day2, down))])
+        self.assertEqual((gap_down["exit_reason"], gap_down["exit_price"]), ("Stop loss", 54.0))
+        self.assertEqual(gap_down["exit_time"][11:16], "09:31")
+        self.assertEqual(gap_down["stop_adjustments"][0]["stop"], 54.0)
+        self.assertEqual(gap_down["stop_adjustments"][0]["reason"], "gap_down")
+        self.assertEqual((gap_down["planned_stop"], gap_down["stop_adjusted"]), (80, True))
+
+        expired = self._hold([(day1, first), (day2, _buy_candles(day2, flat))], expiry=day2)
+        self.assertEqual((expired["exit_reason"], expired["exit_price"], expired["pnl"]), ("Expired", 112, 150))
+
+        self.assertEqual(buying.trailing_candidate({day1: 120.0}, day2, 10), None)
+        self.assertEqual(buying.gap_trigger(234.08, 235.0), (235, False))
+        self.assertEqual(buying.gap_trigger(234.08, 236.0), (235, True))
+
+    def _generate(self, now: datetime, call_oi: int = 120000) -> dict:
+        history = {
+            "13": {date(2026, 12, 8): {"high": 26142.05, "low": 25873.25},
+                   date(2026, 12, 9): {"high": 26041.85, "low": 25840.2}},
+            "111": {date(2026, 12, 8): {"high": 212.8, "low": 99.45},
+                    date(2026, 12, 9): {"high": 148.75, "low": 74.0}},
+            "222": {date(2026, 12, 8): {"high": 158.8, "low": 63.2},
+                    date(2026, 12, 9): {"high": 140.9, "low": 85.7}},
+        }
+        chain = {
+            f"{strike:.6f}": {
+                "ce": {"security_id": 111 if strike == 26200 else 1000 + int(strike),
+                       "last_price": 150.5, "oi": call_oi, "implied_volatility": 12.5},
+                "pe": {"security_id": 222 if strike == 25800 else 2000 + int(strike),
+                       "last_price": 90.25, "oi": 80000, "implied_volatility": 13.5},
+            }
+            for strike in range(25500, 26500, 50)
+        }
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "token"}),
+            patch.object(app, "_dhan_auto_authorization_configured", return_value=True),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_load_profile"),
+            patch.object(app, "_dhan_daily_candles", side_effect=lambda api, **kw: dict(history[str(kw["security_id"])])),
+            patch.object(app, "_expiry_dates", return_value=[date(2026, 12, 15), date(2026, 12, 22)]),
+            patch.object(app, "_option_chain", return_value=chain),
+            patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}),
+            patch.object(buying.time, "sleep"),
+        ):
+            return buying.generate_session(self.db_path, now)
+
+    def test_generate_preview_then_save_and_show_on_the_dashboard(self) -> None:
+        plan = self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))  # after the 15:45 cutoff
+        self.assertEqual((plan["session_date"], plan["data_as_of"], plan["status"]), ("2026-12-10", "2026-12-09", "preview"))
+        self.assertEqual((plan["weekday"], plan["contract_week"], plan["expiry"]), ("Thursday", "current", "2026-12-15"))
+        self.assertEqual(plan["strikes"], {"CALL": 26200.0, "PUT": 25800.0})
+        call, put = plan["legs"]["CALL"], plan["legs"]["PUT"]
+        self.assertEqual((call["label"], put["label"]), ("NIFTY 15 DEC 26200 CE", "NIFTY 15 DEC 25800 PE"))
+        self.assertEqual((call["high_2d"], call["low_2d"]), (212.8, 74.0))
+        self.assertEqual(call["levels"]["entry"], 234.08)
+        self.assertEqual(put["levels"]["entry"], 174.68)
+        self.assertEqual(len(plan["chain"]["CALL"]), 2 * buying.LADDER_SPAN + 1)
+        self.assertTrue(plan["chain"]["CALL"][buying.LADDER_SPAN]["selected"])
+
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(buying, "_now", return_value=datetime(2026, 12, 9, 16, 0, tzinfo=app.IST)),
+        ):
+            data = buying.route("GET", "/api/buying/dashboard", {"date": ["2026-12-10"]}, {})["json"]
+        self.assertEqual(data["strategy"], {"id": "nifty-two-day-premium-buying", "name": "NIFTY 2-Day Premium BUY"})
+        self.assertEqual((data["session_status"], data["session_history"][0]["status"]), ("preview", "preview"))
+        self.assertEqual(data["schedule"]["next_session_date"], "2026-12-10")
+
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}),
+        ):
+            self.assertFalse(buying.save_session(self.db_path, "2026-12-10")["already_exists"])
+            self.assertTrue(buying.save_session(self.db_path, "2026-12-10")["already_exists"])
+            data = buying.route("GET", "/api/buying/dashboard", {"date": ["2026-12-10"]}, {})["json"]
+        self.assertEqual(data["session_status"], "complete")
+        self.assertEqual(data["session"]["legs"]["CALL"]["lot_size"], 75)
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM buy_sessions").fetchone()[0], 1)
+
+        with patch.object(app, "DB_PATH", self.db_path):
+            self.assertEqual(buying.delete_session(self.db_path, "2026-12-10"), {"deleted": "2026-12-10"})
+            with self.assertRaises(app.RequestError):
+                buying.delete_session(self.db_path, "2026-12-10")
+
+    def test_open_interest_below_the_minimum_disables_that_side(self) -> None:
+        plan = self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST), call_oi=32499)
+        call, put = plan["legs"]["CALL"], plan["legs"]["PUT"]
+        self.assertEqual((call["status"], call["levels"], call["premium_bars"]), ("low_open_interest", None, []))
+        self.assertIn("32,500", call["note"])
+        self.assertEqual(put["status"], "ready")
+        self.assertTrue(buying.meets_open_interest(32500) and not buying.meets_open_interest(None))
+        self.assertEqual([record["option_type"] for record in buying._records(plan)], ["PUT"])
+
+    def test_gap_in_regenerates_a_contract_from_the_first_15_minutes(self) -> None:
+        plan = self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))
+        day = date(2026, 12, 10)
+        current = datetime(2026, 12, 10, 9, 32, tzinfo=app.IST)
+        # Original CALL ran above its entry ceiling (235) before 09:30; NIFTY's window is 26,300-26,360.
+        original = _buy_candles(day, [(200, 240, 199, 230)] * 15)
+        nifty = _buy_candles(day, [(26300, 26360, 26300, 26340)] * 15)
+        replacement = _buy_candles(day, [(150, 160, 149, 155)] * 15)
+        chain = {
+            f"{strike:.6f}": {"ce": {"security_id": 5000 + int(strike), "last_price": 160.0, "oi": 90000}}
+            for strike in range(26300, 26700, 50)
+        }
+        history = {date(2026, 12, 8): {"high": 190.0, "low": 90.0}, date(2026, 12, 9): {"high": 150.0, "low": 80.0}}
+        with (
+            patch.object(buying, "_day_candles", side_effect=lambda p, a, sid, *_: original if sid == "111" else replacement),
+            patch.object(buying, "_index_candles", return_value=nifty),
+            patch.object(app, "_option_chain", return_value=chain),
+            patch.object(app, "_dhan_daily_candles", return_value=history),
+            patch.object(buying.time, "sleep"),
+        ):
+            status, result, error = buying.compute_gap(self.db_path, MagicMock(), plan, "CALL", day, current)
+            # NIFTY 26,360 + 0.15% = 26,399.5 -> rounded up to 26,400.
+            self.assertEqual((status, error), ("triggered", ""))
+            leg = result["leg"]
+            self.assertEqual((leg["strike"], leg["security_id"], leg["gap_generated"]), (26400.0, "31400", True))
+            # Entry = 15-minute high 160 + 10%; TSL = its own 2DLL 80 - 10%; stop = max(MSL, TSL).
+            self.assertEqual(leg["levels"]["entry"], 176.0)
+            self.assertEqual(leg["levels"]["trailing_stop"], 72.0)
+            self.assertEqual(leg["levels"]["stop_loss"], max(leg["levels"]["main_stop"], 72.0))
+            self.assertEqual(result["gap_market"]["nifty_high_15m"], 26360)
+
+            quiet = _buy_candles(day, [(200, 201, 199, 200)] * 15)
+            with patch.object(buying, "_day_candles", return_value=quiet):
+                self.assertEqual(buying.compute_gap(self.db_path, MagicMock(), plan, "CALL", day, current)[0], "not_triggered")
+            with patch.object(buying, "_day_candles", return_value=quiet[:5]):
+                self.assertEqual(buying.compute_gap(self.db_path, MagicMock(), plan, "CALL", day, current)[0], "pending")
+
+        # The triggered scenario replaces the side in the effective plan; an unavailable one disables it.
+        triggered = {"CALL": {"status": "triggered", "result": result, "error": ""}}
+        effective = buying.effective_plan(plan, triggered)
+        self.assertTrue(effective["legs"]["CALL"]["gap_generated"])
+        self.assertTrue(buying._records(effective)[0]["gap_generated"])
+        disabled = buying.effective_plan(plan, {"CALL": {
+            "status": "unavailable", "result": {"triggered": True, "message": "No contract."}, "error": ""}})
+        self.assertEqual((disabled["legs"]["CALL"]["levels"], disabled["legs"]["CALL"]["note"]), (None, "No contract."))
+        self.assertEqual(plan["legs"]["CALL"]["levels"]["entry"], 234.08)
+
+    def test_market_tick_saves_entries_and_reports_them(self) -> None:
+        now = datetime(2026, 12, 9, 16, 0, tzinfo=app.IST)
+        self._generate(now)
+        with patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}):
+            buying.save_session(self.db_path, "2026-12-10")
+        day = date(2026, 12, 10)
+        quiet = [(200, 201, 199, 200)] * 15
+        call_path = quiet + [(220, 236, 219, 235), (235, 380, 234, 375)]  # entry 234.08, target 374.53
+        put_path = [(170, 171, 169, 170)] * 18  # never reaches 174.68
+        candles = {"111": _buy_candles(day, call_path), "222": _buy_candles(day, put_path)}
+        after_close = datetime(2026, 12, 10, 15, 35, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value=None),
+            patch.object(app, "_dispatch_toasts") as toast,
+            patch.object(buying, "_day_candles", side_effect=lambda path, api, sid, *_: candles[sid]),
+            patch.object(buying.time, "sleep"),
+        ):
+            buying.market_tick(self.db_path, after_close)
+        with app.connect_db(self.db_path) as db:
+            rows = [dict(row) for row in db.execute("SELECT * FROM buy_entries")]
+            finalized = db.execute("SELECT finalized FROM buy_sessions").fetchone()[0]
+            alerts = [row["kind"] for row in db.execute("SELECT kind FROM alerts ORDER BY alert_id")]
+            gap = {row["option_type"]: row["status"] for row in db.execute("SELECT * FROM buy_gap_scenarios")}
+            report = buying.report_payload(db, None, None)
+            pdf, xlsx = (buying.report_export(db, None, None, "all", fmt)[0] for fmt in ("pdf", "xlsx"))
+        self.assertEqual(finalized, 1)
+        self.assertEqual(gap, {"CALL": "not_triggered", "PUT": "not_triggered"})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["option_type"], rows[0]["outcome"]), ("CALL", "target"))
+        self.assertEqual(rows[0]["exit_price"], 374.53)
+        self.assertAlmostEqual(rows[0]["pnl"], (374.53 - 234.08) * 75, places=2)
+        self.assertEqual(alerts, ["entry", "target"])
+        self.assertEqual(report["summary"]["targets"], 1)
+        self.assertEqual(report["summary"]["win_rate"], 100.0)
+        self.assertEqual(report["daily"][0]["targets"], 1)
+        self.assertTrue(pdf.startswith(b"%PDF") and xlsx.startswith(b"PK"))
+        # The replayed events are older than the alert freshness window, so nothing pops up.
+        self.assertTrue(all(call.args[1] == [] for call in toast.call_args_list))
+
+    def test_an_open_holding_is_carried_and_recalculated_when_the_next_session_is_generated(self) -> None:
+        self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))
+        with patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}):
+            buying.save_session(self.db_path, "2026-12-10")
+        day = date(2026, 12, 10)
+        quiet = [(200, 201, 199, 200)] * 15
+        open_path = quiet + [(220, 236, 219, 235), (235, 240, 230, 238)]  # enters, stays open
+        candles = {"111": _buy_candles(day, open_path), "222": _buy_candles(day, quiet)}
+        evening = datetime(2026, 12, 10, 16, 0, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value=None),
+            patch.object(buying, "_day_candles", side_effect=lambda path, api, sid, *_: candles[sid]),
+            patch.object(buying, "_range_candles", return_value={}),
+            patch.object(buying.time, "sleep"),
+        ):
+            buying.market_tick(self.db_path, evening)
+            self.assertEqual(buying.recalculate_open_holdings(self.db_path, evening), 1)
+        with app.connect_db(self.db_path) as db:
+            row = dict(db.execute("SELECT * FROM buy_entries").fetchone())
+            finalized = db.execute("SELECT finalized FROM buy_sessions").fetchone()[0]
+            holdings = buying.report_payload(db, None, None)["entries"][0]
+            events = [r["action"] for r in db.execute("SELECT action FROM buy_events")]
+        self.assertEqual((row["outcome"], finalized), ("open", 0))
+        # Next session's stop: max(93.63, MSL, 90% of the lower of the last two sessions' lows 74 / 199).
+        self.assertEqual(row["active_stop"], 93.63)
+        self.assertEqual((holdings["stop"], holdings["planned_stop"]), (93.63, 93.63))
+        self.assertIn("holdings_recalculated", events)
+
+    def test_calculation_rules_are_fixed_and_only_the_times_are_editable(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            saved = buying.update_settings(db, {"entry_start_time": "09:45", "gap_regeneration_time": "09:40"})
+            self.assertEqual((saved["entry_start_time"], saved["gap_regeneration_time"]), ("09:45", "09:40"))
+            self.assertEqual((saved["min_open_interest"], saved["current_gap_pct"], saved["next_gap_pct"]), (32500, 10, 7))
+            for bad in ({"next_entry_pct": 8}, {"buffer_pct": 0.2}, {"min_open_interest": 1},
+                        {"gap_regeneration_time": "09:15"}, {"gap_regeneration_time": "15:30"}):
+                with self.assertRaises(app.RequestError):
+                    buying.update_settings(db, bad)
+            self.assertEqual(buying.read_settings(db)["next_entry_pct"], 7)
+            self.assertEqual(app._read_strategy_settings(db)["entry_start_time"], "09:30")
+
+
+class DailyCacheTests(unittest.TestCase):
+    """Completed days are served locally so session generation and retries skip Dhan."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+        today = datetime.now(app.IST).date()
+        days = []
+        with app.connect_db(self.db_path) as db:
+            day = today - timedelta(days=1)
+            while len(days) < 2:
+                if app._calendar_status(db, day)["is_trading_day"]:
+                    days.append(day)
+                day -= timedelta(days=1)
+        self.older, self.newer = sorted(days)
+
+    def _call(self):
+        return app._dhan_daily_candles(
+            None, security_id="13", segment="IDX_I", instrument="INDEX",
+            start=self.older, end=self.newer, path=self.db_path,
+        )
+
+    def test_today_and_future_days_are_never_asked_from_the_daily_endpoint(self) -> None:
+        today = datetime.now(app.IST).date()
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value={}) as fetch:
+            app._dhan_daily_candles(None, security_id="13", segment="IDX_I", instrument="INDEX",
+                                    start=today, end=today + timedelta(days=3), path=self.db_path)
+        fetch.assert_not_called()
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value={}) as fetch:
+            app._dhan_daily_candles(None, security_id="13", segment="IDX_I", instrument="INDEX",
+                                    start=self.older, end=today + timedelta(days=3), path=self.db_path)
+        self.assertLess(fetch.call_args.kwargs["end"], today)
+
+    def test_dh907_no_data_is_an_empty_answer_and_not_retried(self) -> None:
+        api = MagicMock()
+        api.post.side_effect = app.DhanApiError(
+            "Dhan POST /charts/historical failed with HTTP 400: DH-907: System is unable to "
+            "fetch data due to incorrect parameters or no data present")
+        with patch.object(app, "_console_log"):
+            result = app._fetch_dhan_daily_candles(
+                api, security_id="13", segment="IDX_I", instrument="INDEX",
+                start=self.older, end=self.newer)
+        self.assertEqual(result, {})
+        self.assertEqual(api.post.call_count, 1)
+        self.assertFalse(app._is_dhan_rate_limit(api.post.side_effect))
+
+    def test_waiting_for_data_shows_a_plain_message_and_retries_later(self) -> None:
+        current = datetime(2026, 12, 15, 19, 0, tzinfo=app.IST)
+        error = app.DhanApiError("Dhan POST /charts/historical failed with HTTP 400: DH-907: no data")
+        app.SESSION_LAST_ATTEMPT.clear()
+        app.SESSION_LAST_ERROR.clear()
+        with patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "t"}), \
+                patch.object(app, "_dhan_token_is_valid", return_value=True), \
+                patch.object(app, "_refresh_gap_scenarios"), \
+                patch.object(app, "_console_log"), \
+                patch.object(app, "create_next_trade_session", side_effect=error) as create:
+            app._session_scheduler_tick(self.db_path, current)
+            for minutes in (1, 2, 4):  # no new Dhan attempt in the next few minutes
+                app._session_scheduler_tick(self.db_path, current + timedelta(minutes=minutes))
+            self.assertEqual(create.call_count, 1)
+            app._session_scheduler_tick(self.db_path, current + timedelta(minutes=5))
+            self.assertEqual(create.call_count, 2)
+        message = next(iter(app.SESSION_LAST_ERROR.values()))
+        self.assertIn("has not published", message)
+        self.assertNotIn("DH-907", message)
+        app.SESSION_LAST_ATTEMPT.clear()
+        app.SESSION_LAST_ERROR.clear()
+
+    def test_generate_now_reports_waiting_for_data_plainly(self) -> None:
+        error = app.DhanApiError("Dhan POST /charts/historical failed with HTTP 400: DH-907: no data")
+        with patch.object(app, "_create_next_trade_session", side_effect=error), \
+                patch.object(app, "_console_log"):
+            with self.assertRaises(app.DhanDataNotReady) as raised:
+                app.create_next_trade_session(self.db_path)
+        self.assertNotIn("DH-907", str(raised.exception))
+        self.assertIn("checks again automatically", str(raised.exception))
+
+    def test_one_minute_high_low_fallback_reuses_the_shared_store(self) -> None:
+        opening = datetime.combine(self.newer, datetime_time(9, 15), tzinfo=app.IST)
+        stamps = [int((opening + timedelta(minutes=i)).timestamp()) for i in range(375)]
+        api = MagicMock()
+        api.post.return_value = {"timestamp": stamps, "open": [100] * 375, "close": [100] * 375,
+                                 "high": [100 + i % 7 for i in range(375)], "low": [90] * 375}
+        for _ in range(2):  # SELL asks first, BUY asks the same day later
+            bars = app._dhan_intraday_daily_candles(
+                api, security_id="13", segment="IDX_I", instrument="INDEX",
+                session_date=self.newer, path=self.db_path)
+            self.assertEqual(bars[self.newer], {"high": 106.0, "low": 90.0})
+        self.assertEqual(api.post.call_count, 1)
+
+    def test_collector_reports_what_each_strategy_still_needs(self) -> None:
+        current = datetime(2026, 12, 15, 16, tzinfo=app.IST)
+        nifty = {("IDX_I", "INDEX", "13", date(2026, 12, 11)), ("IDX_I", "INDEX", "13", date(2026, 12, 14))}
+        sell = {("NSE_FNO", "OPTIDX", "1", date(2026, 12, 11))}
+        buy = {("NSE_FNO", "OPTIDX", "2", date(2026, 12, 11)), ("NSE_FNO", "OPTIDX", "2", date(2026, 12, 14))}
+        attempts = {("NSE_FNO", "OPTIDX", "2", date(2026, 12, 11)): (current, app.MARKET_NO_CANDLES)}
+        with patch.dict(app.MARKET_CACHE_STATE, {"coverage": None}):
+            app._record_market_cache_coverage(
+                current, attempts, {next(iter(sell)), ("IDX_I", "INDEX", "13", date(2026, 12, 11))},
+                nifty, sell, buy, sell_on=True, buy_on=True)
+            coverage = app.MARKET_CACHE_STATE["coverage"]
+        self.assertEqual((coverage["nifty"]["saved"], coverage["nifty"]["total"]), (1, 2))
+        self.assertEqual((coverage["sell"]["saved"], coverage["sell"]["total"]), (1, 1))
+        self.assertEqual((coverage["buy"]["saved"], coverage["buy"]["total"]), (1, 2))
+        self.assertEqual(coverage["pending_count"], 2)
+        self.assertEqual([(item["part"], item["contract"]) for item in coverage["pending"]],
+                         [("BUY", "Contract 2"), ("NIFTY", "NIFTY index")])
+        self.assertEqual(coverage["pending"][0]["reason"], "Queued, not tried yet")
+
+    def test_buy_contracts_are_collected_until_their_trade_closed(self) -> None:
+        session, exit_day, today = date(2026, 12, 7), date(2026, 12, 9), date(2026, 12, 15)
+        with app.connect_db(self.db_path) as db:
+            db.execute("INSERT INTO buy_sessions VALUES (?, ?, ?, ?, 0)",
+                       (session.isoformat(), "2026-12-04", "x", json.dumps({"expiry": "2026-12-15"})))
+            db.execute(
+                """INSERT INTO buy_entries (session_date, option_type, expiry, strike, security_id,
+                   lot_size, entry_level, target, stop, entry_time, entry_price, outcome, exit_time,
+                   pnl_points, pnl, created_at, updated_at)
+                   VALUES (?, 'CALL', '2026-12-15', 26200, '777', 65, 1, 2, 0.5, ?, 1, 'target', ?, 1, 65, 'x', 'x')""",
+                (session.isoformat(), f"{session}T09:31:00+05:30", f"{exit_day}T11:00:00+05:30"),
+            )
+            records = [{"option_type": "CALL", "security_id": "777", "expiry": "2026-12-15"},
+                       {"option_type": "PUT", "security_id": "888", "expiry": "2026-12-15"}]
+            with patch.object(buying, "effective_plan", side_effect=lambda plan, gaps: plan), \
+                    patch.object(buying, "_records", return_value=records):
+                jobs = buying.collector_jobs(db, date(2026, 9, 15), today)
+        call_days = sorted(job[3] for job in jobs if job[2] == "777")
+        put_days = sorted(job[3] for job in jobs if job[2] == "888")
+        self.assertEqual(call_days, [session, date(2026, 12, 8), exit_day])  # traded until exit
+        self.assertEqual(put_days, [session])  # never entered: only its session day
+
+    def test_second_request_is_served_from_the_cache(self) -> None:
+        bars = {self.older: {"high": 110.0, "low": 90.0}, self.newer: {"high": 120.0, "low": 95.0}}
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value=dict(bars)) as fetch:
+            self.assertEqual(self._call(), bars)
+            self.assertEqual(self._call(), bars)
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_only_missing_days_are_requested(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            db.execute(
+                "INSERT INTO market_daily_cache VALUES ('IDX_I', 'INDEX', '13', ?, 110, 90, '')",
+                (self.older.isoformat(),),
+            )
+        with patch.object(app, "_fetch_dhan_daily_candles",
+                          return_value={self.newer: {"high": 120.0, "low": 95.0}}) as fetch:
+            result = self._call()
+        self.assertEqual(fetch.call_args.kwargs["start"], self.newer)
+        self.assertEqual(result[self.older], {"high": 110.0, "low": 90.0})
+
+    def test_complete_one_minute_sessions_replace_the_daily_request(self) -> None:
+        now = datetime.now(app.IST)
+        for day in (self.older, self.newer):
+            opening = int(datetime.combine(day, app.datetime_time(9, 15), tzinfo=app.IST).timestamp())
+            candles = [
+                {"timestamp": opening + minute * 60, "open": 100, "high": 100 + (minute == 10) * 5,
+                 "low": 100 - (minute == 20) * 7, "close": 100, "volume": 1}
+                for minute in range(375)
+            ]
+            with app.connect_db(self.db_path) as db:
+                app._store_market_candles(db, "13", "IDX_I", "INDEX", day, candles, now)
+        with patch.object(app, "_fetch_dhan_daily_candles") as fetch:
+            result = self._call()
+        fetch.assert_not_called()
+        self.assertEqual(result[self.newer], {"high": 105.0, "low": 93.0})
+
+    def test_without_a_path_dhan_is_always_asked(self) -> None:
+        with patch.object(app, "_fetch_dhan_daily_candles", return_value={}) as fetch:
+            app._dhan_daily_candles(None, security_id="13", segment="IDX_I", instrument="INDEX",
+                                    start=self.older, end=self.newer)
+        fetch.assert_called_once()
+
+
+class StrategySwitchTests(unittest.TestCase):
+    """Strategies can be switched off in Settings; the choice persists in the database."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+
+    def test_both_strategies_are_on_by_default(self) -> None:
+        self.assertTrue(app.strategy_enabled("sell", self.db_path))
+        self.assertTrue(app.strategy_enabled("buy", self.db_path))
+
+    def test_switching_off_persists_and_one_must_stay_on(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            settings = app.update_integration_settings(db, {"buy_enabled": False})
+            self.assertFalse(settings["buy_enabled"])
+            with self.assertRaisesRegex(app.RequestError, "at least one strategy"):
+                app.update_integration_settings(db, {"sell_enabled": False})
+            with self.assertRaisesRegex(app.RequestError, "switched on or off"):
+                app.update_integration_settings(db, {"sell_enabled": "no"})
+        self.assertFalse(app.strategy_enabled("buy", self.db_path))
+        self.assertTrue(app.strategy_enabled("sell", self.db_path))
+
+    def test_collector_skips_contracts_of_a_switched_off_strategy(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            app.update_integration_settings(db, {"buy_enabled": False})
+        now = datetime.now(app.IST).replace(hour=20, minute=0)
+        with patch.object(buying, "collector_jobs", return_value=set()) as buy_jobs, \
+                patch.object(app, "_ensure_dhan_credentials", return_value=None):
+            try:
+                app._market_cache_collect_tick(self.db_path, now)
+            except app.RequestError:
+                pass  # no Dhan credentials in the test; only the job list matters
+        buy_jobs.assert_not_called()
+
+
+class DatabaseUpgradeTests(unittest.TestCase):
+    """Installing a new build over the live SELL-only release must keep every SELL row."""
+
+    FIXTURE = Path(__file__).parent / "test_fixtures" / "sell-only-v0.1.18.sql"
+    SETTINGS_TABLES = {"settings", "strategy_settings"}  # new defaults may be added
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "kryllix.sqlite3"
+        with sqlite3.connect(self.db_path, factory=app.ClosingConnection) as db:
+            db.executescript(self.FIXTURE.read_text(encoding="utf-8"))
+        self.before = self._snapshot(self.db_path)
+        self.console = patch.object(app, "_console_log").start()
+        self.addCleanup(patch.stopall)
+
+    @staticmethod
+    def _snapshot(path: Path) -> dict[str, list[tuple]]:
+        with sqlite3.connect(path, factory=app.ClosingConnection) as db:
+            tables = [row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'sqlite_sequence'"
+            )]
+            return {table: sorted(db.execute(f'SELECT * FROM "{table}"').fetchall(), key=repr)
+                    for table in tables}
+
+    def _version(self, path: Path) -> int:
+        with sqlite3.connect(path, factory=app.ClosingConnection) as db:
+            return db.execute("PRAGMA user_version").fetchone()[0]
+
+    def _backups(self) -> list[Path]:
+        return sorted((self.db_path.parent / "backups").glob("*.sqlite3"))
+
+    def test_fixture_is_a_sell_only_release_database(self) -> None:
+        self.assertEqual(self._version(self.db_path), 0)
+        self.assertFalse(any(name.startswith("buy_") for name in self.before))
+        self.assertTrue(self.before["market_entries"] and self.before["trade_sessions"])
+
+    def test_switches_survive_upgrade_and_reinstall(self) -> None:
+        """Every on/off switch the user set in 0.1.18 keeps its value after upgrading,
+        and keeps it again after a reinstall that reuses the same data folder."""
+        with sqlite3.connect(self.db_path, factory=app.ClosingConnection) as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO strategy_settings VALUES (?, ?, ?)",
+                [(app.STRATEGY_ID, "auto_save_session", "true"),
+                 (app.STRATEGY_ID, "auto_generate_session", "true"),
+                 (app.STRATEGY_ID, "session_cutoff_time", '"16:10"')],
+            )
+            db.execute("INSERT OR REPLACE INTO settings VALUES ('desktop_alerts', 'false')")
+        for _ in range(2):  # upgrade, then a reinstall that starts the app again
+            app.initialize_db(self.db_path)
+            with app.connect_db(self.db_path) as db:
+                strategy = app._read_strategy_settings(db)
+                integration = app._read_integration_settings(db)
+            self.assertTrue(strategy["auto_save_session"])
+            self.assertTrue(strategy["auto_generate_session"])
+            self.assertEqual(strategy["session_cutoff_time"], "16:10")
+            self.assertFalse(integration["desktop_alerts"])
+        with app.connect_db(self.db_path) as db:
+            buying.update_settings(db, {"auto_save_session": True})
+        app.initialize_db(self.db_path)
+        with app.connect_db(self.db_path) as db:
+            self.assertTrue(buying.read_settings(db)["auto_save_session"])
+
+    def test_upgrade_keeps_every_sell_row_and_adds_the_buy_tables(self) -> None:
+        app.initialize_db(self.db_path)
+        after = self._snapshot(self.db_path)
+        for table, rows in self.before.items():
+            if table in self.SETTINGS_TABLES:
+                self.assertTrue(set(rows) <= set(after[table]), table)
+            else:
+                self.assertEqual(after[table], rows, table)
+        self.assertTrue({"buy_sessions", "buy_entries", "market_daily_cache"} <= set(after))
+        self.assertEqual(self._version(self.db_path), app.SCHEMA_VERSION)
+        with app.connect_db(self.db_path) as db:
+            self.assertFalse(app._read_integration_settings(db)["desktop_alerts"])  # user choice kept
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_upgrade_first_saves_a_restorable_copy(self) -> None:
+        app.initialize_db(self.db_path)
+        backups = self._backups()
+        self.assertEqual(len(backups), 1)
+        self.assertIn("before-upgrade-v0-to-v", backups[0].name)
+        self.assertEqual(self._snapshot(backups[0]), self.before)
+        self.assertEqual(self._version(backups[0]), 0)
+
+    def test_later_starts_are_idempotent_and_make_no_more_copies(self) -> None:
+        app.initialize_db(self.db_path)
+        upgraded = self._snapshot(self.db_path)
+        app.initialize_db(self.db_path)
+        app.initialize_db(self.db_path)
+        self.assertEqual(self._snapshot(self.db_path), upgraded)
+        self.assertEqual(len(self._backups()), 1)
+
+    def test_a_failed_step_rolls_everything_back(self) -> None:
+        with patch.object(buying, "initialize", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaises(sqlite3.OperationalError):
+                app.initialize_db(self.db_path)
+        self.assertEqual(self._snapshot(self.db_path), self.before)  # no buy_ tables, rows intact
+        self.assertEqual(self._version(self.db_path), 0)
+        self.assertEqual(len(self._backups()), 1)
+        self.assertIn("rolled back", self.console.call_args.args[0])
+        app.initialize_db(self.db_path)  # the next start retries and succeeds
+        self.assertEqual(self._version(self.db_path), app.SCHEMA_VERSION)
+
+    def test_a_new_install_needs_no_backup(self) -> None:
+        fresh = Path(self.temp_dir.name) / "fresh" / "kryllix.sqlite3"
+        app.initialize_db(fresh)
+        self.assertEqual(self._version(fresh), app.SCHEMA_VERSION)
+        self.assertFalse((fresh.parent / "backups").exists())
+
+    def test_only_the_newest_copies_are_kept(self) -> None:
+        folder = self.db_path.parent / "backups"
+        folder.mkdir()
+        for index in range(7):
+            (folder / f"kryllix-before-upgrade-v0-to-v1-2026010{index}-000000.sqlite3").write_bytes(b"")
+        app.initialize_db(self.db_path)
+        self.assertEqual(len(self._backups()), app.UPGRADE_BACKUPS_KEPT)
+
+
+class PerformanceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "kryllix.sqlite3"
+        app.initialize_db(self.db_path)
+
+    def test_database_uses_write_ahead_logging(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+
+    def test_market_cache_is_pruned_once_a_day(self) -> None:
+        app._MARKET_CACHE_PRUNED.pop(str(self.db_path), None)
+        with patch.object(app, "_prune_market_cache") as prune, app.connect_db(self.db_path) as db:
+            for _ in range(3):
+                app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 15))
+            app._prune_market_cache_daily(db, self.db_path, date(2026, 12, 16))
+        self.assertEqual(prune.call_count, 2)
+
+
+class RemoteAccessTests(unittest.TestCase):
+    """Other devices (home network or Tailscale) need the password once one is set."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "kryllix.sqlite3"
+        app.initialize_db(self.db_path)
+        original = app.connect_db
+        patch.object(app, "connect_db", side_effect=lambda path=None: original(self.db_path)).start()
+        patch.object(app, "_console_log").start()
+        self.addCleanup(patch.stopall)
+        app._REMOTE_CACHE["settings"] = None
+        app._LOGIN_FAILURES.clear()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.AppHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 3)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def _call(self, path, body=None, cookie=""):
+        headers = {"Content-Type": "application/json"}
+        if cookie:
+            headers["Cookie"] = cookie
+        request = Request(f"{self.base}{path}", data=None if body is None else json.dumps(body).encode(),
+                          method="GET" if body is None else "POST", headers=headers)
+        try:
+            with urlopen(request, timeout=5) as response:
+                return response.status, response.read(), response.headers
+        except HTTPError as error:
+            with error:
+                return error.code, error.read(), error.headers
+
+    def _set_password(self, password):
+        with app.connect_db(self.db_path) as db:
+            app.update_remote_settings(db, {"password": password})
+
+    def test_no_password_keeps_todays_behaviour(self) -> None:
+        with patch.object(app, "_is_this_pc", return_value=False):
+            self.assertEqual(self._call("/api/version")[0], 200)
+
+    def test_other_devices_sign_in_with_the_password(self) -> None:
+        self._set_password("tailscale-pass")
+        with patch.object(app, "_is_this_pc", return_value=False):
+            status, body, _ = self._call("/")
+            self.assertEqual(status, 401)
+            self.assertIn(b"Sign in", body)
+            self.assertEqual(self._call("/api/version")[0], 401)
+            self.assertEqual(self._call("/api/remote/login", {"password": "wrong-one"})[0], 401)
+            status, _, headers = self._call("/api/remote/login", {"password": "tailscale-pass"})
+            self.assertEqual(status, 200)
+            cookie = headers["Set-Cookie"].split(";", 1)[0]
+            self.assertIn("HttpOnly", headers["Set-Cookie"])
+            self.assertEqual(self._call("/api/version", cookie=cookie)[0], 200)
+            # Changing the password signs every other device out.
+            self._set_password("a-new-password")
+            app._REMOTE_CACHE["settings"] = None
+            self.assertEqual(self._call("/api/version", cookie=cookie)[0], 401)
+        # The PC running the app never needs the password.
+        self.assertEqual(self._call("/api/version")[0], 200)
+
+    def test_switching_off_blocks_other_devices_at_once(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            app.update_remote_settings(db, {"network_access": False})
+        with patch.object(app, "_is_this_pc", return_value=False):
+            self.assertEqual(self._call("/")[0], 403)
+            self.assertEqual(self._call("/api/version")[0], 403)
+        self.assertEqual(self._call("/api/version")[0], 200)
+
+    def test_wrong_passwords_are_throttled(self) -> None:
+        self._set_password("tailscale-pass")
+        with patch.object(app, "_is_this_pc", return_value=False):
+            for _ in range(5):
+                self.assertEqual(self._call("/api/remote/login", {"password": "nope-nope"})[0], 401)
+            self.assertEqual(self._call("/api/remote/login", {"password": "tailscale-pass"})[0], 429)
+
+    def test_settings_change_only_on_this_pc(self) -> None:
+        status, body, _ = self._call("/api/remote-access", {"app_port": 47900, "password": "longenough"})
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual((result["app_port"], result["password_set"]), (47900, True))
+        self.assertNotIn("password_hash", result)
+        with patch.object(app, "_is_this_pc", return_value=False):
+            app._REMOTE_CACHE["settings"] = None
+            status, _, _ = self._call("/api/remote/login", {"password": "longenough"})
+        with patch.object(app, "_is_this_pc", side_effect=lambda client: False), \
+                patch.object(app, "_authorize_remote", return_value=True):
+            self.assertEqual(self._call("/api/remote-access", {"network_access": False})[0], 403)
+        for bad in ({"app_port": 80}, {"app_port": app.DHAN_CALLBACK_PORT}, {"password": "short"}):
+            self.assertEqual(self._call("/api/remote-access", bad)[0], 400)
+
+    def test_busy_port_falls_back_to_a_free_one(self) -> None:
+        busy = ThreadingHTTPServer(("127.0.0.1", 0), app.AppHandler)
+        self.addCleanup(busy.server_close)
+        with app.connect_db(self.db_path) as db:
+            app.update_remote_settings(db, {"app_port": busy.server_port, "network_access": False})
+        server, port, network = app._start_app_server()
+        self.addCleanup(server.server_close)
+        self.assertFalse(network)
+        self.assertNotEqual(port, busy.server_port)
+        self.assertTrue(app.REMOTE_STATE["port_fallback"])
+        app.REMOTE_STATE.update(active_port=None, port_fallback=False, network_access=None)
+
+
+class ErrorHandlingAndLogTests(unittest.TestCase):
+    """Unexpected errors are logged and answered clearly; the log folder can be opened."""
+
+    def setUp(self) -> None:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.AppHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.thread.join, 3)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def _post(self, path: str):
+        return urlopen(Request(f"{self.base}{path}", data=b"{}", method="POST",
+                               headers={"Content-Type": "application/json"}), timeout=5)
+
+    def test_an_unexpected_error_is_logged_and_answered_with_a_readable_message(self) -> None:
+        with patch.object(app, "_log_folder_info", side_effect=KeyError("boom")), \
+                patch.object(app, "_log_exception") as logged:
+            with self.assertRaises(HTTPError) as context:
+                urlopen(f"{self.base}/api/logs", timeout=5)
+            with context.exception:
+                self.assertEqual(context.exception.code, 500)
+                message = json.loads(context.exception.read())["error"]
+        self.assertIn("Something went wrong (KeyError)", message)
+        self.assertIn("Settings & data", message)
+        self.assertIn("/api/logs failed", logged.call_args.args[0])
+
+    def test_log_folder_details_and_open_from_this_pc(self) -> None:
+        with urlopen(f"{self.base}/api/logs", timeout=5) as response:
+            info = json.loads(response.read())
+        self.assertEqual(info["folder"], str(app.LOG_DIR))
+        self.assertTrue(info["can_open"])
+        with patch.object(app, "_open_log_folder") as opened, self._post("/api/logs/open") as response:
+            self.assertEqual(json.loads(response.read())["folder"], str(app.LOG_DIR))
+        opened.assert_called_once()
+
+    def test_license_poll_uses_the_cached_check(self) -> None:
+        with patch.object(app, "_refresh_license_status", return_value={"active": True}) as check:
+            with urlopen(f"{self.base}/api/license/status", timeout=5) as response:
+                self.assertTrue(json.loads(response.read())["active"])
+            with urlopen(f"{self.base}/api/license/status?refresh=1", timeout=5):
+                pass
+        self.assertEqual([c.kwargs["force"] for c in check.call_args_list], [False, True])
+
+    def test_other_lan_devices_cannot_open_the_folder(self) -> None:
+        with patch.object(app, "_is_this_pc", return_value=False), \
+                patch.object(app, "_open_log_folder") as opened:
+            with self.assertRaises(HTTPError) as context:
+                self._post("/api/logs/open")
+            with context.exception:
+                self.assertEqual(context.exception.code, 403)
+        opened.assert_not_called()
+        self.assertFalse(app._is_this_pc("203.0.113.9"))
+        self.assertTrue(app._is_this_pc("127.0.0.1"))
+
+    def test_a_database_that_cannot_open_stops_startup_with_a_clear_message(self) -> None:
+        with patch.object(app.sys, "argv", ["KryllixTrade.exe"]), \
+                patch.object(app, "_acquire_app_mutex", return_value=object()), \
+                patch.object(app, "_setup_logging"), \
+                patch.object(app, "_log_exception") as logged, \
+                patch.object(app, "initialize_db", side_effect=sqlite3.DatabaseError("file is not a database")), \
+                patch.object(app, "_show_fatal_error") as shown, \
+                patch.object(app, "ThreadingHTTPServer") as server:
+            self.assertEqual(app.main(), 1)
+        server.assert_not_called()
+        logged.assert_called_once()
+        self.assertIn("file is not a database", shown.call_args.args[0])
+        self.assertIn(str(app.LOG_FILE), shown.call_args.args[0])
+
+    def test_messages_and_server_errors_reach_the_log_file(self) -> None:
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        app._LOGGER.addHandler(handler)
+        previous = app._LOGGER.level
+        app._LOGGER.setLevel(logging.INFO)
+        self.addCleanup(app._LOGGER.setLevel, previous)
+        self.addCleanup(app._LOGGER.removeHandler, handler)
+        with patch.object(app.sys, "stdout", None):
+            app._console_log("Market cache: HTTP 429")
+            app._console_log("GET /x 200", level=logging.DEBUG)
+        self.assertIn("Market cache: HTTP 429", stream.getvalue())
+        self.assertNotIn("GET /x 200", stream.getvalue())
 
 
 if __name__ == "__main__":

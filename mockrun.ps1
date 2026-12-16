@@ -8,6 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 $StaticRoot = Join-Path $PSScriptRoot "static"
 $MockDataPath = Join-Path $PSScriptRoot "mockdata.json"
+$BuyingMockDataPath = Join-Path $PSScriptRoot "buying-mockdata.json"
 
 if (-not (Test-Path -LiteralPath $MockDataPath -PathType Leaf)) {
     throw "Mock fixture not found: $MockDataPath"
@@ -17,6 +18,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $StaticRoot "index.html") -PathType 
 }
 
 $MockData = Get-Content -LiteralPath $MockDataPath -Raw | ConvertFrom-Json
+$BuyingMockData = Get-Content -LiteralPath $BuyingMockDataPath -Raw | ConvertFrom-Json
 if ($MockData.format -ne "kryllix-mock-fixture" -or $MockData.version -ne 1) {
     throw "Unsupported mock fixture format or version in $MockDataPath"
 }
@@ -106,6 +108,61 @@ function Handle-MockApi {
     $Path = $Context.Request.Url.AbsolutePath
     $Method = $Context.Request.HttpMethod.ToUpperInvariant()
     $Fixture = $script:MockData
+
+    if ($Path.StartsWith("/api/buying/")) {
+        if ($Method -ne "GET") {
+            Send-MockJson $Context 405 @{ error = "Buying mock is read-only; no sessions or orders are changed." }
+            return
+        }
+        $Buying = $script:BuyingMockData
+        switch ($Path) {
+            "/api/buying/dashboard" { Send-MockJson $Context 200 $Buying.dashboard; return }
+            "/api/buying/settings" { Send-MockJson $Context 200 $Buying.dashboard.settings; return }
+            "/api/buying/holdings" { Send-MockJson $Context 200 $Buying.holdings; return }
+            "/api/buying/live" {
+                $Selected = $Context.Request.QueryString["date"]
+                if ($Selected -and $Selected -ne $Buying.live.session_date) {
+                    Send-MockJson $Context 200 @{ has_session=$false; session_date=$Selected; today=$Buying.live.today; market_open=$false; generated_at=$Buying.live.generated_at; warnings=@("Historical mock charts are not provided."); legs=@(); candles=@{}; pnl_series=@() }
+                } else {
+                    Send-MockJson $Context 200 $Buying.live
+                }
+                return
+            }
+            "/api/buying/events" { Send-MockJson $Context 200 $Buying.events; return }
+            "/api/buying/backtest" { Send-MockJson $Context 200 $Buying.backtest_availability; return }
+            "/api/buying/chain" {
+                $Call = $Buying.dashboard.session.legs.CALL
+                $Put = $Buying.dashboard.session.legs.PUT
+                $Gap = $Buying.dashboard.gap.CALL.result.leg
+                $Ladders = @{
+                    CALL = @(@{ strike=$Call.strike; selected=$true; security_id=$Call.security_id; last_price=210; open_interest=$Call.open_interest; volume=10000; iv=15 })
+                    PUT = @(@{ strike=$Put.strike; selected=$true; security_id=$Put.security_id; last_price=200; open_interest=$Put.open_interest; volume=9000; iv=16 })
+                }
+                Send-MockJson $Context 200 @{ expiry=$Call.expiry; source="session"; as_of=$Buying.dashboard.session.created_at; ladders=$Ladders; gap_ladders=@{ CALL=@(@{ strike=$Gap.strike; selected=$true; security_id=$Gap.security_id; last_price=240; open_interest=$Gap.open_interest }) } }
+                return
+            }
+            "/api/buying/report" {
+                $Entries = @($Buying.holdings.holdings | Where-Object {
+                    (-not $Context.Request.QueryString["from"] -or $_.session_date -ge $Context.Request.QueryString["from"]) -and
+                    (-not $Context.Request.QueryString["to"] -or $_.session_date -le $Context.Request.QueryString["to"])
+                })
+                $Open = @($Entries | Where-Object { $_.outcome -eq "open" })
+                $Closed = @($Entries | Where-Object { $_.outcome -ne "open" })
+                $Wins = @($Closed | Where-Object { $_.pnl -gt 0 })
+                $Sum = { param($Rows, $Field) $value = ($Rows | Measure-Object -Property $Field -Sum).Sum; if ($null -eq $value) { 0 } else { $value } }
+                $Daily = @($Entries | Group-Object session_date | ForEach-Object {
+                    $Rows = @($_.Group)
+                    @{ session_date=$_.Name; entries=$Rows.Count; open=@($Rows | Where-Object outcome -eq "open").Count; targets=@($Rows | Where-Object outcome -eq "target").Count; stop_losses=@($Rows | Where-Object outcome -eq "stop_loss").Count; expired=@($Rows | Where-Object outcome -eq "expired").Count; pnl_points=(& $Sum $Rows "pnl_points"); pnl=(& $Sum $Rows "pnl") }
+                })
+                $WinRate = $null
+                if ($Closed.Count) { $WinRate = [Math]::Round(100 * $Wins.Count / $Closed.Count, 1) }
+                Send-MockJson $Context 200 @{ entries=$Entries; daily=$Daily; last_updated="2026-12-10T15:30:00+05:30"; summary=@{ entries=$Entries.Count; open=$Open.Count; closed=$Closed.Count; targets=@($Entries | Where-Object outcome -eq "target").Count; stop_losses=@($Entries | Where-Object outcome -eq "stop_loss").Count; expired=@($Entries | Where-Object outcome -eq "expired").Count; win_rate=$WinRate; open_pnl=(& $Sum $Open "pnl"); realized_pnl=(& $Sum $Closed "pnl"); total_pnl=(& $Sum $Entries "pnl"); total_points=(& $Sum $Entries "pnl_points") } }
+                return
+            }
+        }
+        Send-MockJson $Context 404 @{ error = "Buying mock route not implemented."; path = $Path }
+        return
+    }
 
     if ($Path -eq "/api/version" -and $Method -eq "GET") {
         Send-MockJson -Context $Context -StatusCode 200 `

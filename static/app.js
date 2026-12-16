@@ -38,8 +38,8 @@ const SHORT_DATE = { day: "2-digit", month: "short" };
 const STRATEGIES = [
   {
     id: "nifty-two-day-premium",
-    name: "NIFTY 2-Day Premium",
-    icon: "N",
+    name: "NIFTY 2-Day Premium SELL",
+    icon: "S",
     tagline: "Weekly option selling",
     description: "Sells weekly NIFTY puts and calls from the two-day high and low, filtered by premium and open interest.",
     views: [
@@ -52,6 +52,24 @@ const STRATEGIES = [
       ["report", "Market Report", "trend-up"],
       ["rules", "Strategy rules", "sliders"],
       ["docs", "Docs", "info"],
+    ],
+  },
+  {
+    id: "nifty-two-day-premium-buying",
+    name: "NIFTY 2-Day Premium BUY",
+    icon: "B",
+    tagline: "Weekly option buying",
+    description: "Buys weekly NIFTY calls and puts on a breakout above the contract's own two-day premium high, with the contract week chosen by weekday.",
+    views: [
+      ["buy-sessions", "Session history", "history"],
+      ["buy-overview", "Overview", "layers"],
+      ["buy-holdings", "Market & Holdings", "chart"],
+      ["buy-market", "Market Data", "database"],
+      ["buy-chain", "Option chain", "grid"],
+      ["buy-backtest", "Backtest / Live Test", "flask"],
+      ["buy-report", "Market Report", "trend-up"],
+      ["buy-rules", "Strategy rules", "sliders"],
+      ["buy-docs", "Docs", "info"],
     ],
   },
 ];
@@ -109,7 +127,8 @@ function sessionDateContext() {
     next.setDate(next.getDate() + 1);
   } while (next.getDay() === 0 || next.getDay() === 6 || holidays.has(isoDate(next)));
   const sessions = new Set(
-    (state.dashboard?.session_history || []).map((session) => session.session_date),
+    (isBuyingView() ? buy.dashboard?.session_history : state.dashboard?.session_history)
+      ?.map((session) => session.session_date) || [],
   );
   return { today, next: isoDate(next), holidays, sessions };
 }
@@ -234,11 +253,22 @@ function notify(message, type = "success") {
   notify.timeout = window.setTimeout(() => { notice.hidden = true; }, 5000);
 }
 
+// Background refreshes retry on their own; their failures go to the browser console
+// (and the server log) instead of interrupting the user with a notice.
+function quietError(error) {
+  console.warn("[Kryllix]", error?.message || error);
+}
+
 async function request(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    });
+  } catch {
+    throw new Error("Kryllix Trade is not reachable. Check that the app is still running, then try again.");
+  }
   let result;
   try {
     result = await response.json();
@@ -246,6 +276,10 @@ async function request(path, options = {}) {
     throw new Error(`Unexpected server response (${response.status}).`);
   }
   if (!response.ok) {
+    if (response.status === 401 && result.signin_required) {
+      window.location.reload();
+      throw new Error(result.error || "Sign in again.");
+    }
     if (response.status === 403 && result.license_required) {
       applyLicenseStatus({ active: false, message: result.error });
     }
@@ -260,15 +294,47 @@ function strategyForView(view) {
   return STRATEGIES.find((strategy) => strategy.views.some(([id]) => id === view));
 }
 
+// Settings → Strategies switches; a switched-off strategy is hidden everywhere.
+const STRATEGY_SWITCHES = { "nifty-two-day-premium": "sell_enabled", "nifty-two-day-premium-buying": "buy_enabled" };
+
+function strategyEnabled(strategy) {
+  return state.integrationSettings?.[STRATEGY_SWITCHES[strategy.id]] !== false;
+}
+
+function enabledStrategies() {
+  return STRATEGIES.filter(strategyEnabled);
+}
+
+function applyStrategySwitches() {
+  const current = document.querySelector(".view.active")?.id.replace("view-", "");
+  renderNavigation();
+  document.querySelector("#strategy-sell-toggle").checked = state.integrationSettings?.sell_enabled !== false;
+  document.querySelector("#strategy-buy-toggle").checked = state.integrationSettings?.buy_enabled !== false;
+  if (!current) return;
+  const owner = strategyForView(current);
+  if (owner && !strategyEnabled(owner)) {
+    navigate("dashboard");
+    return;
+  }
+  // Keep the open page highlighted without scrolling or reloading it.
+  document.querySelectorAll("#sidebar [data-view]").forEach((button) => button.classList.toggle("active", button.dataset.view === current));
+  const group = owner && document.querySelector(`[data-strategy="${owner.id}"]`);
+  if (group) {
+    group.classList.add("current");
+    group.querySelector("[data-strategy-toggle]").setAttribute("aria-expanded", "true");
+    group.querySelector(".strategy-subnav").hidden = false;
+  }
+}
+
 function renderNavigation() {
-  document.querySelector("#strategy-nav").innerHTML = STRATEGIES.map((strategy) => `
+  document.querySelector("#strategy-nav").innerHTML = enabledStrategies().map((strategy) => `
     <div class="nav-group" data-strategy="${h(strategy.id)}">
-      <button class="strategy-card" type="button" data-strategy-toggle="${h(strategy.id)}" aria-expanded="true">
+      <button class="strategy-card" type="button" data-strategy-toggle="${h(strategy.id)}" aria-expanded="false">
         <span class="strategy-icon">${h(strategy.icon)}</span>
         <span><strong>${h(strategy.name)}</strong><small>${h(strategy.tagline)}</small></span>
         ${icon("chevron", "strategy-arrow")}
       </button>
-      <div class="strategy-subnav" aria-label="${h(strategy.name)} pages">
+      <div class="strategy-subnav" aria-label="${h(strategy.name)} pages" hidden>
         ${strategy.views.map(([view, label, glyph]) =>
           `<button class="nav-subitem" data-view="${h(view)}" type="button">${icon(glyph)}${h(label)}</button>`).join("")}
       </div>
@@ -301,8 +367,15 @@ function navigate(view) {
     group.querySelector("[data-strategy-toggle]").setAttribute("aria-expanded", "true");
     group.querySelector(".strategy-subnav").hidden = false;
   }
-  document.querySelectorAll(".nav-group").forEach((group) =>
-    group.classList.toggle("current", group.dataset.strategy === owner?.id));
+  // Only the open strategy's pages stay expanded, so the sidebar stays short.
+  document.querySelectorAll(".nav-group").forEach((group) => {
+    const isOwner = group.dataset.strategy === owner?.id;
+    group.classList.toggle("current", isOwner);
+    if (owner && !isOwner) {
+      group.querySelector("[data-strategy-toggle]").setAttribute("aria-expanded", "false");
+      group.querySelector(".strategy-subnav").hidden = true;
+    }
+  });
   updateBreadcrumb(view);
   document.body.classList.remove("nav-open");
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -310,8 +383,12 @@ function navigate(view) {
 
 function showView(view) {
   navigate(view);
+  if (isBuyingView(view)) {
+    buyingShowView(view);
+    return;
+  }
   if (view === "dashboard") {
-    refreshAutomation().catch(() => {});
+    refreshAutomation().catch(quietError);
     refreshHome().catch((error) => notify(error.message, "error"));
   }
   if (view === "report") {
@@ -324,7 +401,7 @@ function showView(view) {
   }
   if (view === "rules") {
     refreshDhanCalls();
-    refreshAutomationHistory().catch(() => {});
+    refreshAutomationHistory().catch(quietError);
   }
   if (view === "backtest") {
     loadBacktestAvailability().catch((error) => notify(error.message, "error"));
@@ -518,7 +595,96 @@ function toggleAlertPopover(open) {
   if (show) markAlertsSeen();
 }
 
+async function refreshLogInfo() {
+  const info = await request("/api/logs");
+  setText("#log-folder", info.folder);
+  const kb = Math.max(1, Math.round(info.size_bytes / 1024));
+  setText("#log-size", info.files ? `${integer(info.files)} file${info.files === 1 ? "" : "s"} · ${integer(kb)} KB` : "No log yet");
+  const open = document.querySelector("#open-log-folder");
+  open.disabled = !info.can_open;
+  open.title = info.can_open ? "" : "Available on the PC that runs Kryllix Trade";
+}
+
+function remoteUrlRow(label, url, note = "") {
+  const row = document.createElement("div");
+  const title = document.createElement("span");
+  title.textContent = label;
+  const value = document.createElement("strong");
+  const link = document.createElement("span");
+  link.textContent = url;
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "secondary-button";
+  copy.textContent = "Copy";
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      notify("Address copied.");
+    } catch {
+      notify(`Copy this address: ${url}`, "alert");
+    }
+  });
+  value.append(link, copy);
+  row.append(title, value);
+  if (note) {
+    const small = document.createElement("small");
+    small.textContent = note;
+    row.append(small);
+  }
+  return row;
+}
+
+function renderRemoteAccess(info) {
+  state.remoteAccess = info;
+  const thisPc = info.is_this_pc;
+  setText("#remote-badge", !info.network_access ? "This PC only" : info.password_set ? "On · password set" : "On · no password");
+  const urls = document.querySelector("#remote-urls");
+  urls.replaceChildren();
+  urls.append(remoteUrlRow("On this PC", info.urls.this_pc));
+  info.urls.tailscale.forEach((url) => urls.append(remoteUrlRow("From anywhere with Tailscale", url, "Open this on a phone or PC signed in to the same Tailscale account, with Tailscale switched on.")));
+  info.urls.lan.forEach((url) => urls.append(remoteUrlRow("On your home Wi-Fi", url, "Works only on the same network as this PC.")));
+  if (info.network_access && !info.urls.tailscale.length) {
+    const row = document.createElement("div");
+    row.innerHTML = "<span>From anywhere with Tailscale</span><small>No Tailscale address found on this PC. Install Tailscale, sign in and switch it on, then reopen this tab.</small>";
+    urls.append(row);
+  }
+  const warnings = [];
+  if (info.network_access && !info.password_set) warnings.push("No password is set, so anyone who can reach this PC can open the app. Set a password before you use it from outside.");
+  if (info.port_fallback) warnings.push(`Port ${info.app_port} was busy, so the app is using ${info.active_port} for now. Choose another port or close the program that uses it, then restart Kryllix Trade.`);
+  if (info.restart_needed) warnings.push("Restart Kryllix Trade to use the new setting.");
+  const warning = document.querySelector("#remote-warning");
+  warning.textContent = warnings.join(" ");
+  warning.hidden = !warnings.length;
+  const form = document.querySelector("#remote-form");
+  document.querySelector("#remote-network").checked = info.network_access;
+  form.querySelector("#remote-port").value = info.app_port;
+  form.querySelector("#remote-password").value = "";
+  form.querySelector("#remote-password").placeholder = info.password_set ? "Leave blank to keep the current password" : "At least 8 characters";
+  form.querySelectorAll("input, button").forEach((control) => { control.disabled = !thisPc; });
+  document.querySelector("#remote-network").disabled = !thisPc;
+  form.querySelector("#remote-clear-password").hidden = !info.password_set;
+  setText("#remote-help", thisPc
+    ? "Set a password before you open the app from outside. Other devices are asked for it once, then stay signed in for 30 days on that browser. Changing the password signs every other device out. This PC never needs it. Switching off refuses other devices straight away. Switching on, or a new port, takes effect after you restart Kryllix Trade."
+    : "These settings can be changed only on the PC that runs Kryllix Trade.");
+  document.querySelector("#remote-signout-row").hidden = thisPc || !info.password_set;
+}
+
+async function refreshRemoteAccess() {
+  renderRemoteAccess(await request("/api/remote-access"));
+}
+
+async function saveRemoteAccess(payload, message) {
+  try {
+    renderRemoteAccess(await request("/api/remote-access", { method: "POST", body: JSON.stringify(payload) }));
+    notify(state.remoteAccess.restart_needed ? `${message} Restart Kryllix Trade to apply it.` : message);
+  } catch (error) {
+    notify(error.message, "error");
+  }
+}
+
 function selectSettingsTab(name) {
+  if (name === "logs") refreshLogInfo().catch((error) => notify(error.message, "error"));
+  if (name === "remote") refreshRemoteAccess().catch((error) => notify(error.message, "error"));
   document.querySelectorAll("[data-settings-tab]").forEach((button) =>
     button.classList.toggle("active", button.dataset.settingsTab === name));
   document.querySelectorAll("[data-settings-panel]").forEach((panel) => {
@@ -589,6 +755,7 @@ async function refreshHome() {
   const date = state.automation?.preferred_session_date || todayString();
   state.home = await request(`/api/dashboard?date=${encodeURIComponent(date)}`);
   state.liveTest = await request("/api/live-test").catch(() => state.liveTest);
+  await refreshBuyingHome();
   renderHome();
 }
 
@@ -596,13 +763,7 @@ async function refreshAutomation() {
   state.automation = await request("/api/status");
   renderAutomation();
   renderSessionCalendar();
-  const cache = state.automation.market_cache;
-  if (cache) {
-    const error = cache.last_error ? ` Collector error: ${cache.last_error}` : "";
-    const failure = cache.latest_failure ? ` Latest failure: ${cache.latest_failure.security_id} · ${cache.latest_failure.session_date}: ${cache.latest_failure.error_message}` : "";
-    const noData = cache.no_data_days ? ` ${cache.no_data_days} contract-day${cache.no_data_days === 1 ? "" : "s"} (${cache.no_data_contracts} contract${cache.no_data_contracts === 1 ? "" : "s"}) have no data from Dhan, usually because the contract has expired.` : "";
-    setText("#market-cache-status", `Market cache since ${cache.from_date}: ${cache.complete_days} complete instrument-days, ${cache.incomplete_days} incomplete, ${cache.failed_attempts} failed.${noData}${failure}${error}`);
-  }
+  renderMarketDataPanel(state.automation);
 }
 
 async function refreshIntegrationSettings() {
@@ -619,6 +780,7 @@ async function refreshIntegrationSettings() {
   const alertsOn = state.integrationSettings.desktop_alerts !== false;
   document.querySelector("#alerts-toggle").checked = alertsOn;
   setText("#alerts-state-badge", alertsOn ? "On" : "Off");
+  applyStrategySwitches();
 }
 
 function syncSessionAutomationToggles() {
@@ -1698,7 +1860,7 @@ async function initializeApp() {
   fetch("/api/version").then((response) => response.json()).then(({ version }) => {
     setText("#app-version", /^\d/.test(version) ? `v${version}` : version);
     document.querySelector("#app-version-row").title = `Kryllix Trade ${version}`;
-  }).catch(() => {});
+  }).catch(quietError);
   try {
     // The workspace stays hidden behind the boot screen until the license is known,
     // so a refresh never flashes Settings before the real landing page.
@@ -1711,12 +1873,13 @@ async function initializeApp() {
       await refreshDashboard();
       state.home = state.dashboard;
       state.liveTest = await request("/api/live-test").catch(() => null);
+      await refreshBuyingHome();
       renderHome();
       // The tray menu opens pages with a #view link.
       const linked = window.location.hash.slice(1);
       if (linked && document.querySelector(`#view-${CSS.escape(linked)}`)) showView(linked);
       else navigate("dashboard");
-      pollAlerts().catch(() => {});
+      pollAlerts().catch(quietError);
       updateTopChips();
       refreshNseLiveQuote();
     }
@@ -1768,7 +1931,80 @@ function renderHomeStatus() {
     : ["Inactive", "Activate in Settings", "bad"];
   const tile = ([title, detail, tone], label) =>
     `<div class="status-tile ${tone}"><span class="status-dot"></span><div><small>${h(label)}</small><strong>${h(title)}</strong><em>${h(detail)}</em></div></div>`;
-  return tile(dhan, "Dhan connection") + tile(sessionTile, "Next trading session") + tile(liveTile, "Live monitor") + tile(licenseTile, "License");
+  return tile(dhan, "Dhan connection") + tile(sessionTile, "Next trading session") + tile(marketDataTile(status), "Market data · 3 months") + tile(liveTile, "Live monitor") + tile(licenseTile, "License");
+}
+
+// The app keeps the last three months of NIFTY 1-minute candles locally and fills gaps in the
+// background, so sessions, backtests and charts read from disk instead of calling Dhan again.
+function marketDataTile(status) {
+  const cache = status.market_cache;
+  if (!cache || !Number.isInteger(cache.nifty_expected_days)) return ["—", "Status unavailable", "idle"];
+  const { nifty_complete_days: done, nifty_expected_days: total } = cache;
+  const summary = `${integer(done)} of ${integer(total)} days`;
+  if (total && done >= total) return [summary, `Saved on this PC since ${dateLabel(cache.from_date)}`, "ok"];
+  if (!status.access_token_valid) return [summary, "Connect Dhan to download the rest", "bad"];
+  if (cache.offline) return [summary, "No internet · retries automatically", "wait"];
+  return [summary, cache.last_error ? "Paused · retries automatically" : "Downloading in the background", "wait"];
+}
+
+// Full detail lives in Settings & data → Market data; the Overview only shows the tile.
+function renderMarketDataPanel(status) {
+  const cache = status?.market_cache;
+  if (!cache) return;
+  const [days, detail] = marketDataTile(status);
+  setText("#market-data-days", days);
+  setText("#market-data-state", detail);
+  setText("#market-data-since", cache.from_date ? dateLabel(cache.from_date) : "—");
+  const coverage = cache.coverage;
+  setText("#market-data-checked", coverage?.checked_at ? stampLabel(coverage.checked_at) : "Starting…");
+  const part = (item, unit, side) => {
+    if (!item) return "Checking…";
+    if (!item.enabled) return "Strategy switched off";
+    // Option candles are only needed for contracts in saved sessions; NIFTY is shared above.
+    if (!item.total) return side ? `Nothing due yet · ${side} contracts download from their session day` : "Nothing to download yet";
+    const left = item.total - item.saved;
+    return left <= 0 ? `All ${integer(item.total)} ${unit} saved` : `${integer(item.saved)} of ${integer(item.total)} ${unit} · ${integer(left)} to go`;
+  };
+  setText("#market-data-nifty", part(coverage?.nifty, "days"));
+  setText("#market-data-sell", part(coverage?.sell, "contract-days", "SELL"));
+  setText("#market-data-buy", part(coverage?.buy, "contract-days", "BUY"));
+  setText("#market-cache-status", marketCacheMessage(cache));
+  const pending = coverage?.pending || [];
+  const count = coverage?.pending_count || 0;
+  setText("#market-pending-summary", !coverage
+    ? "Checking what is missing…"
+    : count === 0
+      ? "Nothing is missing: every day and contract SELL and BUY need is saved on this PC."
+      : `${integer(count)} item${count === 1 ? "" : "s"} not saved yet${count > pending.length ? ` (showing the oldest ${pending.length})` : ""}. They download automatically.`);
+  document.querySelector("#market-pending-wrap").hidden = pending.length === 0;
+  setHtml("#market-pending-body", pending.map((item) =>
+    `<tr><td>${h(dateLabel(item.session_date))}</td><td>${h(item.part)}</td><td>${h(item.contract)}</td><td>${h(item.reason)}</td></tr>`).join(""));
+}
+
+function marketCacheMessage(cache) {
+  const parts = [];
+  const total = cache.nifty_expected_days;
+  if (cache.offline) {
+    parts.push("No internet connection right now. Downloads pause and start again on their own once the PC is back online; nothing is lost.");
+  }
+  if (Number.isInteger(total) && cache.nifty_complete_days < total) {
+    parts.push(`NIFTY history: ${integer(cache.nifty_complete_days)} of ${integer(total)} trading days since ${dateLabel(cache.from_date)} are saved. The rest download in the background, a few requests at a time, to stay within Dhan's limits.`);
+  } else if (Number.isInteger(total)) {
+    parts.push("All NIFTY history for the last 3 months is saved.");
+  }
+  if (cache.failed_attempts) {
+    parts.push(`${integer(cache.failed_attempts)} download${cache.failed_attempts === 1 ? "" : "s"} did not complete and will be tried again automatically.`);
+    if (cache.latest_failure) parts.push(`Last problem (${dateLabel(cache.latest_failure.session_date)}): ${cache.latest_failure.error_message}`);
+  }
+  if (cache.last_error && !cache.offline) parts.push(`Background download: ${cache.last_error}`);
+  return parts.join(" ");
+}
+
+function setupGlossary(side) {
+  const direction = side === "buy"
+    ? "BUY: profit when the premium rises to Target"
+    : "SELL: profit when the premium falls to Target";
+  return `<p class="setup-glossary"><b>${direction}.</b> Entry = order price · Stop loss = exit if the trade goes wrong · MSL = main stop loss · TSL = trailing stop loss from the 2-day range.</p>`;
 }
 
 function strategyCardMarkup(strategy, data, status) {
@@ -1779,7 +2015,7 @@ function strategyCardMarkup(strategy, data, status) {
     ? `Session ${dateLabel(session?.session_date || data.as_of)}${session?.data_as_of ? ` · Data through ${dateLabel(session.data_as_of)}` : ""}`
     : "Loading latest data…";
   const refs = market
-    ? [["2-day high", market.highest_high], ["2-day low", market.lowest_low], ["Put sell strike", market.put_base], ["Call sell strike", market.call_base]]
+    ? [["2-day high", market.highest_high], ["2-day low", market.lowest_low], ["PUT SELL strike", market.put_base], ["CALL SELL strike", market.call_base]]
       .map(([label, value]) => `<div><span>${h(label)}</span><strong>${amount(value)}</strong></div>`).join("")
     : "";
   const gapRefs = data?.gap_market
@@ -1806,6 +2042,7 @@ function strategyCardMarkup(strategy, data, status) {
       ${refs ? `<div class="ref-strip">${refs}</div>` : ""}
       ${gapRefs}
       <div class="section-label">Potential setups</div>
+      ${setupGlossary("sell")}
       ${setups}
       <footer class="strategy-actions">
         <button class="primary-button" type="button" data-view="overview">Open strategy →</button>
@@ -1821,7 +2058,9 @@ function renderHome() {
   setHtml("#dashboard-status", renderHomeStatus());
   setHtml(
     "#dashboard-strategies",
-    STRATEGIES.map((strategy) => strategyCardMarkup(strategy, state.home, status)).join(""),
+    enabledStrategies().map((strategy) => strategy.id === BUYING_ID
+      ? buyingCardMarkup(strategy, state.buyingHome, status)
+      : strategyCardMarkup(strategy, state.home, status)).join(""),
   );
 }
 
@@ -1898,7 +2137,7 @@ function renderSessionHistory(sessions) {
 
 function setupMarkup(optionType, recommendation, data) {
   const isPut = optionType === "PUT";
-  const label = isPut ? "Put sell" : "Call sell";
+  const label = isPut ? "PUT SELL" : "CALL SELL";
   const badge = isPut ? "P" : "C";
   const side = isPut ? "put" : "call";
   const settings = data.settings;
@@ -2191,6 +2430,79 @@ document.querySelector("#alerts-toggle").addEventListener("change", async (event
     notify(error.message, "error");
   }
 });
+document.querySelectorAll("[data-strategy-switch]").forEach((toggle) => toggle.addEventListener("change", async () => {
+  const key = toggle.dataset.strategySwitch;
+  try {
+    state.integrationSettings = await request("/api/integration-settings", {
+      method: "POST",
+      body: JSON.stringify({ [key]: toggle.checked }),
+    });
+    applyStrategySwitches();
+    if (state.license?.active) {
+      if (key === "buy_enabled" && toggle.checked) await refreshBuyingHome();
+      renderHome();
+    }
+    const name = key === "sell_enabled" ? "SELL" : "BUY";
+    notify(toggle.checked ? `${name} strategy turned on.` : `${name} strategy turned off. It creates no sessions and makes no Dhan calls.`);
+  } catch (error) {
+    toggle.checked = !toggle.checked;
+    notify(error.message, "error");
+  }
+}));
+document.querySelector("#remote-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const payload = {
+    network_access: document.querySelector("#remote-network").checked,
+    app_port: Number(form.querySelector("#remote-port").value),
+  };
+  const password = form.querySelector("#remote-password").value;
+  if (password) payload.password = password;
+  saveRemoteAccess(payload, password ? "Saved. Other devices now need the new password." : "Saved.");
+});
+// Like every other switch, this one saves as soon as it changes.
+document.querySelector("#remote-network").addEventListener("change", async (event) => {
+  const toggle = event.currentTarget;
+  try {
+    renderRemoteAccess(await request("/api/remote-access", {
+      method: "POST",
+      body: JSON.stringify({ network_access: toggle.checked }),
+    }));
+    notify(toggle.checked
+      ? (state.remoteAccess.restart_needed ? "Other devices allowed. Restart Kryllix Trade to apply it." : "Other devices allowed.")
+      : "Only this PC can open the app now. Other devices are refused straight away.");
+  } catch (error) {
+    toggle.checked = !toggle.checked;
+    notify(error.message, "error");
+  }
+});
+document.querySelector("#remote-clear-password").addEventListener("click", () => {
+  saveRemoteAccess({ password: "" }, "Password removed.");
+});
+document.querySelector("#remote-signout").addEventListener("click", async () => {
+  try {
+    await request("/api/remote/logout", { method: "POST", body: "{}" });
+  } finally {
+    window.location.reload();
+  }
+});
+document.querySelector("#open-log-folder").addEventListener("click", async () => {
+  try {
+    const result = await request("/api/logs/open", { method: "POST", body: "{}" });
+    notify(`Opened ${result.folder}`);
+  } catch (error) {
+    notify(error.message, "error");
+  }
+});
+document.querySelector("#copy-log-path").addEventListener("click", async () => {
+  const folder = document.querySelector("#log-folder").textContent;
+  try {
+    await navigator.clipboard.writeText(folder);
+    notify("Log folder path copied.");
+  } catch {
+    notify(`Copy this path: ${folder}`, "alert");
+  }
+});
 document.querySelector("#test-alert").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
@@ -2349,7 +2661,8 @@ document.querySelector("#session-calendar-days").addEventListener("click", async
   setSessionDate(day.dataset.sessionDate);
   toggleSessionCalendar(false);
   try {
-    await refreshDashboard();
+    if (isBuyingView()) await refreshBuyingDashboard();
+    else await refreshDashboard();
   } catch (error) {
     setSessionDate(previous);
     notify(error.message, "error");
@@ -2363,7 +2676,8 @@ document.addEventListener("click", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") toggleSessionCalendar(false);
 });
-document.querySelector("#refresh-button").addEventListener("click", () => refreshDashboard().catch((error) => notify(error.message, "error")));
+document.querySelector("#refresh-button").addEventListener("click", () =>
+  (isBuyingView() ? refreshBuyingDashboard() : refreshDashboard()).catch((error) => notify(error.message, "error")));
 document.querySelector("#export-pdf").addEventListener("click", () => window.print());
 document.querySelector("#session-history").addEventListener("click", async (event) => {
   const deleteButton = event.target.closest("[data-session-delete]");
@@ -2464,8 +2778,8 @@ document.querySelector("#holiday-source-form").addEventListener("submit", async 
 });
 window.setInterval(() => {
   if (!document.hidden && document.querySelector("#view-rules").classList.contains("active")) {
-    refreshDhanCalls().catch(() => {});
-    refreshAutomationHistory().catch(() => {});
+    refreshDhanCalls().catch(quietError);
+    refreshAutomationHistory().catch(quietError);
   }
 }, 15000);
 document.querySelector("#entry-start-form").addEventListener("submit", async (event) => {
@@ -2505,11 +2819,31 @@ for (const [id, key] of ORDER_TOGGLES) {
     }
   });
 }
-document.querySelector("#auto-generate-session").addEventListener("change", (event) => {
+// The two session switches save the moment they are flipped (stored in the database,
+// so they survive restarts, upgrades and reinstalls that keep data). Before, they only
+// saved with the "Save session settings" button, so a flipped switch was easy to lose.
+async function saveSessionSwitches() {
+  const generate = document.querySelector("#auto-generate-session");
   const save = document.querySelector("#auto-save-session");
-  save.disabled = !event.currentTarget.checked;
+  save.disabled = !generate.checked;
   if (save.disabled) save.checked = false;
-});
+  try {
+    state.strategySettings = await request("/api/strategy-settings", {
+      method: "POST",
+      body: JSON.stringify({ auto_generate_session: generate.checked, auto_save_session: generate.checked && save.checked }),
+    });
+    notify(`Saved: sessions are ${state.strategySettings.auto_generate_session
+      ? (state.strategySettings.auto_save_session ? "generated and saved automatically" : "generated automatically, saved on your confirmation")
+      : "generated manually"}.`);
+    await refreshAutomation();
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    if (state.strategySettings) syncSessionAutomationToggles();
+  }
+}
+document.querySelector("#auto-generate-session").addEventListener("change", saveSessionSwitches);
+document.querySelector("#auto-save-session").addEventListener("change", saveSessionSwitches);
 document.querySelector("#session-cutoff-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -2766,7 +3100,7 @@ document.querySelector("#holdings-body").addEventListener("keydown", (event) => 
   }
 });
 window.setInterval(() => {
-  if (state.license?.active && !document.hidden) pollAlerts().catch(() => {});
+  if (state.license?.active && !document.hidden) pollAlerts().catch(quietError);
 }, 20000);
 document.querySelector("#sync-holidays").addEventListener("click", async (event) => {
   const button = event.currentTarget;

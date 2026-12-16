@@ -1,9 +1,88 @@
 # Kryllix Trade
 
-A local options-planning workspace based on `req\option sell.xlsx`. It uses
+A local options-planning workspace based on `req\option sell.xlsx` (option selling)
+and `req\option-buying.xlsx` (option buying). It uses
 Python's standard library for the web server and SQLite storage; PyInstaller is
 used only when creating the Windows executable. It runs on Windows (installer
 or portable) and on macOS/Linux (portable zip, Python 3.10+).
+
+## NIFTY 2-Day Premium BUY
+
+A second strategy in the sidebar, with the same nine pages as the selling strategy
+(Session history, Overview, Market & Holdings, Market Data, Option chain,
+Backtest / Live Test, Market Report, Strategy rules, Docs). Its code is in
+`buying.py` and `static\buying.js`; it shares Dhan access, the holiday calendar,
+the market-data cache, the alert bell and the license with the selling strategy and
+keeps its own sessions, entries, backtests and settings (tables `buy_*`, settings
+under the strategy id `nifty-two-day-premium-buying`). It never places orders.
+
+- **Rules** (from the workbook, read-only in the app): CALL BUY = 2DHH + 0.15% rounded up to 50; PUT BUY =
+  2DLL − 0.15% rounded down to 50. Mon/Tue sessions use the next week's Tuesday
+  expiry, Wed–Fri the current week's. On that contract's own two-day premium range:
+  entry = premium 2DHH + 10% (7% Mon/Tue), target = entry + 60% (45%), MSL = entry
+  − 60% (45%), TSL = premium 2DLL − 10% (7%), stop loss = the higher of MSL and
+  TSL. A side is generated only when its strike's open interest is at least 32,500.
+  Strategy rules use the same terminology as selling (entry, target, main stop,
+  trailing stop and holdings gap rules), with separate Current Week and Next Week
+  values and buying-specific increase/reduction directions.
+- **Sessions** are generated after the cutoff (default 15:45) for the next trading
+  day, previewed in Overview and saved manually or automatically.
+- **Entries and holdings** are a buy order resting from the entry start time (default
+  09:30) that fills at the entry level when price rises through it; one entry per side
+  per session. An open holding is carried until target, stop loss or expiry (*Expired*).
+  When the next session is generated, each open holding's TSL is recalculated from its
+  latest two sessions' lowest low and the stop becomes max(stop, MSL, TSL). On a later
+  session, an open at or above the target exits at the open (*Market exit*); an open
+  below the stop, or a 09:15–09:30 low that reaches it, sets the stop to window low
+  × (1 − 10% / 7%) from 09:30. Stops are never executed before 09:30.
+- **Gap in entry** (default 09:31, editable): if the original contract's 09:15–09:30
+  high is above ceil(entry), the side is regenerated from NIFTY's 15-minute high/low
+  (same expiry week), with entry = the new contract's 15-minute high + the entry %
+  and TSL from its own 2DLL. It can only fill from 09:30. The open-interest filter is
+  not applied to gap regeneration yet (`GAP_REQUIRES_OPEN_INTEREST` in `buying.py`).
+  Entries, gap checks and desktop alerts are processed about once a minute while the
+  app runs; Backtest needs complete 1-minute candles for the entry session.
+- **Docs and mock scenarios.** The buying Docs menu contains worked examples and
+  data caveats. `req\optionbuying\index.html` is an offline illustrated guide
+  using synthetic fixtures. The isolated mock server reads `buying-mockdata.json`
+  for buying screens; its buying endpoints are read-only and its chart candles are
+  illustrative, not complete replay history.
+
+## Upgrading an existing install (database migration)
+
+Installing a new build over an existing one never touches the data folder. The
+first time the new version starts, `initialize_db()` upgrades the database:
+
+- The schema version is kept in SQLite's `PRAGMA user_version` (`SCHEMA_VERSION`
+  in `app.py`). Databases from 0.1.18 and earlier (SELL only) are version 0;
+  version 1 adds the BUY tables (`buy_*`) and `market_daily_cache`. The upgrade is
+  additive: no SELL table or column is changed or dropped.
+- Before upgrading an existing database to a newer version, the app copies it
+  with SQLite's backup API to `<data folder>\backups\kryllix-before-upgrade-v<old>-to-v<new>-<time>.sqlite3`,
+  checks the copy's integrity and keeps the newest five copies.
+- Every create, alter and repair runs in one transaction. If any step fails, all
+  of it is rolled back, the database stays exactly as the old version left it, the
+  error is logged and the app does not start on a half-upgraded database. The next
+  start tries again.
+- `DatabaseUpgradeTests` in `test_app.py` upgrade a real 0.1.18 SELL-only database
+  (`test_fixtures/sell-only-v0.1.18.sql`) and check that every row survives, that
+  a failed step leaves the database untouched, and that later starts are no-ops.
+- When a future change adds a table, column or data repair, bump `SCHEMA_VERSION`.
+
+The installer and uninstaller use the branded artwork in `assets\installer`
+(side banner and header icon at 100/150/200% scaling, and the uninstall banner).
+Uninstall keeps the data folder, including these backups, unless the user
+chooses to delete it.
+
+## Turning strategies on and off
+
+**Settings & data → Strategies** has one switch per strategy (SELL and BUY, both on
+by default; at least one must stay on). The choice is saved in the database
+(`sell_enabled` / `buy_enabled`) and survives restarts and updates. A switched-off
+strategy is hidden from the menu and Dashboard, and its background work stops:
+no session generation, gap checks, live monitor, alerts or entry processing, and
+the market-data collector skips its contracts, so it makes no Dhan requests. Its
+saved sessions and history are kept and reappear when it is switched on again.
 
 ## Dashboard, alerts and trade rules
 
@@ -148,7 +227,7 @@ or portable) and on macOS/Linux (portable zip, Python 3.10+).
   **Sync from Dhan**
   rebuilds entries from up to 180 days of 1-minute history. The table is part of
   the database backup.
-- **Docs.** The final item under **NIFTY 2-Day Premium** explains the current
+- **Docs.** The final item under **NIFTY 2-Day Premium SELL** explains the current
   session, reference-level, option-selection, entry/exit, TSL, gap-handling and
   P&L calculations in detail. It includes parameter defaults, worked examples,
   data sources, where to verify each value in the app, and a map to the
@@ -250,8 +329,20 @@ as empty is not requested again for an hour, and Holdings does not warn about
 contracts that expired before today because it lists only open or today's entries. Older completed
 backtest results are not retroactively recalculated.
 
-Only cache candles, coverage, snapshots and collection attempts older than the
-three-calendar-month boundary are pruned. Saved sessions, trades and backtest
+**Daily high/low reuse (fewer Dhan calls).** Both strategies read the two-day
+NIFTY and contract high/low through `_dhan_daily_candles(..., path=...)`. Each
+closed day is answered locally first: from `market_daily_cache` (filled the first
+time Dhan returns a closed day, or today's day after 15:35 IST), otherwise from a
+complete 375-candle day in the one-minute cache (its max/min is the day's
+high/low). Only the days still missing are requested, as one range. A session
+that is generated again, or retried after a Dhan rate limit, therefore does not
+repeat the requests it already made. The Dashboard's **Market data · 3 months**
+tile shows how many closed NIFTY trading days in the window are fully saved; the
+Overview note appears only while that history is still downloading or a download
+failed.
+
+Only cache candles, daily high/low, coverage, snapshots and collection attempts
+older than the three-calendar-month boundary are pruned. Saved sessions, trades and backtest
 results are retained. Database backups include the cache and exclude
 credentials and the license. If a backup exceeds the existing 100 MB restore
 limit, export reports an error instead of producing an unrestorable backup.
@@ -264,7 +355,7 @@ data → Appearance**). Auto follows the Windows theme; the choice is remembered
 in the browser.
 
 The app opens on the **Dashboard**, which lists every strategy with its latest
-potential Put-sell and Call-sell setups. While the license is being checked a
+potential PUT SELL and CALL SELL setups. While the license is being checked a
 loading screen is shown, then the Dashboard (or Settings if the license is not
 active). Add future strategies to the `STRATEGIES` list at the top of
 `static\app.js` to show them in the sidebar and on the Dashboard.
@@ -282,7 +373,7 @@ created during the current app run. Open a row to review it in Overview.
 **Export PDF** opens the browser's print dialog and is available for both
 previews and saved sessions.
 
-Selecting **NIFTY 2-Day Premium** opens its session history. Open a row to load
+Selecting **NIFTY 2-Day Premium SELL** opens its session history. Open a row to load
 that session in Overview. Deleting a saved session requires confirmation and
 removes its saved option quotes; shared market candles and completed backtest
 results are retained. The Overview date label shows both the selected session
@@ -353,7 +444,7 @@ tokens, and license keys.
 
 ## Backtest and live paper test
 
-Open **Backtest / Live Test** under **Strategies → NIFTY 2-Day Premium**. The
+Open **Backtest / Live Test** under **Strategies → NIFTY 2-Day Premium SELL**. The
 backtest uses saved sessions before today, plus today's saved session after
 3:30 PM IST, and their exact saved option
 contracts, then requests Dhan 1-minute OHLC candles (in request windows of up
@@ -377,26 +468,34 @@ endpoint and HTTP status while live quote and P&L refreshes continue. Use
 Backtest for a saved session after market close. It is a paper test only and
 never places orders.
 
-## Access from another device on the same network
+## Access from another device (home Wi-Fi or Tailscale)
 
-The application listens on all IPv4 interfaces and opens a LAN-IP URL, for
-example `http://192.168.29.32:43210/`, rather than a localhost URL. Start or
-restart the app, then copy the exact URL (including its port) from the browser
-to another device on the same Wi-Fi or Ethernet network. The automatically
-assigned port may change when the app restarts, and DHCP may change the IP.
-If no LAN address is available, the app logs a warning and opens locally.
+Settings → **Remote access** controls this. The app listens on a fixed port,
+**47820** by default (changeable there; 8765 is reserved for the Dhan
+callback). If that port is busy it falls back to a free one for that run and
+says so in the tab. With **Allow other devices** on (the default, as before)
+it listens on all IPv4 interfaces; off, it listens on this PC only. Port and
+on/off changes apply after a restart.
 
-Windows Firewall must allow the app's executable (or the virtual environment's
-Python executable when running from source) on **Private networks**. If the
-other device cannot connect, check the firewall and whether guest Wi-Fi or
-router client isolation blocks communication between devices. The host PC
-must remain running. No firewall rules are changed automatically.
+Set a **password** before opening the app from outside. Other devices then get
+a sign-in page; a correct password sets an HttpOnly cookie valid for 30 days.
+Five wrong passwords in five minutes lock that device out for a few minutes.
+Changing or removing the password signs every other device out. The PC that
+runs the app never needs the password, and only that PC can change these
+settings. The password is stored as a salted PBKDF2 hash.
 
-**Trusted networks only:** the app has no separate LAN-user login; connected
-devices can access its data and controls, not just a read-only dashboard.
-Do not expose or port-forward it to the internet, or allow it on public
-networks. HTTP is not encrypted. Dhan's OAuth callback remains loopback-only;
-complete Dhan authorization in a browser on the PC running the app.
+The installer adds Windows Firewall rules for `KryllixTrade.exe`: allowed from
+the local subnet and from the Tailscale range `100.64.0.0/10`, on any network
+type (Windows often marks a home Wi-Fi or the Tailscale adapter Public). It first
+removes any older rule for the program, including a "Block" left by a past
+firewall prompt. Uninstall removes them.
+
+For use away from home, install Tailscale on both devices, sign in to the same
+account, and open `http://<this PC's 100.x Tailscale address>:47820/` — the tab
+shows the exact address with a Copy button. See [REMOTE-ACCESS.md](REMOTE-ACCESS.md).
+Do not port-forward the app on your router: HTTP is not encrypted, and
+Tailscale already encrypts the connection. Dhan's OAuth callback remains
+loopback-only; complete Dhan authorization on the PC running the app.
 The isolated PowerShell mock demo remains local-only.
 
 ## Development
@@ -439,6 +538,15 @@ variable. Run the focused backend tests with
 `.\.venv\Scripts\python.exe -m unittest -v`.
 
 ## Release artifacts (installer and portable zip)
+
+GitHub can build these for you on every branch push and every `v*` tag; see
+[GITHUB-BUILD.md](GITHUB-BUILD.md).
+
+**Code signing:** to stop the Windows "Unknown publisher" warning on other PCs, sign
+releases with a code-signing certificate. See [SIGNING.md](SIGNING.md) for which
+certificate to buy and the one-time setup; then run
+`.\bundle.ps1 -Version <version> -RequireSigning`. Without a certificate the build
+still works and warns that the files are unsigned.
 
 Install Inno Setup 6.6 or later, run `.\setup-dev.ps1`, then run `.\bundle.ps1`.
 If script execution is restricted, use the process-scoped PowerShell invocation

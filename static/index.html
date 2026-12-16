@@ -146,7 +146,7 @@
 
         <section class="view" id="view-sessions">
           <div class="page-heading">
-            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-history"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM</div><h1>Session history</h1><p>Open any saved session to load its market data and strategy results. Deleting a saved session requires confirmation.</p></div></div>
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-history"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM SELL</div><h1>Session history</h1><p>Open any saved session to load its market data and strategy results. Deleting a saved session requires confirmation.</p></div></div>
           </div>
           <article class="panel table-panel">
             <div class="panel-heading"><div><div><h2>Saved sessions</h2><p>Saved snapshots and previews created during this app run.</p></div></div><span class="count-badge" id="session-history-count">0 sessions</span></div>
@@ -160,7 +160,7 @@
               <span class="heading-icon"><svg class="icon"><use href="#i-layers"/></svg></span>
               <div>
                 <div class="eyebrow"><span class="eyebrow-dot"></span>ACTIVE STRATEGY</div>
-                <h1>NIFTY 2-Day Premium</h1>
+                <h1>NIFTY 2-Day Premium SELL</h1>
                 <p>Review market references and potential option setups for a selected session.</p>
               </div>
             </div>
@@ -181,8 +181,6 @@
             <div class="progress-bar" id="build-progress" role="progressbar" aria-label="Fetching data from Dhan" hidden></div>
           </div>
 
-          <p class="chart-warning" id="market-cache-status" role="status"></p>
-
           <div class="section-heading">
             <div><div class="eyebrow">YOUR MARKET SNAPSHOT</div><h2>Session at a glance</h2><span class="report-status" id="report-status"></span></div>
             <span class="subtle" id="snapshot-date"></span>
@@ -190,8 +188,8 @@
           <div class="metric-grid">
             <article class="metric-card"><div class="metric-label">2-day high <svg class="icon metric-symbol"><use href="#i-trend-up"/></svg></div><strong id="metric-high">—</strong><small>Highest high from the last 2 sessions</small></article>
             <article class="metric-card"><div class="metric-label">2-day low <svg class="icon metric-symbol"><use href="#i-trend-down"/></svg></div><strong id="metric-low">—</strong><small>Lowest low from the last 2 sessions</small></article>
-            <article class="metric-card accent-card"><div class="metric-label">Put sell strike <span class="metric-symbol">P</span></div><strong id="metric-put">—</strong><small>Buffered and rounded up to strike step</small></article>
-            <article class="metric-card"><div class="metric-label">Call sell strike <span class="metric-symbol">C</span></div><strong id="metric-call">—</strong><small>Buffered and rounded down to strike step</small></article>
+            <article class="metric-card accent-card"><div class="metric-label">PUT SELL strike <span class="metric-symbol">P</span></div><strong id="metric-put">—</strong><small>Buffered and rounded up to strike step</small></article>
+            <article class="metric-card"><div class="metric-label">CALL SELL strike <span class="metric-symbol">C</span></div><strong id="metric-call">—</strong><small>Buffered and rounded down to strike step</small></article>
           </div>
           <article class="panel gap-reference-panel">
             <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-history"/></svg></span><div><h2>Gap-in scenario · 09:15–09:30</h2><p>Normal two-day values remain above; this separate reference is used only when a side triggers.</p></div></div></div>
@@ -215,7 +213,7 @@
 
         <section class="view" id="view-holdings">
           <div class="page-heading">
-            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-chart"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · LIVE</div><h1>Market &amp; Holdings</h1><p>Live charts of today's PUT and CALL setups with entry, target and stop loss, and the entries taken or closed today plus any still open. Only the first entry per PUT/CALL per session is taken. Click a holding to see its session. Orders are sent to Dhan only if you turn on the order switches in Strategy rules.</p></div></div>
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-chart"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM SELL · LIVE</div><h1>Market &amp; Holdings</h1><p>Live charts of today's PUT and CALL setups with entry, target and stop loss, and the entries taken or closed today plus any still open. Only the first entry per PUT/CALL per session is taken. Click a holding to see its session. Orders are sent to Dhan only if you turn on the order switches in Strategy rules.</p></div></div>
             <div class="heading-actions">
               <span class="live-state" id="holdings-state"><i></i><span id="holdings-status">Loading…</span></span>
               <button id="holdings-refresh" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>Refresh</button>
@@ -265,7 +263,7 @@
 
         <section class="view" id="view-report">
           <div class="page-heading">
-            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-trend-up"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · SAVED ENTRIES</div><h1>Market Report</h1><p>Every entry taken, saved in the local database: completed (target, stop loss, expired) and still open. Entries are saved automatically during market hours, even when this page is closed.</p></div></div>
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-trend-up"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM SELL · SAVED ENTRIES</div><h1>Market Report</h1><p>Every entry taken, saved in the local database: completed (target, stop loss, expired) and still open. Entries are saved automatically during market hours, even when this page is closed.</p></div></div>
             <div class="heading-actions">
               <button id="report-sync" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>Sync from Dhan</button>
             </div>
@@ -331,8 +329,8 @@
           <div class="page-heading"><div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-grid"/></svg></span><div><div class="eyebrow">DHAN OPTION DATA</div><h1>Option chain</h1><p>Session snapshots import option premiums, daily ranges, and open interest automatically from Dhan.</p></div></div></div>
           <div class="section-heading compact-heading"><div><div class="eyebrow">RULE 04 · STRIKES × EXPIRIES</div><h2>Candidate matrix</h2></div><span class="subtle">A match needs a complete two-day low above target and minimum OI</span></div>
           <div class="chain-grid">
-            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon mint">P</span><div><h2>Put sell candidates</h2><p>Strike ladder below the buffered high.</p></div></div></div><div id="put-table"></div></article>
-            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon blue">C</span><div><h2>Call sell candidates</h2><p>Strike ladder above the buffered low.</p></div></div></div><div id="call-table"></div></article>
+            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon mint">P</span><div><h2>PUT SELL candidates</h2><p>Strike ladder below the buffered high.</p></div></div></div><div id="put-table"></div></article>
+            <article class="panel chain-panel"><div class="panel-heading"><div><span class="panel-icon blue">C</span><div><h2>CALL SELL candidates</h2><p>Strike ladder above the buffered low.</p></div></div></div><div id="call-table"></div></article>
           </div>
           <article class="panel table-panel">
             <div class="panel-heading"><div><div><h2>Imported quotes</h2><p>Latest option observations fetched from Dhan.</p></div></div><span class="count-badge" id="quote-count">0 quotes</span></div>
@@ -342,7 +340,7 @@
 
         <section class="view" id="view-rules">
           <div class="page-heading">
-            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-sliders"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM</div><h1>Strategy rules</h1><p>Timing and calculation rules used only by this strategy.</p></div></div>
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-sliders"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM SELL</div><h1>Strategy rules</h1><p>Timing and calculation rules used only by this strategy.</p></div></div>
           </div>
           <article class="panel">
             <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-calendar"/></svg></span><div><h2>Session cutoff</h2><p>Choose when a generated session changes from today to the next trading day.</p></div></div></div>
@@ -412,7 +410,7 @@
 
         <section class="view" id="view-backtest">
           <div class="page-heading">
-            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-flask"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · PAPER PERFORMANCE</div><h1>Backtest / Live Test</h1><p>Replay saved sessions or follow today's setups on a trading-style chart. Every entry, re-entry, target and stop loss is recorded with its own P&amp;L. No orders are placed.</p></div></div>
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-flask"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM SELL · PAPER PERFORMANCE</div><h1>Backtest / Live Test</h1><p>Replay saved sessions or follow today's setups on a trading-style chart. Every entry, re-entry, target and stop loss is recorded with its own P&amp;L. No orders are placed.</p></div></div>
           </div>
           <div class="test-tabs" role="tablist" aria-label="Test type">
             <button class="test-tab active" id="backtest-tab" type="button" role="tab" aria-selected="true">Backtest</button>
@@ -507,7 +505,7 @@
 
         <section class="view" id="view-docs">
           <div class="page-heading">
-            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-info"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM · REFERENCE</div><h1>Docs</h1><p>How sessions, setup levels, entries, exits, carried holdings and P&amp;L are calculated.</p></div></div>
+            <div class="heading-main"><span class="heading-icon"><svg class="icon"><use href="#i-info"/></svg></span><div><div class="eyebrow">NIFTY 2-DAY PREMIUM SELL · REFERENCE</div><h1>Docs</h1><p>How sessions, setup levels, entries, exits, carried holdings and P&amp;L are calculated.</p></div></div>
           </div>
           <article class="panel docs-intro">
             <strong>Scope and settings</strong>
@@ -727,10 +725,14 @@
           </div>
           <div class="settings-tabs" id="settings-tabs" role="tablist" aria-label="Settings sections">
             <button type="button" class="active" role="tab" data-settings-tab="license"><svg class="icon"><use href="#i-key"/></svg>License</button>
+            <button type="button" role="tab" data-settings-tab="strategies" class="licensed-only"><svg class="icon"><use href="#i-layers"/></svg>Strategies</button>
             <button type="button" role="tab" data-settings-tab="dhan"><svg class="icon"><use href="#i-link"/></svg>Dhan</button>
             <button type="button" role="tab" data-settings-tab="alerts"><svg class="icon"><use href="#i-bell"/></svg>Alerts</button>
             <button type="button" role="tab" data-settings-tab="calendar"><svg class="icon"><use href="#i-calendar"/></svg>Holiday calendar</button>
             <button type="button" role="tab" data-settings-tab="backup"><svg class="icon"><use href="#i-database"/></svg>Backup</button>
+            <button type="button" role="tab" data-settings-tab="market-data"><svg class="icon"><use href="#i-candles"/></svg>Market data</button>
+            <button type="button" role="tab" data-settings-tab="remote"><svg class="icon"><use href="#i-shield"/></svg>Remote access</button>
+            <button type="button" role="tab" data-settings-tab="logs"><svg class="icon"><use href="#i-info"/></svg>Logs</button>
             <button type="button" role="tab" data-settings-tab="appearance"><svg class="icon"><use href="#i-sun"/></svg>Appearance</button>
           </div>
 
@@ -782,6 +784,15 @@
               </div>
             </form>
             <p class="integration-note" id="dhan-help">With PIN and TOTP saved, the access token is renewed automatically whenever the app is running. No order-placement endpoints are used.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="strategies" hidden>
+            <div class="panel-heading">
+              <div><span class="panel-icon blue"><svg class="icon"><use href="#i-layers"/></svg></span><div><h2>Strategies</h2><p>Choose which strategies you use. Your choice is kept when the app restarts.</p></div></div>
+            </div>
+            <label class="switch-row"><input type="checkbox" id="strategy-sell-toggle" data-strategy-switch="sell_enabled" checked><span class="switch"></span><span><strong>NIFTY 2-Day Premium SELL</strong><small>Weekly option selling</small></span></label>
+            <label class="switch-row"><input type="checkbox" id="strategy-buy-toggle" data-strategy-switch="buy_enabled" checked><span class="switch"></span><span><strong>NIFTY 2-Day Premium BUY</strong><small>Weekly option buying</small></span></label>
+            <p class="form-help">A switched-off strategy is hidden from the menu and Dashboard. It creates no sessions, runs no gap checks, alerts or entries, and downloads no contract data, so it makes no Dhan calls. Its saved sessions and history stay on this PC and come back when you switch it on. At least one strategy stays on. The shared NIFTY history keeps downloading for whichever strategy is on.</p>
           </article>
 
           <article class="panel" data-settings-panel="alerts" hidden>
@@ -836,6 +847,47 @@
             <p class="disclaimer">Backups exclude machine-protected Dhan credentials and access tokens.</p>
           </article>
 
+          <article class="panel" data-settings-panel="market-data" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-candles"/></svg></span><div><h2>Market data on this PC</h2><p>The last 3 months of NIFTY and option candles are kept here, so sessions, backtests and charts don't have to ask Dhan again.</p></div></div><span class="count-badge" id="market-data-days">—</span></div>
+            <div class="settings-summary"><div><span>Status</span><strong id="market-data-state">—</strong></div><div><span>Saved since</span><strong id="market-data-since">—</strong></div><div><span>Last checked</span><strong id="market-data-checked">—</strong></div></div>
+            <div class="settings-summary market-data-parts">
+              <div><span>NIFTY 1-minute history</span><strong id="market-data-nifty">—</strong></div>
+              <div><span>SELL contracts</span><strong id="market-data-sell">—</strong></div>
+              <div><span>BUY contracts</span><strong id="market-data-buy">—</strong></div>
+            </div>
+            <p class="form-help" id="market-cache-status" role="status"></p>
+            <div class="panel-heading compact"><div><div><h2>Still to download</h2><p id="market-pending-summary">Every day and contract SELL and BUY need, that is not on this PC yet.</p></div></div></div>
+            <div class="table-wrap" id="market-pending-wrap" hidden><table class="holdings-table"><thead><tr><th>Day</th><th>For</th><th>Data</th><th>Why it is not saved yet</th></tr></thead><tbody id="market-pending-body"></tbody></table></div>
+            <p class="form-help">This runs on its own: when the app starts and then every 30 seconds it checks what is missing from the last 3 months and downloads only those days, one paced request at a time. SELL and BUY both read from this one store, so data already saved here is never asked from Dhan again. It is kept in the database, so it survives upgrades and reinstalls that keep your data.</p>
+          </article>
+
+          <article class="panel" data-settings-panel="remote" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-shield"/></svg></span><div><h2>Open Kryllix Trade from your phone or another PC</h2><p>Over your home Wi-Fi, or from anywhere with Tailscale.</p></div></div><span class="count-badge" id="remote-badge">—</span></div>
+            <p class="form-help remote-warning" id="remote-warning" hidden></p>
+            <div class="settings-summary remote-urls" id="remote-urls"></div>
+            <label class="switch-row"><input type="checkbox" id="remote-network" name="network_access"><span class="switch"></span><span><strong>Allow other devices</strong><small>Off: only this PC can open the app.</small></span></label>
+            <form id="remote-form" class="form-grid quote-form">
+              <label>Port<input name="app_port" id="remote-port" type="number" min="1024" max="65535" inputmode="numeric" required></label>
+              <label>Password for other devices<input name="password" id="remote-password" type="password" autocomplete="new-password" minlength="8" placeholder="At least 8 characters"></label>
+              <div class="dhan-actions form-wide">
+                <button class="secondary-button" id="remote-clear-password" type="button">Remove password</button>
+                <button class="primary-button" type="submit">Save</button>
+              </div>
+            </form>
+            <p class="form-help" id="remote-help">Set a password before you open the app from outside. Other devices are asked for it once, then stay signed in for 30 days on that browser. Changing the password signs every other device out. This PC never needs it. Switching off refuses other devices straight away. Switching on, or a new port, takes effect after you restart Kryllix Trade.</p>
+            <div class="license-actions" id="remote-signout-row" hidden><button class="secondary-button" id="remote-signout" type="button">Sign out of this device</button></div>
+          </article>
+
+          <article class="panel" data-settings-panel="logs" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-info"/></svg></span><div><h2>App logs</h2><p>Errors and background activity are written here. Send these files when you report a problem.</p></div></div><span class="count-badge" id="log-size">—</span></div>
+            <div class="settings-summary log-summary"><div><span>Log folder</span><strong id="log-folder">—</strong></div></div>
+            <div class="license-actions">
+              <button class="primary-button" id="open-log-folder" type="button"><svg class="icon"><use href="#i-external"/></svg>Open log folder</button>
+              <button class="secondary-button" id="copy-log-path" type="button">Copy path</button>
+            </div>
+            <p class="form-help" id="log-help">The newest file is kryllix-trade.log. Older entries roll over into numbered files (up to 5 × 2 MB), so the folder never grows large. Logs never contain your Dhan PIN, TOTP secret or access token.</p>
+          </article>
+
           <article class="panel" data-settings-panel="appearance" hidden>
             <div class="panel-heading">
               <div><span class="panel-icon blue"><svg class="icon"><use href="#i-sun"/></svg></span><div><h2>Appearance</h2><p>Choose the theme. Auto follows your system setting.</p></div></div>
@@ -852,6 +904,7 @@
     </div>
     <script src="/static/vendor/lightweight-charts.js"></script>
     <script src="/static/trading-chart.js"></script>
+    <script src="/static/buying.js"></script>
     <script src="/static/app.js" defer></script>
   </body>
 </html>

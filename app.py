@@ -5,6 +5,8 @@ import binascii
 import hashlib
 import hmac
 import json
+import logging
+import logging.handlers
 import struct
 import subprocess
 import csv
@@ -40,10 +42,13 @@ except (ImportError, ValueError):
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from html.parser import HTMLParser
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
+
+import buying
 
 
 APP_NAME = "Kryllix Trade"
@@ -62,7 +67,7 @@ IST = timezone(timedelta(hours=5, minutes=30), "IST")
 SESSION_MORNING_CUTOFF = datetime_time(9, 15)
 SESSION_RETRY_MINUTES = 1
 STRATEGY_ID = "nifty-two-day-premium"
-STRATEGY_NAME = "NIFTY 2-Day Premium"
+STRATEGY_NAME = "NIFTY 2-Day Premium SELL"
 DEFAULT_SESSION_CUTOFF = "15:45"
 DEFAULT_SESSION_CUTOFF_TIME = datetime_time.fromisoformat(DEFAULT_SESSION_CUTOFF)
 DEFAULT_ENTRY_START = "09:30"
@@ -129,6 +134,14 @@ else:
 
 DB_PATH = DATA_DIR / "kryllix.sqlite3"
 RUNTIME_PATH = DATA_DIR / "runtime.json"
+LOG_DIR = DATA_DIR / "logs"
+LOG_FILE = LOG_DIR / "kryllix-trade.log"
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUPS = 5
+_LOGGER = logging.getLogger("kryllix")
+_LOGGER.addHandler(logging.NullHandler())  # nothing is written until main() sets up the file
+_LOGGER.propagate = False
+buying.bind(sys.modules[__name__])
 
 
 def _read_app_version() -> str:
@@ -156,6 +169,17 @@ class DhanAuthorizationError(DhanApiError):
     pass
 
 
+class DhanOfflineError(DhanApiError):
+    """Dhan could not be reached at all (no internet, DNS or connection failure).
+
+    This is a temporary state, not a data error: callers retry later and do not
+    record it as a failed download.
+    """
+
+
+DHAN_OFFLINE_MESSAGE = "No internet connection: Kryllix Trade could not reach Dhan. It will retry automatically."
+
+
 class ClosingConnection(sqlite3.Connection):
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool:
         try:
@@ -169,6 +193,10 @@ def connect_db(path: Path = DB_PATH) -> sqlite3.Connection:
     connection = sqlite3.connect(path, factory=ClosingConnection)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    # WAL (switched on once in initialize_db) lets pages read while background jobs write;
+    # NORMAL sync is the recommended, crash-safe setting for WAL and saves a disk flush
+    # on every small write.
+    connection.execute("PRAGMA synchronous = NORMAL")
     return connection
 
 
@@ -260,9 +288,17 @@ def _protect_secret(data: bytes, purpose: str) -> bytes:
     folder.mkdir(parents=True, exist_ok=True)
     os.chmod(folder, 0o700)
     target = folder / _secret_account(purpose)
-    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="ascii") as handle:
-        handle.write(encoded)
+    # Written to a temporary file and swapped in, so a concurrent reader never sees a
+    # half-written (empty) secret.
+    staged = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+            handle.write(encoded)
+        os.replace(staged, target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
     return SECRET_FILE_PREFIX + target.name.encode("ascii")
 
 
@@ -328,8 +364,8 @@ def _discard_secret(blob: bytes | None) -> None:
             name = blob[len(SECRET_FILE_PREFIX):].decode("ascii")
             if "/" not in name and "\\" not in name and not name.startswith("."):
                 (DATA_DIR / "secrets" / name).unlink(missing_ok=True)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as exc:
+        _console_log(f"Could not remove an old stored secret: {exc}")
 
 
 def _revoke_dhan_credentials(db: sqlite3.Connection) -> None:
@@ -671,9 +707,106 @@ def deactivate_license(path: Path = DB_PATH) -> dict[str, Any]:
     )
 
 
+# Database schema version, stored in SQLite's PRAGMA user_version.
+#   0 = up to 0.1.18 (SELL only; the pragma was never set)
+#   1 = adds the BUY strategy tables (buy_*) and market_daily_cache. Additive only:
+#       no existing SELL table or column is changed or dropped.
+# Bump it whenever initialize_db() gains a table, column or data repair.
+SCHEMA_VERSION = 1
+UPGRADE_BACKUPS_KEPT = 5
+
+
+def _run_script(db: sqlite3.Connection, script: str) -> None:
+    """Runs a multi-statement SQL script inside the caller's open transaction.
+
+    sqlite3's executescript() commits any open transaction before it starts, which would
+    break the all-or-nothing upgrade, so statements are executed one at a time."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            if statement.strip().rstrip(";").strip():
+                db.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise sqlite3.ProgrammingError("Incomplete SQL statement in the schema script.")
+
+
+def _schema_version(path: Path) -> tuple[int, bool]:
+    """(PRAGMA user_version, whether the database already holds any tables)."""
+    if not path.exists() or path.stat().st_size == 0:
+        return 0, False
+    with sqlite3.connect(path, factory=ClosingConnection) as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        has_tables = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1"
+        ).fetchone() is not None
+    return int(version), has_tables
+
+
+def _backup_before_upgrade(path: Path, version: int) -> Path:
+    """Copies the database (consistently, with SQLite's backup API) before it is upgraded.
+
+    Copies go to <data folder>/backups and only the newest few are kept."""
+    folder = path.parent / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(IST).strftime("%Y%m%d-%H%M%S")
+    target = folder / f"{path.stem}-before-upgrade-v{version}-to-v{SCHEMA_VERSION}-{stamp}.sqlite3"
+    with sqlite3.connect(path, factory=ClosingConnection) as source, \
+            sqlite3.connect(target, factory=ClosingConnection) as copy_db:
+        source.backup(copy_db)
+    with sqlite3.connect(target, factory=ClosingConnection) as check:
+        if check.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise sqlite3.DatabaseError(f"The pre-upgrade backup {target} failed its integrity check.")
+    previous = sorted(folder.glob(f"{path.stem}-before-upgrade-*.sqlite3"))
+    for old in previous[:-UPGRADE_BACKUPS_KEPT]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return target
+
+
 def initialize_db(path: Path = DB_PATH) -> None:
+    """Creates a new database or upgrades an existing one, all or nothing.
+
+    Before an existing database is upgraded to a newer SCHEMA_VERSION it is copied to
+    the backups folder. Every create, alter and repair then runs in one transaction:
+    if any step fails, SQLite rolls all of it back, the database stays exactly as the
+    previous version left it, and the error is raised so the app does not start on a
+    half-upgraded database."""
+    version, has_tables = _schema_version(path)
+    backup = None
+    if has_tables and version < SCHEMA_VERSION:
+        backup = _backup_before_upgrade(path, version)
+    try:
+        _initialize_db(path, version)
+    except Exception as exc:
+        kept = f" The pre-upgrade copy is at {backup}." if backup else ""
+        _console_log(
+            f"Database upgrade failed and was rolled back; no data was changed: {exc}.{kept}"
+        )
+        raise
+
+
+def _enable_wal(path: Path) -> None:
+    """Write-ahead logging: readers no longer wait for writers. Stored in the database
+    file, so it is set once; if the folder does not allow it, SQLite keeps the old mode."""
+    try:
+        with connect_db(path) as db:
+            mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if str(mode).lower() != "wal":
+            _console_log(f"Database stays in {mode} journal mode.", level=logging.INFO)
+    except sqlite3.Error as exc:
+        _console_log(f"Could not switch the database to WAL mode: {exc}", level=logging.INFO)
+
+
+def _initialize_db(path: Path, version: int) -> None:
+    _enable_wal(path)
     with connect_db(path) as db:
-        db.executescript(
+        db.execute("BEGIN IMMEDIATE")
+        _run_script(
+            db,
             """
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -723,6 +856,16 @@ def initialize_db(path: Path = DB_PATH) -> None:
                 session_date TEXT NOT NULL,
                 attempted_at TEXT NOT NULL,
                 error_message TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (segment, instrument, security_id, session_date)
+            );
+            CREATE TABLE IF NOT EXISTS market_daily_cache (
+                segment TEXT NOT NULL,
+                instrument TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                fetched_at TEXT NOT NULL,
                 PRIMARY KEY (segment, instrument, security_id, session_date)
             );
             CREATE TABLE IF NOT EXISTS daily_bars (
@@ -1014,10 +1157,14 @@ def initialize_db(path: Path = DB_PATH) -> None:
             """,
             (STRATEGY_ID, json.dumps(DEFAULT_ENTRY_START)),
         )
+        buying.initialize(db)
         db.execute("DELETE FROM holidays WHERE source = 'Workbook 2026'")
         db.execute("DELETE FROM settings WHERE key = 'seeded_workbook_holidays'")
         _repair_gap_windows_missing_open_candle(db)
         _repair_gap_two_day_stops(db)
+        if version < SCHEMA_VERSION:
+            # Part of the same transaction: only a fully applied upgrade is marked done.
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 GAP_OPEN_CANDLE_REPAIR_KEY = "gap_open_candle_repair_v2"
@@ -1247,16 +1394,32 @@ def _read_integration_settings(db: sqlite3.Connection) -> dict[str, Any]:
         "holiday_source_url": HOLIDAY_SOURCE,
         "holiday_last_sync_at": "",
         "desktop_alerts": True,
+        "sell_enabled": True,
+        "buy_enabled": True,
     }
     for key, value in db.execute(
         """
         SELECT key, value FROM settings
-        WHERE key IN ('holiday_source_url', 'holiday_last_sync_at', 'desktop_alerts')
+        WHERE key IN ('holiday_source_url', 'holiday_last_sync_at', 'desktop_alerts',
+                      'sell_enabled', 'buy_enabled')
         """
     ):
         defaults[key] = json.loads(value)
-    defaults["desktop_alerts"] = bool(defaults["desktop_alerts"])
+    for key in ("desktop_alerts", "sell_enabled", "buy_enabled"):
+        defaults[key] = bool(defaults[key])
     return defaults
+
+
+def strategy_enabled(kind: str, path: Path | None = None) -> bool:
+    """Whether the SELL ("sell") or BUY ("buy") strategy is switched on in Settings.
+
+    A switched-off strategy creates no sessions, runs no gap checks, alerts or entries,
+    and the market-data collector skips its contracts, so it makes no Dhan calls."""
+    try:
+        with connect_db(path or DB_PATH) as db:
+            return _read_integration_settings(db)[f"{kind}_enabled"]
+    except sqlite3.Error:
+        return True  # an unreadable setting never silently stops a strategy
 
 
 def _validate_holiday_source_url(value: Any, *, resolve_host: bool = False) -> str:
@@ -1316,6 +1479,17 @@ def update_integration_settings(
         if not isinstance(payload["desktop_alerts"], bool):
             raise RequestError("Desktop alerts must be switched on or off.")
         updates["desktop_alerts"] = payload["desktop_alerts"]
+    for key in ("sell_enabled", "buy_enabled"):
+        if key in payload:
+            if not isinstance(payload[key], bool):
+                raise RequestError("Strategies must be switched on or off.")
+            updates[key] = payload[key]
+    if "sell_enabled" in updates or "buy_enabled" in updates:
+        current = _read_integration_settings(db)
+        if not updates.get("sell_enabled", current["sell_enabled"]) and not updates.get(
+            "buy_enabled", current["buy_enabled"]
+        ):
+            raise RequestError("Keep at least one strategy switched on.")
     if not updates:
         raise RequestError("Choose at least one integration setting to save.")
     for key, value in updates.items():
@@ -1579,9 +1753,17 @@ def _request_dhan_json(
             retry_after=retry_after,
         ) from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, OSError):
+            # DNS lookup (getaddrinfo), refused or timed-out connection: the PC is offline
+            # or Dhan is unreachable. Keep the technical detail in the log only.
+            _console_log(f"Could not reach Dhan {method} {endpoint}: {exc.reason}", level=logging.INFO)
+            raise DhanOfflineError(DHAN_OFFLINE_MESSAGE) from exc
         raise DhanApiError(
             f"Could not connect to Dhan {method} {endpoint}: {exc.reason}."
         ) from exc
+    except (TimeoutError, ConnectionError) as exc:
+        _console_log(f"Lost the connection to Dhan {method} {endpoint}: {exc}", level=logging.INFO)
+        raise DhanOfflineError(DHAN_OFFLINE_MESSAGE) from exc
 
 
 def _dhan_key_headers(credentials: dict[str, str]) -> dict[str, str]:
@@ -2119,7 +2301,31 @@ def _dhan_intraday_daily_candles(
     segment: str,
     instrument: str,
     session_date: date,
+    path: Path | None = None,
 ) -> dict[date, dict[str, float]]:
+    """A day's high/low from its 1-minute candles. With `path`, the candles come from (and
+    are saved to) the shared 3-month store, so SELL, BUY and the collector reuse them."""
+    if path is not None:
+        try:
+            bars = _cached_market_bars(
+                path, api, str(security_id), session_date, session_date,
+                exchange_segment=segment, instrument=instrument,
+            ).get(session_date, [])
+        except DhanOfflineError:
+            raise
+        except DhanApiError as exc:
+            if _is_dhan_rate_limit(exc) or "DH-906" in str(exc) or is_dhan_no_data(exc):
+                raise
+            # An answer the store cannot use counts as "no candles"; it is not requested twice.
+            _console_log(f"1-minute candles for {security_id} on {session_date} unusable: {exc}",
+                         level=logging.INFO)
+            return {}
+        if not bars:
+            return {}
+        return {session_date: {
+            "high": max(float(bar["high"]) for bar in bars),
+            "low": min(float(bar["low"]) for bar in bars),
+        }}
     payload = api.post(
         "/charts/intraday",
         {
@@ -2136,6 +2342,77 @@ def _dhan_intraday_daily_candles(
     return _candle_map(payload)
 
 
+# A day's high/low is final once the session has closed, so it is safe to reuse.
+DAILY_CACHE_FINAL_AFTER = datetime_time(15, 35)
+
+
+def _daily_cache_lookup(
+    db: sqlite3.Connection, security_id: str, segment: str, instrument: str,
+    start: date, end: date,
+) -> tuple[dict[date, dict[str, float]], list[date]]:
+    """High/low for each trading day already known locally, and the days still missing.
+
+    Uses saved daily candles first, then complete 1-minute sessions from the 3-month cache
+    (a day's high/low is exactly the max/min of its 375 one-minute candles)."""
+    found: dict[date, dict[str, float]] = {}
+    missing: list[date] = []
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        if not _calendar_status(db, day)["is_trading_day"]:
+            continue
+        key = (segment, instrument, security_id, day.isoformat())
+        row = db.execute(
+            """SELECT high, low FROM market_daily_cache WHERE
+               segment=? AND instrument=? AND security_id=? AND session_date=?""", key,
+        ).fetchone()
+        if row is None:
+            row = db.execute(
+                """SELECT MAX(c.high) AS high, MIN(c.low) AS low
+                   FROM market_candle_coverage v JOIN market_candle_cache c
+                     ON c.segment=v.segment AND c.instrument=v.instrument
+                    AND c.security_id=v.security_id AND c.session_date=v.session_date
+                   WHERE v.complete=1 AND v.segment=? AND v.instrument=?
+                     AND v.security_id=? AND v.session_date=?""", key,
+            ).fetchone()
+        if row is not None and row["high"] is not None and row["low"] is not None:
+            found[day] = {"high": float(row["high"]), "low": float(row["low"])}
+        else:
+            missing.append(day)
+    return found, missing
+
+
+DHAN_NO_DATA_CODE = "DH-907"
+# After a "not published yet" answer the automatic session is tried again after this long,
+# instead of every minute.
+SESSION_WAIT_FOR_DATA_MINUTES = 5
+
+
+class DhanDataNotReady(RequestError):
+    """The market data a session needs is not published by Dhan yet (a wait, not a fault)."""
+
+
+DHAN_DATA_NOT_READY_MESSAGE = (
+    "Dhan has not published the market data this session needs yet. "
+    f"Kryllix Trade checks again automatically every {SESSION_WAIT_FOR_DATA_MINUTES} minutes."
+)
+
+
+def is_dhan_no_data(exc: BaseException) -> bool:
+    """Dhan's DH-907 ("incorrect parameters or no data present"): for a valid request this
+    means the candles are not published yet (today, a new contract) - not a real failure."""
+    return isinstance(exc, DhanDataNotReady) or (
+        isinstance(exc, DhanApiError)
+        and (DHAN_NO_DATA_CODE in str(exc) or "returned no NIFTY daily candle" in str(exc))
+    )
+
+
+def waiting_for_data_message(exc: BaseException, session_date: str = "") -> str:
+    """Plain wording for the screen; the technical detail stays in the log."""
+    if is_dhan_no_data(exc):
+        return DHAN_DATA_NOT_READY_MESSAGE
+    return str(exc)[:500]
+
+
 def _dhan_daily_candles(
     api: DhanApi,
     *,
@@ -2144,19 +2421,74 @@ def _dhan_daily_candles(
     instrument: str,
     start: date,
     end: date,
+    path: Path | None = None,
 ) -> dict[date, dict[str, float]]:
-    payload = api.post(
-        "/charts/historical",
-        {
-            "securityId": str(security_id),
-            "exchangeSegment": segment,
-            "instrument": instrument,
-            "expiryCode": 0,
-            "oi": False,
-            "fromDate": start.isoformat(),
-            "toDate": (end + timedelta(days=1)).isoformat(),
-        },
+    """Daily high/low, served from the local cache when possible to save Dhan requests."""
+    if path is None:
+        return _fetch_dhan_daily_candles(
+            api, security_id=security_id, segment=segment, instrument=instrument,
+            start=start, end=end,
+        )
+    now = datetime.now(IST)
+    security = str(security_id)
+    with connect_db(path) as db:
+        found, missing = _daily_cache_lookup(db, security, segment, instrument, start, end)
+    # Dhan's daily (historical) candles only cover finished days, and asking for today or
+    # a future day returns DH-907. Those days are left to the callers' 1-minute fallback.
+    missing = [day for day in missing if day < now.date()]
+    if not missing:
+        return found
+    fetched = _fetch_dhan_daily_candles(
+        api, security_id=security_id, segment=segment, instrument=instrument,
+        start=min(missing), end=max(missing),
     )
+    final = [
+        (segment, instrument, security, day.isoformat(), bar["high"], bar["low"],
+         now.isoformat(timespec="seconds"))
+        for day, bar in fetched.items()
+        if _market_cache_cutoff(now.date()) <= day < now.date()
+        or (day == now.date() and now.time() >= DAILY_CACHE_FINAL_AFTER)
+    ]
+    if final:
+        with connect_db(path) as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO market_daily_cache VALUES (?, ?, ?, ?, ?, ?, ?)", final,
+            )
+    return {**found, **fetched}
+
+
+def _fetch_dhan_daily_candles(
+    api: DhanApi,
+    *,
+    security_id: str | int,
+    segment: str,
+    instrument: str,
+    start: date,
+    end: date,
+) -> dict[date, dict[str, float]]:
+    try:
+        payload = api.post(
+            "/charts/historical",
+            {
+                "securityId": str(security_id),
+                "exchangeSegment": segment,
+                "instrument": instrument,
+                "expiryCode": 0,
+                "oi": False,
+                "fromDate": start.isoformat(),
+                "toDate": (end + timedelta(days=1)).isoformat(),
+            },
+        )
+    except DhanApiError as exc:
+        if not is_dhan_no_data(exc):
+            raise
+        # No daily candles published for this range yet: an empty answer, so callers fall
+        # back to 1-minute data or report "waiting for data". Not retried, not rate-limited.
+        _console_log(
+            f"Dhan has no daily candles for {security_id} {start}..{end} yet: {exc}",
+            level=logging.INFO,
+        )
+        return {}
     return _candle_map(payload)
 
 
@@ -2359,9 +2691,12 @@ def create_next_trade_session(
         except Exception as exc:
             if trigger == "automatic":
                 _record_automation_event(
-                    path, "cutoff", "session_generated", "failed", str(exc)[:300],
-                    trigger=trigger, now=now,
+                    path, "cutoff", "session_generated", "failed",
+                    waiting_for_data_message(exc)[:300], trigger=trigger, now=now,
                 )
+            if is_dhan_no_data(exc) and not isinstance(exc, DhanDataNotReady):
+                _console_log(f"Session data not published yet: {exc}", level=logging.INFO)
+                raise DhanDataNotReady(DHAN_DATA_NOT_READY_MESSAGE) from exc
             raise
         if result.get("status") == "preview":
             key = _session_state_key(path, result["session_date"])
@@ -2445,6 +2780,7 @@ def _create_next_trade_session(
         instrument="INDEX",
         start=as_of - timedelta(days=10),
         end=as_of,
+        path=path,
     )
     if as_of not in underlying_candles:
         try:
@@ -2454,6 +2790,7 @@ def _create_next_trade_session(
                 segment="IDX_I",
                 instrument="INDEX",
                 session_date=as_of,
+                path=path,
             )
         except DhanApiError as exc:
             raise DhanApiError(
@@ -2559,6 +2896,7 @@ def _create_next_trade_session(
                         instrument="OPTIDX",
                         start=min(recent_dates) - timedelta(days=1),
                         end=as_of,
+                        path=path,
                     )
                     for missing_date in recent_dates:
                         if missing_date not in candles:
@@ -2569,6 +2907,7 @@ def _create_next_trade_session(
                                 segment="NSE_FNO",
                                 instrument="OPTIDX",
                                 session_date=missing_date,
+                                path=path,
                             )
                             if missing_date in intraday_candles:
                                 candles[missing_date] = intraday_candles[missing_date]
@@ -3198,10 +3537,24 @@ def _market_cache_cutoff(today: date) -> date:
     return date(year, month, min(today.day, last_day))
 
 
+_MARKET_CACHE_PRUNED: dict[str, str] = {}
+
+
+def _prune_market_cache_daily(db: sqlite3.Connection, path: Path, today: date) -> None:
+    """Old rows only expire once a day, so the full-table delete runs once a day per
+    database instead of on every collector tick (every 5-30 seconds)."""
+    key = str(path)
+    if _MARKET_CACHE_PRUNED.get(key) == today.isoformat():
+        return
+    _prune_market_cache(db, today)
+    db.commit()
+    _MARKET_CACHE_PRUNED[key] = today.isoformat()
+
+
 def _prune_market_cache(db: sqlite3.Connection, today: date) -> None:
     cutoff = _market_cache_cutoff(today).isoformat()
     for table in ("market_candle_cache", "market_candle_coverage", "market_snapshot_cache",
-                  "market_cache_attempts"):
+                  "market_cache_attempts", "market_daily_cache"):
         db.execute(f"DELETE FROM {table} WHERE session_date < ?", (cutoff,))
 
 
@@ -3229,8 +3582,15 @@ def _market_cached_window(
 def _store_market_candles(
     db: sqlite3.Connection, security_id: str, segment: str, instrument: str,
     session_day: date, candles: list[dict[str, Any]], now: datetime,
-    *, source: str = "dhan_intraday",
+    *, source: str = "dhan_intraday", covers_close: bool = False,
 ) -> None:
+    """Saves candles and marks the day complete once nothing more can arrive for it.
+
+    A day is complete when all 375 minutes are present, or when Dhan's own 1-minute data was
+    fetched for the whole day after the market closed (`covers_close`): Dhan sends no candle
+    for a minute in which a contract did not trade, so a thinly traded option never has 375,
+    and asking again cannot add any. Approximate sources (expired-contract rolling data) are
+    only complete with all 375 minutes."""
     if not candles or session_day < _market_cache_cutoff(now.date()) or session_day > now.date():
         return
     stamp = now.isoformat(timespec="seconds")
@@ -3255,9 +3615,10 @@ def _store_market_candles(
         (segment, instrument, security_id, session_day.isoformat()),
     ).fetchall()
     sources = {row["source"] for row in rows}
-    complete = (
-        (session_day < now.date() or now.time() >= datetime_time(15, 30))
-        and _market_session_complete(session_day, [dict(row) for row in rows])
+    closed = session_day < now.date() or now.time() >= datetime_time(15, 30)
+    complete = closed and (
+        _market_session_complete(session_day, [dict(row) for row in rows])
+        or (covers_close and source == "dhan_intraday" and sources == {"dhan_intraday"})
     )
     db.execute(
         """INSERT INTO market_candle_coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -3291,6 +3652,13 @@ def _load_market_candles(
 
 
 MARKET_NO_CANDLES = "Dhan returned no candles."
+# Stored on a download attempt that stopped because the PC was offline. It is retried
+# like any failure but is not shown as a failed download.
+MARKET_OFFLINE = "offline"
+# Older builds stored offline errors as real failures; they are not counted either.
+_MARKET_REAL_FAILURE_SQL = (
+    "error_message NOT IN ('', ?, ?) AND error_message NOT LIKE 'Could not connect to Dhan%'"
+)
 MARKET_EMPTY_BACKOFF = timedelta(hours=1)
 
 
@@ -3380,8 +3748,15 @@ def _cached_market_bars(
                              now.isoformat(timespec="seconds"), MARKET_NO_CANDLES),
                         )
                     continue
+                session_close = datetime.combine(day, datetime_time(15, 30), tzinfo=IST)
                 _store_market_candles(
-                    db, security_id, exchange_segment, instrument, day, fetched, now
+                    db, security_id, exchange_segment, instrument, day, fetched, now,
+                    covers_close=(
+                        # Today counts only from 15:45, once Dhan has processed the close.
+                        (day < now.date() or now >= session_close + timedelta(minutes=15))
+                        and (request_end is None or request_end >= session_close
+                             or day != range_end)
+                    ),
                 )
                 results[day] = fetched
     return results
@@ -3728,14 +4103,14 @@ def _complete_gap_tsl(
         security_id = recommendation["security_id"]
         candles = _dhan_daily_candles(
             api, security_id=security_id, segment="NSE_FNO", instrument="OPTIDX",
-            start=previous, end=as_of,
+            start=previous, end=as_of, path=path,
         )
         for day in (previous, as_of):
             if day not in candles:
                 time.sleep(0.21)
                 candles.update(_dhan_intraday_daily_candles(
                     api, security_id=security_id, segment="NSE_FNO",
-                    instrument="OPTIDX", session_date=day,
+                    instrument="OPTIDX", session_date=day, path=path,
                 ))
         if any(day not in candles for day in (previous, as_of)):
             raise DhanApiError(
@@ -5666,8 +6041,19 @@ def _holdings_market_data(
                     f"{security_id}: no candles for {len(missing_days)} trading day(s) "
                     f"starting {missing_days[0].isoformat()}; holding results may be inaccurate."
                 )
+            with connect_db(path) as db:
+                final_days = {
+                    date.fromisoformat(row["session_date"]) for row in db.execute(
+                        """SELECT session_date FROM market_candle_coverage
+                           WHERE segment='NSE_FNO' AND instrument='OPTIDX' AND security_id=?
+                             AND complete=1""", (security_id,),
+                    )
+                }
             for day, candles in days_by_security[security_id].items():
+                # A finished day with Dhan's full-day data is final even with gaps: those
+                # are minutes in which the contract did not trade.
                 if (day < today or current.time() >= datetime_time(15, 30)) and candles \
+                        and day not in final_days \
                         and not _market_session_complete(day, candles):
                     warnings.append(
                         f"{security_id} on {day.isoformat()}: incomplete or approximate candles; "
@@ -6979,7 +7365,7 @@ def _build_pdf(data: dict[str, Any]) -> bytes:
         if first:
             pdf.text(left, 44, "Kryllix Trade — Market Report", 16, bold=True, rgb=ink)
             window = f"{data['from'] or 'first saved'} to {data['to'] or 'latest'}"
-            pdf.text(left, 60, f"{STRATEGY_NAME}  ·  Session dates {window}  ·  "
+            pdf.text(left, 60, f"{data.get('strategy_name', STRATEGY_NAME)}  ·  Session dates {window}  ·  "
                      f"Filter: {REPORT_OUTCOME_LABELS.get(data['outcome'], 'All')}  ·  "
                      f"Generated {datetime.now(IST):%d %b %Y %H:%M} IST", 8, rgb=muted)
             win = "—" if summary["win_rate"] is None else f"{summary['win_rate']}%"
@@ -7095,8 +7481,8 @@ def _register_toast_app() -> None:
             icon = ASSET_DIR / "assets" / "KryllixTrade.ico"
             if icon.is_file():
                 winreg.SetValueEx(key, "IconUri", 0, winreg.REG_SZ, str(icon))
-    except OSError:
-        pass
+    except OSError as exc:
+        _console_log(f"Could not register the notification app name: {exc}", level=logging.INFO)
 
 
 def _toast_tag(event_key: str) -> str:
@@ -7195,8 +7581,8 @@ def _dispatch_toasts(path: Path, alerts: list[dict[str, Any]]) -> None:
                             "UPDATE alerts SET delivered = 1 WHERE event_key = ?",
                             (alert["event_key"],),
                         )
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as exc:
+                    _console_log(f"Could not mark alert {alert['event_key']} as delivered: {exc}")
 
     if alerts:
         threading.Thread(target=deliver, name="windows-toast", daemon=True).start()
@@ -7355,7 +7741,7 @@ def _live_monitor(stop_event: threading.Event) -> None:
     entries_logged = ""
     orders_logged = ""
     while not stop_event.is_set():
-        if _background_license_active():
+        if strategy_enabled("sell") and _background_license_active():
             try:
                 _live_monitor_tick()
                 LIVE_MONITOR_STATE.update(
@@ -7981,10 +8367,11 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
         (_market_cache_cutoff(current.date()).isoformat(),),
     ).fetchone()
     cache_cutoff = _market_cache_cutoff(current.date()).isoformat()
+    nifty_expected, nifty_complete = _nifty_cache_coverage(db, current)
     cache_failures = db.execute(
-        """SELECT COUNT(*) FROM market_cache_attempts
-           WHERE session_date >= ? AND error_message NOT IN ('', ?)""",
-        (cache_cutoff, MARKET_NO_CANDLES),
+        f"""SELECT COUNT(*) FROM market_cache_attempts
+           WHERE session_date >= ? AND {_MARKET_REAL_FAILURE_SQL}""",
+        (cache_cutoff, MARKET_NO_CANDLES, MARKET_OFFLINE),
     ).fetchone()[0]
     cache_no_data = db.execute(
         """SELECT COUNT(DISTINCT security_id) AS contracts, COUNT(*) AS days
@@ -7992,10 +8379,10 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
         (cache_cutoff, MARKET_NO_CANDLES),
     ).fetchone()
     latest_cache_failure = db.execute(
-        """SELECT security_id, session_date, error_message FROM market_cache_attempts
-           WHERE session_date >= ? AND error_message NOT IN ('', ?)
+        f"""SELECT security_id, session_date, error_message FROM market_cache_attempts
+           WHERE session_date >= ? AND {_MARKET_REAL_FAILURE_SQL}
            ORDER BY attempted_at DESC LIMIT 1""",
-        (cache_cutoff, MARKET_NO_CANDLES),
+        (cache_cutoff, MARKET_NO_CANDLES, MARKET_OFFLINE),
     ).fetchone()
     return {
         "credentials_configured": configured,
@@ -8037,14 +8424,385 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
             "no_data_days": cache_no_data["days"],
             "no_data_contracts": cache_no_data["contracts"],
             "latest_failure": dict(latest_cache_failure) if latest_cache_failure else None,
+            "nifty_expected_days": nifty_expected,
+            "nifty_complete_days": nifty_complete,
             **MARKET_CACHE_STATE,
         },
     }
 
 
-def _console_log(message: str) -> None:
+def _nifty_cache_coverage(db: sqlite3.Connection, current: datetime) -> tuple[int, int]:
+    """Closed NIFTY trading days in the 3-month window, and how many are fully cached."""
+    today = current.date()
+    cutoff = _market_cache_cutoff(today)
+    underlying = str(_read_settings(db)["underlying_security_id"])
+    complete = {
+        row["session_date"] for row in db.execute(
+            """SELECT session_date FROM market_candle_coverage WHERE segment='IDX_I'
+               AND instrument='INDEX' AND security_id=? AND complete=1 AND session_date >= ?""",
+            (underlying, cutoff.isoformat()),
+        )
+    }
+    expected = [
+        day for day in (cutoff + timedelta(days=offset) for offset in range((today - cutoff).days + 1))
+        if (day < today or current.time() >= datetime_time(15, 30))
+        and _calendar_status(db, day)["is_trading_day"]
+    ]
+    return len(expected), sum(day.isoformat() in complete for day in expected)
+
+
+def _console_log(message: str, *, level: int = logging.WARNING) -> None:
+    """Prints to the console (when there is one) and writes to the app log file.
+
+    The Windows build has no console, so the log file is the only place these appear."""
     if sys.stdout is not None:
         print(message)
+    _LOGGER.log(level, message)
+
+
+def _log_exception(message: str) -> None:
+    """Logs an unexpected error with its full traceback."""
+    if sys.stdout is not None:
+        print(message)
+    _LOGGER.error(message, exc_info=True)
+
+
+def _setup_logging() -> None:
+    """Rotating log file in <data folder>/logs (2 MB x 5 files), plus crash hooks."""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8",
+        )
+    except OSError as exc:
+        if sys.stdout is not None:
+            print(f"Could not open the log file {LOG_FILE}: {exc}")
+        return
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)-7s [%(threadName)s] %(message)s", "%Y-%m-%d %H:%M:%S"
+    ))
+    _LOGGER.addHandler(handler)
+    _LOGGER.setLevel(logging.INFO)
+
+    def log_uncaught(exc_type, exc_value, exc_traceback) -> None:
+        _LOGGER.critical("Unhandled error", exc_info=(exc_type, exc_value, exc_traceback))
+
+    def log_thread_crash(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        _LOGGER.critical(
+            f"Unhandled error in thread {args.thread.name if args.thread else '?'}",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = log_uncaught
+    threading.excepthook = log_thread_crash
+
+
+def _show_fatal_error(message: str) -> None:
+    """Startup errors cannot reach the browser, so they get a native dialog on Windows."""
+    if sys.stdout is not None:
+        print(message, file=sys.stderr if sys.stderr is not None else sys.stdout)
+    if os.name == "nt":
+        try:
+            ctypes.windll.user32.MessageBoxW(None, message, APP_NAME, 0x10)
+        except (AttributeError, OSError):
+            pass
+
+
+def _log_folder_info() -> dict[str, Any]:
+    files = sorted(LOG_DIR.glob("kryllix-trade.log*")) if LOG_DIR.exists() else []
+    return {
+        "folder": str(LOG_DIR),
+        "file": str(LOG_FILE),
+        "files": len(files),
+        "size_bytes": sum(item.stat().st_size for item in files),
+    }
+
+
+def _open_log_folder() -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    platform = _platform()
+    try:
+        if platform == "windows":
+            os.startfile(str(LOG_DIR))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(
+                ["open" if platform == "macos" else "xdg-open", str(LOG_DIR)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+    except OSError as exc:
+        raise RequestError(f"Could not open {LOG_DIR}: {exc}") from exc
+
+
+def _is_this_pc(address: str) -> bool:
+    """True when a request comes from the PC running the app (not another LAN device)."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    try:
+        own = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None)}
+    except OSError:
+        return False
+    return address in own
+
+
+# ---------------------------------------------------------------------------
+# Remote access (other devices on the network, or over Tailscale)
+# ---------------------------------------------------------------------------
+# The port is fixed so the address does not change between restarts. Settings are kept in
+# the database; port and on/off changes apply the next time the app starts.
+DEFAULT_APP_PORT = 47820
+REMOTE_COOKIE = "kryllix_auth"
+REMOTE_SESSION_DAYS = 30
+REMOTE_PASSWORD_MIN = 8
+_PBKDF2_ROUNDS = 240_000
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+REMOTE_STATE: dict[str, Any] = {"active_port": None, "port_fallback": False, "network_access": None}
+_REMOTE_CACHE: dict[str, Any] = {"loaded_at": 0.0, "settings": None}
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+_LOGIN_LOCK = threading.Lock()
+
+
+def _read_remote_settings(db: sqlite3.Connection) -> dict[str, Any]:
+    stored = {
+        row["key"]: json.loads(row["value"]) for row in db.execute(
+            """SELECT key, value FROM settings WHERE key IN
+               ('network_access', 'app_port', 'remote_password_hash', 'remote_session_secret')"""
+        )
+    }
+    port = stored.get("app_port", DEFAULT_APP_PORT)
+    return {
+        # On by default: this is how the app has always worked on the local network.
+        "network_access": stored.get("network_access", True) is not False,
+        "app_port": port if isinstance(port, int) and 1024 <= port <= 65535 else DEFAULT_APP_PORT,
+        "password_hash": str(stored.get("remote_password_hash") or ""),
+        "session_secret": str(stored.get("remote_session_secret") or ""),
+    }
+
+
+def _remote_settings_cached() -> dict[str, Any]:
+    """Read on every request from another device, so kept for a few seconds."""
+    if _REMOTE_CACHE["settings"] is None or time.monotonic() - _REMOTE_CACHE["loaded_at"] > 5:
+        with connect_db() as db:
+            _REMOTE_CACHE["settings"] = _read_remote_settings(db)
+        _REMOTE_CACHE["loaded_at"] = time.monotonic()
+    return _REMOTE_CACHE["settings"]
+
+
+def _hash_password(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PBKDF2_ROUNDS)
+    return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt.hex()}${digest.hex()}"
+
+
+def _check_password(password: str, stored: str) -> bool:
+    try:
+        _scheme, rounds, salt, expected = stored.split("$")
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(rounds))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(digest.hex(), expected)
+
+
+def _remote_token(secret: str, expires: int) -> str:
+    signature = hmac.new(secret.encode("ascii"), str(expires).encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{expires}.{signature}"
+
+
+def _remote_token_valid(token: str, secret: str) -> bool:
+    try:
+        expires = int(token.split(".", 1)[0])
+    except ValueError:
+        return False
+    return bool(secret) and expires > time.time() and hmac.compare_digest(token, _remote_token(secret, expires))
+
+
+def update_remote_settings(db: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    """Changes are only accepted from the PC running the app (checked by the caller)."""
+    updates: dict[str, Any] = {}
+    if "network_access" in payload:
+        if not isinstance(payload["network_access"], bool):
+            raise RequestError("Network access must be on or off.")
+        updates["network_access"] = payload["network_access"]
+    if "app_port" in payload:
+        port = payload["app_port"]
+        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535 \
+                or port == DHAN_CALLBACK_PORT:
+            raise RequestError(f"Choose a port from 1024 to 65535 (not {DHAN_CALLBACK_PORT}).")
+        updates["app_port"] = port
+    if "password" in payload:
+        password = payload["password"]
+        if password in (None, ""):
+            updates["remote_password_hash"] = ""
+        elif not isinstance(password, str) or len(password) < REMOTE_PASSWORD_MIN or len(password) > 256:
+            raise RequestError(f"Use a password of at least {REMOTE_PASSWORD_MIN} characters.")
+        else:
+            updates["remote_password_hash"] = _hash_password(password)
+        # A new or removed password signs every other device out.
+        updates["remote_session_secret"] = secrets.token_hex(32)
+    if not updates:
+        raise RequestError("Choose a remote access setting to save.")
+    for key, value in updates.items():
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value)),
+        )
+    _REMOTE_CACHE["settings"] = None
+    return _remote_access_status(db)
+
+
+def _local_ipv4_addresses() -> list[ipaddress.IPv4Address]:
+    found: list[ipaddress.IPv4Address] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM):
+            address = ipaddress.IPv4Address(info[4][0])
+            if not (address.is_loopback or address.is_link_local or address.is_unspecified) \
+                    and address not in found:
+                found.append(address)
+    except OSError:
+        pass
+    return found
+
+
+def _remote_access_status(db: sqlite3.Connection, client: str = "127.0.0.1") -> dict[str, Any]:
+    settings = _read_remote_settings(db)
+    port = REMOTE_STATE["active_port"] or settings["app_port"]
+    addresses = _local_ipv4_addresses()
+    tailscale = [str(a) for a in addresses if a in TAILSCALE_NETWORK]
+    lan = [str(a) for a in addresses if a.is_private and a not in TAILSCALE_NETWORK]
+    running_network = REMOTE_STATE["network_access"]
+    return {
+        "network_access": settings["network_access"],
+        "app_port": settings["app_port"],
+        "active_port": REMOTE_STATE["active_port"],
+        "port_fallback": REMOTE_STATE["port_fallback"],
+        "restart_needed": (
+            REMOTE_STATE["active_port"] is not None
+            and ((settings["network_access"] and not running_network)
+                 or (not REMOTE_STATE["port_fallback"] and REMOTE_STATE["active_port"] != settings["app_port"]))
+        ),
+        "password_set": bool(settings["password_hash"]),
+        "is_this_pc": _is_this_pc(client),
+        "urls": {
+            "this_pc": f"http://127.0.0.1:{port}/",
+            "lan": [f"http://{ip}:{port}/" for ip in lan] if running_network else [],
+            "tailscale": [f"http://{ip}:{port}/" for ip in tailscale] if running_network else [],
+        },
+    }
+
+
+def _login_throttled(client: str) -> bool:
+    """At most 5 wrong passwords per device in 5 minutes."""
+    with _LOGIN_LOCK:
+        recent = [t for t in _LOGIN_FAILURES.get(client, []) if time.monotonic() - t < 300]
+        _LOGIN_FAILURES[client] = recent
+        return len(recent) >= 5
+
+
+def _record_login_failure(client: str) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_FAILURES.setdefault(client, []).append(time.monotonic())
+
+
+LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Kryllix Trade · Sign in</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1722;color:#e8edf3;
+font:15px/1.5 "Segoe UI",system-ui,sans-serif}form{width:min(340px,90vw);padding:28px;border-radius:14px;
+background:#17212f;border:1px solid #263345}h1{margin:0 0 4px;font-size:20px}p{margin:0 0 18px;color:#9fb0c3}
+input,button{width:100%;box-sizing:border-box;padding:11px 12px;border-radius:9px;font:inherit}
+input{border:1px solid #33445a;background:#0f1722;color:inherit;margin-bottom:12px}
+button{border:0;background:#2f81f7;color:#fff;font-weight:600;cursor:pointer}#e{color:#ff8b8b;min-height:22px;margin:8px 0 0}</style>
+</head><body><form id="f"><h1>Kryllix Trade</h1><p>Enter the remote access password set on the PC running the app.</p>
+<input id="p" type="password" autocomplete="current-password" placeholder="Password" autofocus required>
+<button>Sign in</button><p id="e" role="alert"></p></form><script>
+document.getElementById("f").addEventListener("submit",async(ev)=>{ev.preventDefault();
+const r=await fetch("/api/remote/login",{method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify({password:document.getElementById("p").value})});
+if(r.ok){location.replace("/");}else{const b=await r.json().catch(()=>({}));
+document.getElementById("e").textContent=b.error||"Could not sign in.";}});</script></body></html>"""
+
+
+def _authorize_remote(handler: "AppHandler") -> bool:
+    """Requests from other devices need the remote access password, when one is set.
+
+    The PC running the app (and Dhan's loopback callback) never needs it. Returns False after
+    answering the request itself (sign-in page, sign-in result or 401)."""
+    client = handler.client_address[0]
+    if handler.server.server_port == DHAN_CALLBACK_PORT or _is_this_pc(client):
+        return True
+    path = urlparse(handler.path).path
+    try:
+        settings = _remote_settings_cached()
+    except sqlite3.Error:
+        settings = {"network_access": True, "password_hash": "", "session_secret": ""}
+    if not settings["network_access"]:
+        # Switched off in Settings: refuse other devices at once, not only after a restart.
+        body = ("<!DOCTYPE html><meta charset=utf-8><title>Kryllix Trade</title>"
+                "<p style='font:16px system-ui;margin:40px'>Kryllix Trade is set to this PC only. "
+                "Turn on <b>Allow other devices</b> in Settings &rarr; Remote access on that PC.</p>").encode()
+        if path.startswith("/api/"):
+            handler._send_json(HTTPStatus.FORBIDDEN, {"error": "Kryllix Trade is set to this PC only."})
+        else:
+            handler.send_response(HTTPStatus.FORBIDDEN)
+            handler.send_header("Content-Type", "text/html; charset=utf-8")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        return False
+    if not settings["password_hash"]:
+        return True
+    if path == "/api/remote/login" and handler.command == "POST":
+        if _login_throttled(client):
+            handler._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many wrong passwords. Try again in 5 minutes."})
+            return False
+        try:
+            password = str(_json_body(handler).get("password") or "")
+        except (RequestError, ValueError):
+            password = ""
+        if not _check_password(password, settings["password_hash"]):
+            _record_login_failure(client)
+            _console_log(f"Remote sign-in refused for {client}.", level=logging.INFO)
+            handler._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Wrong password."})
+            return False
+        expires = int(time.time()) + REMOTE_SESSION_DAYS * 86400
+        body = b'{"ok":true}'
+        handler.send_response(HTTPStatus.OK)
+        handler.send_header("Content-Type", "application/json; charset=utf-8")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header(
+            "Set-Cookie",
+            f"{REMOTE_COOKIE}={_remote_token(settings['session_secret'], expires)}; Max-Age={REMOTE_SESSION_DAYS * 86400}; "
+            "Path=/; HttpOnly; SameSite=Strict",
+        )
+        handler.end_headers()
+        handler.wfile.write(body)
+        _console_log(f"Remote sign-in from {client}.", level=logging.INFO)
+        return False
+    cookies = SimpleCookie()
+    try:
+        cookies.load(handler.headers.get("Cookie", ""))
+    except Exception:  # a malformed cookie header is simply not signed in
+        cookies = SimpleCookie()
+    token = cookies[REMOTE_COOKIE].value if REMOTE_COOKIE in cookies else ""
+    if _remote_token_valid(token, settings["session_secret"]):
+        return True
+    if path.startswith("/api/"):
+        handler._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Sign in with the remote access password.", "signin_required": True})
+    else:
+        page = LOGIN_PAGE.encode("utf-8")
+        handler.send_response(HTTPStatus.UNAUTHORIZED)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        handler.send_header("Content-Length", str(len(page)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(page)
+    return False
+
 
 
 def _session_scheduler_tick(
@@ -8104,7 +8862,12 @@ def _session_scheduler_tick(
             result = create_next_trade_session(path, current, trigger="automatic")
         except Exception as exc:
             with SESSION_PREVIEW_LOCK:
-                SESSION_LAST_ERROR[key] = str(exc)[:500]
+                SESSION_LAST_ERROR[key] = waiting_for_data_message(exc, session_date)
+                if is_dhan_no_data(exc):
+                    # Data not published yet: check again in a few minutes, not every minute.
+                    SESSION_LAST_ATTEMPT[key] = current + timedelta(
+                        minutes=SESSION_WAIT_FOR_DATA_MINUTES - SESSION_RETRY_MINUTES
+                    )
             _console_log(f"Automatic Dhan session preview failed: {exc}")
             return
         with SESSION_PREVIEW_LOCK:
@@ -8140,8 +8903,9 @@ def _gap_scheduler(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         if _license_snapshot()["active"]:
             try:
-                _refresh_gap_scenarios()
-                _refresh_missed_gap_scenarios()
+                if strategy_enabled("sell"):
+                    _refresh_gap_scenarios()
+                    _refresh_missed_gap_scenarios()
                 last_logged = ""
             except Exception as exc:  # the check must keep retrying until it succeeds
                 message = f"Gap check: {exc}"
@@ -8166,12 +8930,12 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
     today = current.date()
     cutoff = _market_cache_cutoff(today)
     with connect_db(path) as db:
-        _prune_market_cache(db, today)
-        db.commit()
+        _prune_market_cache_daily(db, path, today)
         if datetime_time(9, 10) <= current.time() < datetime_time(9, 40):
             return False
         trading_today = _calendar_status(db, today)["is_trading_day"]
         underlying = str(_read_settings(db)["underlying_security_id"])
+        enabled = _read_integration_settings(db)
         jobs: set[tuple[str, str, str, date]] = set()
         for offset in range((today - cutoff).days + 1):
             day = today - timedelta(days=offset)
@@ -8179,11 +8943,17 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
                 day < today or current.time() >= datetime_time(9, 40)
             ):
                 jobs.add(("IDX_I", "INDEX", underlying, day))
+        nifty_jobs = set(jobs)
+        buy_jobs: set[tuple[str, str, str, date]] = set()
+        # Switched-off strategies add no contracts, so they cost no Dhan requests.
         sessions = db.execute(
             """SELECT session_date FROM trade_sessions
                WHERE status='complete' AND session_date BETWEEN ? AND ?""",
             (cutoff.isoformat(), today.isoformat()),
-        ).fetchall()
+        ).fetchall() if enabled["sell_enabled"] else []
+        if enabled["buy_enabled"]:
+            buy_jobs = buying.collector_jobs(db, cutoff, today)
+            jobs |= buy_jobs
         current_contracts: dict[str, dict[str, Any]] = {}
         for row in sessions:
             day = date.fromisoformat(row["session_date"])
@@ -8206,7 +8976,7 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
             """SELECT security_id, session_date, expiry, strike, option_type, outcome, exit_time
                FROM market_entries WHERE expiry >= ? AND session_date <= ?""",
             (cutoff.isoformat(), today.isoformat()),
-        ):
+        ) if enabled["sell_enabled"] else []:
             start = max(cutoff, date.fromisoformat(row["session_date"]))
             end = min(today, date.fromisoformat(row["expiry"]))
             if row["exit_time"]:
@@ -8228,6 +8998,11 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
              date.fromisoformat(row["session_date"]))
             for row in db.execute("SELECT * FROM market_candle_coverage WHERE complete=1")
         }
+        _record_market_cache_coverage(
+            current, attempts, complete, nifty_jobs,
+            jobs - nifty_jobs - buy_jobs if enabled["sell_enabled"] else set(),
+            buy_jobs, sell_on=enabled["sell_enabled"], buy_on=enabled["buy_enabled"], db=db,
+        )
         snapshot_groups: dict[str, list[dict[str, Any]]] = {}
         if trading_today and datetime_time(9, 40) <= current.time() < datetime_time(15, 30):
             for contract in current_contracts.values():
@@ -8318,36 +9093,143 @@ def _market_cache_collect_tick(path: Path = DB_PATH, now: datetime | None = None
                          for day in empty],
                     )
     except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        if isinstance(exc, DhanOfflineError):
+            message = MARKET_OFFLINE
+        elif is_dhan_no_data(exc):
+            # DH-907: nothing published for these days yet. Recorded like an empty answer
+            # (checked again later), not as a failed download.
+            message = MARKET_NO_CANDLES
+        else:
+            message = str(exc)[:300]
         with connect_db(path) as db:
             db.executemany(
                 """UPDATE market_cache_attempts SET error_message=? WHERE
                    segment=? AND instrument=? AND security_id=? AND session_date=?""",
-                [(str(exc)[:300], job[0], job[1], job[2], day.isoformat())
+                [(message, job[0], job[1], job[2], day.isoformat())
                  for day in batch_days],
             )
+        if message == MARKET_NO_CANDLES:
+            _console_log(f"Market cache: no candles yet for {job[2]}: {exc}", level=logging.INFO)
+            return True
         raise
     return True
 
 
-MARKET_CACHE_STATE: dict[str, str] = {"last_run": "", "last_error": ""}
+MARKET_CACHE_STATE: dict[str, Any] = {
+    "last_run": "", "last_error": "", "offline": False, "coverage": None,
+}
+
+
+MARKET_PENDING_SHOWN = 25
+
+
+def _contract_labels(db: sqlite3.Connection | None, security_ids: set[str]) -> dict[str, str]:
+    """'26100 PUT · 08 Dec' for option security ids, from saved sessions and entries."""
+    labels: dict[str, str] = {}
+    if db is None or not security_ids:
+        return labels
+    marks = ",".join("?" * len(security_ids))
+    for table in ("market_entries", "buy_entries", "session_option_quotes"):
+        try:
+            rows = db.execute(
+                f"SELECT security_id, strike, option_type, expiry FROM {table} WHERE security_id IN ({marks})",
+                tuple(security_ids),
+            ).fetchall()
+        except sqlite3.Error:
+            continue
+        for row in rows:
+            strike = float(row["strike"])
+            labels.setdefault(str(row["security_id"]), (
+                f"{int(strike) if strike.is_integer() else strike} {row['option_type']} · "
+                f"{date.fromisoformat(str(row['expiry'])).strftime('%d %b')}"
+            ))
+    return labels
+
+
+def _record_market_cache_coverage(
+    current: datetime, attempts: dict, complete: set,
+    nifty: set, sell: set, buy: set, *, sell_on: bool, buy_on: bool,
+    db: sqlite3.Connection | None = None,
+) -> None:
+    """How much of the 3-month data each part needs and already has on this PC, for the
+    Settings & data -> Market data page. A finished day on which Dhan has no candles for a
+    contract (it did not trade) counts as done: there is nothing left to download."""
+    def done(job: tuple) -> bool:
+        return job in complete or (
+            job[3] < current.date() and attempts.get(job, (None, ""))[1] == MARKET_NO_CANDLES
+        )
+
+    def summary(group: set, enabled: bool = True) -> dict[str, Any]:
+        return {"enabled": enabled, "total": len(group), "saved": sum(done(job) for job in group)}
+
+    def reason(job: tuple) -> str:
+        attempted, error = attempts.get(job, (None, ""))
+        if job[3] == current.date() and current.time() < datetime_time(15, 30):
+            return "Today's market is still open; completes after 3:30 PM"
+        if attempted is None:
+            return "Queued, not tried yet"
+        if error == MARKET_OFFLINE:
+            return "Waiting for the internet connection"
+        if error == MARKET_NO_CANDLES:
+            return "Dhan had no candles yet; checked again later"
+        if error:
+            return f"Last try failed, retrying: {error[:160]}"
+        return "Downloaded part of the day; will finish on the next try"
+
+    pending = sorted(
+        [(part, job) for part, group in (("NIFTY", nifty), ("SELL", sell), ("BUY", buy))
+         for job in group if not done(job)],
+        key=lambda item: (item[1][3], item[0], item[1][2]),
+    )
+    labels = _contract_labels(db, {job[2] for _, job in pending if job[0] == "NSE_FNO"})
+    MARKET_CACHE_STATE["coverage"] = {
+        "checked_at": current.isoformat(timespec="seconds"),
+        "nifty": summary(nifty),
+        "sell": summary(sell, sell_on),
+        "buy": summary(buy, buy_on),
+        "pending_count": len(pending),
+        "pending": [
+            {"part": part, "session_date": job[3].isoformat(),
+             "contract": "NIFTY index" if job[0] == "IDX_I" else labels.get(job[2], f"Contract {job[2]}"),
+             "reason": reason(job)}
+            for part, job in pending[:MARKET_PENDING_SHOWN]
+        ],
+    }
+# While offline the collector checks again after 1, 2, 4 and then every 5 minutes.
+MARKET_OFFLINE_BACKOFF = (60, 120, 240, 300)
 
 
 def _market_cache_scheduler(stop_event: threading.Event) -> None:
     last_logged = ""
+    offline_streak = 0
     while not stop_event.is_set():
         if _license_snapshot()["active"]:
             try:
                 if _market_cache_collect_tick():
+                    if offline_streak:
+                        _console_log("Market cache: back online, downloads resumed.", level=logging.INFO)
                     MARKET_CACHE_STATE.update(last_run=datetime.now(IST).isoformat(timespec="seconds"),
-                                              last_error="")
+                                              last_error="", offline=False)
                     last_logged = ""
+                    offline_streak = 0
                     # More backlog is likely; do not wait the full idle interval.
                     if stop_event.wait(5):
                         return
                     continue
+                MARKET_CACHE_STATE["offline"] = False
+                offline_streak = 0
+            except DhanOfflineError as exc:
+                MARKET_CACHE_STATE.update(last_error=str(exc), offline=True)
+                if not offline_streak:
+                    _console_log(f"Market cache: {exc}", level=logging.INFO)
+                delay = MARKET_OFFLINE_BACKOFF[min(offline_streak, len(MARKET_OFFLINE_BACKOFF) - 1)]
+                offline_streak += 1
+                if stop_event.wait(delay):
+                    return
+                continue
             except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
                 message = str(exc)[:300]
-                MARKET_CACHE_STATE["last_error"] = message
+                MARKET_CACHE_STATE.update(last_error=message, offline=False)
                 if message != last_logged:
                     _console_log(f"Market cache: {message}")
                     last_logged = message
@@ -8363,7 +9245,8 @@ def _session_scheduler(stop_event: threading.Event) -> None:
             stop_event.wait(30)
             continue
         try:
-            _session_scheduler_tick()
+            if strategy_enabled("sell"):
+                _session_scheduler_tick()
             last_logged = ""
         except Exception as exc:  # a missed run must be retried, never end this loop
             message = f"Automatic Dhan session creation failed: {exc}"
@@ -8806,6 +9689,7 @@ def _restore_database_backup(
                 SESSION_PREVIEWS.pop(key, None)
                 SESSION_LAST_ATTEMPT.pop(key, None)
                 SESSION_LAST_ERROR.pop(key, None)
+        buying.clear_previews(database_file)
         return {"ok": True, "credentials_included": False}
     except sqlite3.Error as exc:
         raise RequestError(f"Could not restore the selected database backup: {exc}") from exc
@@ -8839,6 +9723,9 @@ class AppHandler(BaseHTTPRequestHandler):
         return False
 
     def _send_json(self, status: HTTPStatus, body: Any) -> None:
+        if status >= 500 and isinstance(body, dict):
+            _console_log(f"{self.command} {urlparse(self.path).path} -> {int(status)}: {body.get('error', '')}",
+                         level=logging.ERROR)
         data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -8908,6 +9795,24 @@ class AppHandler(BaseHTTPRequestHandler):
             while chunk := backup.read(64 * 1024):
                 self.wfile.write(chunk)
 
+    def _handle_buying(self, method: str, parsed: Any, body: dict[str, Any] | None = None) -> None:
+        try:
+            result = buying.route(method, parsed.path, parse_qs(parsed.query), body or {})
+            if result is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
+            elif "download" in result:
+                self._send_download(*result["download"])
+            else:
+                self._send_json(HTTPStatus(result.get("status", 200)), result["json"])
+        except DhanApiError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+        except (RequestError, ValueError, TypeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except sqlite3.Error as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
+        except OSError as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"External data request failed: {exc}"})
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path.rstrip("/") == DHAN_CALLBACK_PATH.rstrip("/"):
@@ -8947,12 +9852,28 @@ class AppHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/version":
             self._send_json(HTTPStatus.OK, {"name": APP_NAME, "version": APP_VERSION})
             return
+        if parsed.path == "/api/remote-access":
+            with connect_db() as db:
+                self._send_json(HTTPStatus.OK, _remote_access_status(db, self.client_address[0]))
+            return
+        if parsed.path == "/api/logs":
+            self._send_json(HTTPStatus.OK, {
+                **_log_folder_info(), "can_open": _is_this_pc(self.client_address[0]),
+            })
+            return
         if parsed.path == "/api/license/status":
+            # The page polls this every 30 s. A cached result (at most LICENSE_RECHECK_SECONDS
+            # old) answers at once; before, every poll and page load waited on a round trip
+            # to the license server. ?refresh=1 still forces a fresh check.
+            force = parse_qs(parsed.query).get("refresh", [""])[0] == "1"
             self._send_json(
-                HTTPStatus.OK, _refresh_license_status(force=True)
+                HTTPStatus.OK, _refresh_license_status(force=force)
             )
             return
         if not self._require_active_license():
+            return
+        if parsed.path.startswith("/api/buying/"):
+            self._handle_buying("GET", parsed)
             return
         if parsed.path == "/api/backtest":
             run_ids = parse_qs(parsed.query).get("run_id", [])
@@ -9214,6 +10135,35 @@ class AppHandler(BaseHTTPRequestHandler):
                 result = activate_license(_json_body(self), DB_PATH)
                 self._send_json(HTTPStatus.OK, result)
                 return
+            if path == "/api/remote-access":
+                if not _is_this_pc(self.client_address[0]):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "error": "Remote access can only be changed on the PC running Kryllix Trade.",
+                    })
+                    return
+                with connect_db() as db:
+                    result = update_remote_settings(db, _json_body(self))
+                    result["is_this_pc"] = True
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/remote/logout":
+                body = b'{"ok":true}'
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Set-Cookie", f"{REMOTE_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/api/logs/open":
+                if not _is_this_pc(self.client_address[0]):
+                    self._send_json(HTTPStatus.FORBIDDEN, {
+                        "error": f"Open the log folder on the PC running Kryllix Trade: {LOG_DIR}",
+                    })
+                    return
+                _open_log_folder()
+                self._send_json(HTTPStatus.OK, {"ok": True, "folder": str(LOG_DIR)})
+                return
             if path != "/api/shutdown" and not self._require_active_license():
                 return
             if path == "/api/restore":
@@ -9237,6 +10187,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, result)
                 return
             payload = _json_body(self)
+            if path.startswith("/api/buying/"):
+                self._handle_buying("POST", urlparse(self.path), payload)
+                return
             if path == "/api/backtest":
                 start = _parse_iso_date(payload.get("from_date"), "Start date")
                 end = _parse_iso_date(payload.get("to_date"), "End date")
@@ -9436,6 +10389,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         if not self._require_active_license():
             return
+        if path.startswith("/api/buying/"):
+            self._handle_buying("DELETE", urlparse(self.path))
+            return
         session_match = re.fullmatch(r"/api/sessions/(\d{4}-\d{2}-\d{2})", path)
         if session_match:
             try:
@@ -9493,7 +10449,37 @@ class AppHandler(BaseHTTPRequestHandler):
             r"\1[REDACTED]",
             format % args,
         )
-        _console_log(f"[{self.log_date_time_string()}] {message}")
+        _console_log(f"[{self.log_date_time_string()}] {message}", level=logging.DEBUG)
+
+
+def _guard_handler(method: Callable[[AppHandler], None]) -> Callable[[AppHandler], None]:
+    """Last-resort net for request handlers: an unexpected error is logged with its
+    traceback and answered with a readable message instead of a dropped connection."""
+    def guarded(self: AppHandler) -> None:
+        try:
+            if not _authorize_remote(self):
+                return
+            method(self)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # the browser went away; nothing to answer
+        except Exception as exc:
+            reference = uuid.uuid4().hex[:8]
+            _log_exception(f"{self.command} {urlparse(self.path).path} failed (ref {reference}): {exc!r}")
+            try:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "error": f"Something went wrong ({type(exc).__name__}). Details are in the app log "
+                             f"(ref {reference}); open it from Settings & data → Logs.",
+                })
+            except Exception:
+                pass
+    guarded.__name__ = method.__name__
+    guarded.__doc__ = method.__doc__
+    return guarded
+
+
+for _method_name in ("do_GET", "do_POST", "do_PUT", "do_DELETE"):
+    if _method_name in AppHandler.__dict__:
+        setattr(AppHandler, _method_name, _guard_handler(AppHandler.__dict__[_method_name]))
 
 
 def _finish_dhan_authorization(token_id: str, path: Path = DB_PATH) -> None:
@@ -9582,15 +10568,48 @@ def _acquire_app_mutex() -> Any | None:
     return handle
 
 
+def _start_app_server() -> tuple[ThreadingHTTPServer, int, bool]:
+    """Listens on the fixed port from Settings & data -> Remote access (all network
+    interfaces when network access is on, only this PC when it is off). If that port is
+    taken by another program, a free port is used for this run and the page says so."""
+    try:
+        with connect_db() as db:
+            settings = _read_remote_settings(db)
+    except sqlite3.Error as exc:
+        _console_log(f"Could not read the remote access settings, using defaults: {exc}")
+        settings = {"network_access": True, "app_port": DEFAULT_APP_PORT}
+    host = "0.0.0.0" if settings["network_access"] else "127.0.0.1"
+    try:
+        server = ThreadingHTTPServer((host, settings["app_port"]), AppHandler)
+        fallback = False
+    except OSError as exc:
+        _console_log(
+            f"Port {settings['app_port']} is in use by another program ({exc}); using a free port "
+            "for this run. Choose another port in Settings & data -> Remote access.")
+        server = ThreadingHTTPServer((host, 0), AppHandler)
+        fallback = True
+    port = server.server_address[1]
+    REMOTE_STATE.update(active_port=port, port_fallback=fallback, network_access=settings["network_access"])
+    _console_log(
+        f"Listening on {'all networks' if settings['network_access'] else 'this PC only'}, port {port}.",
+        level=logging.INFO)
+    return server, port, settings["network_access"]
+
+
 def _app_network_url(port: int) -> str:
     try:
         addresses = socket.getaddrinfo(
             socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM
         )
-        for _family, _type, _proto, _name, sockaddr in addresses:
-            address = ipaddress.IPv4Address(sockaddr[0])
-            if not (address.is_loopback or address.is_link_local or address.is_unspecified):
-                return f"http://{address}:{port}/"
+        candidates = [
+            ipaddress.IPv4Address(sockaddr[0]) for _f, _t, _p, _n, sockaddr in addresses
+        ]
+        usable = [a for a in candidates
+                  if not (a.is_loopback or a.is_link_local or a.is_unspecified)]
+        # The home-network address first; a Tailscale (100.64.0.0/10) address only if alone.
+        usable.sort(key=lambda a: a in ipaddress.ip_network("100.64.0.0/10"))
+        if usable:
+            return f"http://{usable[0]}:{port}/"
     except OSError as exc:
         _console_log(f"Could not discover this PC's LAN IP: {exc}")
     _console_log("No LAN IPv4 address is available. Connect to Wi-Fi or Ethernet for network access.")
@@ -10287,12 +11306,21 @@ def main() -> int:
         if sys.stdout is not None:
             print(f"{APP_NAME} is already running at {url}")
         return 0
-    initialize_db()
-    server = ThreadingHTTPServer(("0.0.0.0", 0), AppHandler)
-    _host, port = server.server_address
-    url = _app_network_url(port)
+    _setup_logging()
+    _console_log(f"{APP_NAME} {APP_VERSION} starting; data folder {DATA_DIR}", level=logging.INFO)
+    try:
+        initialize_db()
+    except Exception as exc:
+        _log_exception("Could not open or upgrade the database.")
+        _show_fatal_error(
+            f"{APP_NAME} could not open its database, so it did not start.\n\n{exc}\n\n"
+            f"Your data was not changed. Details are in the log:\n{LOG_FILE}"
+        )
+        return 1
+    server, port, network_access = _start_app_server()
+    url = _app_network_url(port) if network_access else f"http://127.0.0.1:{port}/"
     APP_SHUTDOWN_TOKEN = secrets.token_urlsafe(32)
-    _write_runtime_state(port, APP_SHUTDOWN_TOKEN, lan_access=True)
+    _write_runtime_state(port, APP_SHUTDOWN_TOKEN, lan_access=network_access)
     stop_scheduler = threading.Event()
     session_scheduler = threading.Thread(
         target=_session_scheduler,
@@ -10330,6 +11358,12 @@ def main() -> int:
         target=_gap_scheduler,
         args=(stop_scheduler,),
         name="gap-check-scheduler",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=buying.scheduler,
+        args=(stop_scheduler,),
+        name="buying-scheduler",
         daemon=True,
     ).start()
     holiday_scheduler.start()
