@@ -100,6 +100,18 @@ function doPost(event) {
       sheet.getRange(index + 2, columns.machineId + 1).setValue(machineId);
     }
 
+    // App updates: only for an active license on its own machine. The GitHub token never
+    // leaves this script (Project Settings > Script properties: GITHUB_TOKEN, RELEASES_REPO).
+    if (request.action === "update_check" || request.action === "update_download") {
+      try {
+        return request.action === "update_check"
+          ? response({ active: true, message: "License active.", update: latestRelease() })
+          : response({ active: true, message: "License active.", download_url: releaseDownloadUrl(request.asset_id) });
+      } catch (error) {
+        return response({ active: false, message: "Could not read updates from GitHub. Check GITHUB_TOKEN and RELEASES_REPO." });
+      }
+    }
+
     return response({
       active: true,
       message: assignedMachineId && assignedMachineId !== machineId
@@ -150,6 +162,71 @@ function dateValue(value, timezone, locale) {
     return "";
   }
   return `${String(numbers[0]).padStart(4, "0")}-${String(numbers[1]).padStart(2, "0")}-${String(numbers[2]).padStart(2, "0")}`;
+}
+
+function githubSettings() {
+  const properties = PropertiesService.getScriptProperties();
+  const token = String(properties.getProperty("GITHUB_TOKEN") || "").trim();
+  const repo = String(properties.getProperty("RELEASES_REPO") || "").trim();
+  return token && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ? { token, repo } : null;
+}
+
+function githubFetch(settings, path, options) {
+  const extra = options || {};
+  return UrlFetchApp.fetch(`https://api.github.com/repos/${settings.repo}${path}`, {
+    muteHttpExceptions: true,
+    followRedirects: extra.followRedirects !== false,
+    headers: {
+      Authorization: `Bearer ${settings.token}`,
+      "X-GitHub-Api-Version": "2022-11-28",
+      Accept: extra.accept || "application/vnd.github+json",
+    },
+  });
+}
+
+// Newest PUBLISHED release (GitHub's "latest" never returns drafts or pre-releases).
+// Cached for 10 minutes so many copies checking at once make one GitHub call.
+function latestRelease() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get("latest-release");
+  if (cached) return JSON.parse(cached);
+  const settings = githubSettings();
+  if (!settings) return null;
+  const reply = githubFetch(settings, "/releases/latest");
+  if (reply.getResponseCode() === 404) {
+    cache.put("latest-release", "null", 600);
+    return null;
+  }
+  if (reply.getResponseCode() !== 200) throw new Error(`GitHub answered ${reply.getResponseCode()}`);
+  const release = JSON.parse(reply.getContentText());
+  const asset = (release.assets || []).find((item) =>
+    /^KryllixTrade-Setup-.*\.exe$/i.test(String(item.name || "")));
+  const digest = String((asset && asset.digest) || "");
+  const update = {
+    version: String(release.tag_name || "").replace(/^[vV]/, ""),
+    title: String(release.name || ""),
+    notes: String(release.body || "").slice(0, 4000),
+    published_at: release.published_at || "",
+    asset_id: asset ? String(asset.id) : "",
+    file_name: asset ? String(asset.name) : "",
+    size: asset ? Number(asset.size) : 0,
+    sha256: digest.indexOf("sha256:") === 0 ? digest.slice(7) : "",
+  };
+  cache.put("latest-release", JSON.stringify(update), 600);
+  return update;
+}
+
+// A short-lived signed download link for the latest release's installer only.
+function releaseDownloadUrl(assetId) {
+  const settings = githubSettings();
+  const latest = latestRelease();
+  if (!settings || !latest || !latest.asset_id || String(assetId) !== latest.asset_id) return "";
+  const reply = githubFetch(settings, `/releases/assets/${latest.asset_id}`, {
+    followRedirects: false,
+    accept: "application/octet-stream",
+  });
+  const headers = reply.getHeaders();
+  return String(headers.Location || headers.location || "");
 }
 
 function response(data) {

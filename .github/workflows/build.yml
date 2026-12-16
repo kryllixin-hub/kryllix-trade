@@ -1,7 +1,11 @@
 # Builds Kryllix Trade on GitHub for every branch push and every version tag.
 #   Branch push  -> installer + portable zip as a downloadable build artifact
 #                   (version = version.txt's first three parts + the run number, e.g. 0.1.20.57)
-#   Tag v1.2.3   -> the same, plus a GitHub Release v1.2.3 with the files attached
+#   Tag v1.2.3   -> the same, plus a DRAFT release v1.2.3 with the files attached
+#   Run workflow -> (Actions tab, any branch) with "Release version" filled in: same as a tag
+# A draft is invisible to the app. Test its installer, then press Publish on GitHub:
+# from then on every licensed copy offers the update (Settings > Updates and the tray icon).
+# The app reaches the private releases repo only through the license service (no token in the app).
 # Code signing is used only when the signing secrets exist (see GITHUB-BUILD.md);
 # otherwise the build is unsigned and says so with a warning.
 name: Build installer
@@ -11,6 +15,11 @@ on:
     branches: ["**"]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Release version, e.g. 0.2.0. Leave empty for a test build only."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -64,12 +73,21 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           RUN_NUMBER: ${{ github.run_number }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
-          if ($env:REF_TYPE -eq "tag") {
+          $Release = "false"
+          if ($env:RELEASE_VERSION) {
+            $Version = $env:RELEASE_VERSION.Trim() -replace '^[vV]', ''
+            if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+              throw "Release version '$env:RELEASE_VERSION' is not valid. Use the form 0.2.0."
+            }
+            $Release = "true"
+          } elseif ($env:REF_TYPE -eq "tag") {
             $Version = $env:REF_NAME -replace '^[vV]', ''
             if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
               throw "Tag '$env:REF_NAME' is not a version. Use tags like v1.2.0."
             }
+            $Release = "true"
           } else {
             $Base = (Get-Content version.txt -TotalCount 1).Trim().Split('.') | Select-Object -First 3
             # Windows version numbers allow at most 65535 in each part.
@@ -78,6 +96,7 @@ jobs:
           $Label = ($env:REF_NAME -replace '[^A-Za-z0-9._-]', '-')
           "version=$Version" >> $env:GITHUB_OUTPUT
           "label=$Label" >> $env:GITHUB_OUTPUT
+          "release=$Release" >> $env:GITHUB_OUTPUT
           Write-Host "Building Kryllix Trade $Version from $env:REF_TYPE '$env:REF_NAME'"
 
       - name: Prepare code signing (only if secrets are set)
@@ -113,18 +132,25 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+      - name: Create draft release (you publish it on GitHub)
+        if: steps.version.outputs.release == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          # The private releases repo needs a token with write access to it.
+          GH_TOKEN: ${{ secrets.KRYLLIX_RELEASE_TOKEN || github.token }}
+          TARGET_REPO: ${{ vars.KRYLLIX_RELEASES_REPO || github.repository }}
           VERSION: ${{ steps.version.outputs.version }}
+          SOURCE: ${{ github.repository }}@${{ github.sha }}
         run: |
+          $Tag = "v$env:VERSION"
           $Files = @("dist/KryllixTrade-Setup-$env:VERSION.exe", "dist/KryllixTrade-Portable-$env:VERSION.zip")
-          gh release view $env:TAG *> $null
+          gh release view $Tag --repo $env:TARGET_REPO *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG @Files --clobber
+            $IsDraft = gh release view $Tag --repo $env:TARGET_REPO --json isDraft --jq .isDraft
+            if ($IsDraft -ne "true") { throw "Release $Tag is already published in $env:TARGET_REPO. Use a new version number." }
+            gh release upload $Tag @Files --repo $env:TARGET_REPO --clobber
           } else {
-            gh release create $env:TAG @Files --title "Kryllix Trade $env:VERSION" --generate-notes
+            $Notes = "Kryllix Trade $env:VERSION`n`nBuilt from $env:SOURCE.`n`nDraft: install and test it, then press **Publish release** to offer it to every installed copy."
+            gh release create $Tag @Files --repo $env:TARGET_REPO --draft --title "Kryllix Trade $env:VERSION" --notes $Notes
           }
-          if ($LASTEXITCODE -ne 0) { throw "The GitHub Release could not be published." }
+          if ($LASTEXITCODE -ne 0) { throw "The draft release could not be created in $env:TARGET_REPO." }
+          Write-Host "::notice title=Draft release ready::Open https://github.com/$env:TARGET_REPO/releases, test $Tag, then press Publish release."

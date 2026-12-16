@@ -682,8 +682,76 @@ async function saveRemoteAccess(payload, message) {
   }
 }
 
+/* ───────── App updates ───────── */
+
+function checkedLabel(value) {
+  if (!value) return "Not yet";
+  return `${dateLabel(value, { day: "2-digit", month: "short" })} ${clockTime(value).slice(0, 5)}`;
+}
+
+function renderUpdate(info) {
+  state.update = info;
+  const latest = info.latest;
+  const available = info.available;
+  const version = latest?.version;
+  setText("#update-current", `v${info.current_version}`);
+  setText("#update-latest", version ? `v${version}` : info.checked_at && !info.error ? "None published yet" : "—");
+  setText("#update-checked", checkedLabel(info.checked_at));
+  setText("#update-badge", available ? "Update ready" : info.error ? "Not checked" : info.checked_at ? "Up to date" : "—");
+  const warnings = [];
+  if (info.error) warnings.push(info.error);
+  if (info.install_error) warnings.push(info.install_error);
+  const warning = document.querySelector("#update-warning");
+  warning.textContent = warnings.join(" ");
+  warning.hidden = !warnings.length;
+  const notes = document.querySelector("#update-notes");
+  notes.textContent = available ? (latest.notes || latest.title) : "";
+  notes.hidden = !available;
+  const canInstallHere = info.can_install && info.is_this_pc !== false;
+  const label = info.installing ? "Installing…" : `Install v${version || ""}`;
+  for (const button of [document.querySelector("#update-install"), document.querySelector("#update-banner-install")]) {
+    button.hidden = !available || !canInstallHere;
+    button.disabled = info.installing;
+  }
+  document.querySelector("#update-install").lastChild.textContent = label;
+  document.querySelector("#update-banner-install").textContent = info.installing ? "Installing…" : "Install now";
+  document.querySelector("#update-banner").hidden = !available;
+  setText("#update-banner-title", `Kryllix Trade ${version || ""} is ready to install`);
+  setText("#update-banner-detail", info.installing
+    ? "Downloading. The app closes, upgrades and opens again by itself."
+    : canInstallHere ? "Your sessions, settings and market data are kept." : "Install it on the PC that runs Kryllix Trade.");
+  const pill = document.querySelector("#app-update-pill");
+  pill.hidden = !available;
+  pill.title = available ? `Version ${version} is available` : "";
+}
+
+async function refreshUpdate() {
+  renderUpdate(await request("/api/update"));
+}
+
+async function installUpdate() {
+  const info = state.update;
+  if (!info?.available) return;
+  if (!(info.can_install && info.is_this_pc !== false)) {
+    notify("Install the update on the PC that runs Kryllix Trade.", "alert");
+    return;
+  }
+  try {
+    renderUpdate(await request("/api/update/install", { method: "POST", body: "{}" }));
+    notify("Downloading the update. Kryllix Trade will close, upgrade and open again.");
+  } catch (error) {
+    notify(error.message, "error");
+  }
+}
+
+function openUpdates() {
+  showView("settings");
+  selectSettingsTab("updates");
+}
+
 function selectSettingsTab(name) {
   if (name === "logs") refreshLogInfo().catch((error) => notify(error.message, "error"));
+  if (name === "updates") refreshUpdate().catch((error) => notify(error.message, "error"));
   if (name === "remote") refreshRemoteAccess().catch((error) => notify(error.message, "error"));
   document.querySelectorAll("[data-settings-tab]").forEach((button) =>
     button.classList.toggle("active", button.dataset.settingsTab === name));
@@ -1861,6 +1929,7 @@ async function initializeApp() {
     setText("#app-version", /^\d/.test(version) ? `v${version}` : version);
     document.querySelector("#app-version-row").title = `Kryllix Trade ${version}`;
   }).catch(quietError);
+  refreshUpdate().catch(quietError);
   try {
     // The workspace stays hidden behind the boot screen until the license is known,
     // so a refresh never flashes Settings before the real landing page.
@@ -2476,6 +2545,25 @@ document.querySelector("#remote-network").addEventListener("change", async (even
     notify(error.message, "error");
   }
 });
+document.querySelector("#update-check").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const info = await request("/api/update/check", { method: "POST", body: "{}" });
+    renderUpdate(info);
+    notify(info.available ? `Version ${info.latest.version} is ready to install.` : info.error || "You have the latest version.", info.error ? "alert" : undefined);
+  } catch (error) {
+    notify(error.message, "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+document.querySelector("#update-install").addEventListener("click", installUpdate);
+document.querySelector("#update-banner-install").addEventListener("click", installUpdate);
+document.querySelector("#update-banner-more").addEventListener("click", openUpdates);
+document.querySelector("#app-update-pill").addEventListener("click", openUpdates);
+// Check what the app found every 10 minutes (the app itself asks GitHub every 6 hours).
+window.setInterval(() => { if (!document.hidden) refreshUpdate().catch(quietError); }, 10 * 60 * 1000);
 document.querySelector("#remote-clear-password").addEventListener("click", () => {
   saveRemoteAccess({ password: "" }, "Password removed.");
 });

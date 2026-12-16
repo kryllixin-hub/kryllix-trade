@@ -948,3 +948,15 @@ td { padding: 7px 10px; }
   .setup-card, .metric-card, .expiry-panel { break-inside: avoid; }
   .section-heading { break-after: avoid; }
 }
+
+/* App updates */
+.app-update-pill { margin-left: 6px; padding: 2px 8px; border: 0; border-radius: 9px; background: var(--accent, #2f7cf6); color: #fff; font-size: 11px; font-weight: 650; cursor: pointer; }
+.app-version { gap: 4px; }
+.app-version span { flex: 1; }
+.update-banner { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 10px 14px; border: 1px solid var(--border); border-left: 3px solid var(--accent, #2f7cf6); border-radius: var(--radius-sm); background: var(--surface); }
+.update-banner[hidden] { display: none; }
+.update-banner > div:first-of-type { flex: 1; display: grid; gap: 2px; }
+.update-banner small { color: var(--text-2); }
+.update-banner-actions { display: flex; gap: 8px; }
+.update-notes { margin: 12px 0 0; padding: 10px 12px; max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); white-space: pre-wrap; font-size: 13px; color: var(--text-2); }
+@media (max-width: 640px) { .update-banner { flex-wrap: wrap; } .update-banner-actions { width: 100%; justify-content: flex-end; } }

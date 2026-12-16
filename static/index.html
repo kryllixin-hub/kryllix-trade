@@ -126,13 +126,21 @@
             <div class="local-card"><svg class="icon"><use href="#i-shield"/></svg><div><strong>Private workspace</strong><small>Data stays on this device</small></div></div>
             <p>Options are high risk. Review every level before acting.</p>
           </div>
-          <div class="app-version" id="app-version-row" title="Installed version"><span>Kryllix Trade</span><b id="app-version">v…</b></div>
+          <div class="app-version" id="app-version-row" title="Installed version"><span>Kryllix Trade</span><b id="app-version">v…</b><button type="button" class="app-update-pill" id="app-update-pill" hidden>Update</button></div>
         </div>
       </aside>
 
       <main class="main-area">
         <div class="breadcrumb"><span>Home</span><b>›</b><strong id="current-section">Dashboard</strong></div>
         <div id="notice" class="notice" role="status" hidden></div>
+        <div class="update-banner" id="update-banner" role="status" hidden>
+          <svg class="icon"><use href="#i-download"/></svg>
+          <div><strong id="update-banner-title">A new version is ready</strong><small id="update-banner-detail">Your data and settings are kept.</small></div>
+          <div class="update-banner-actions">
+            <button class="secondary-button" id="update-banner-more" type="button">What's new</button>
+            <button class="primary-button" id="update-banner-install" type="button">Install now</button>
+          </div>
+        </div>
 
         <section class="view" id="view-dashboard">
           <div class="page-heading">
@@ -732,6 +740,7 @@
             <button type="button" role="tab" data-settings-tab="backup"><svg class="icon"><use href="#i-database"/></svg>Backup</button>
             <button type="button" role="tab" data-settings-tab="market-data"><svg class="icon"><use href="#i-candles"/></svg>Market data</button>
             <button type="button" role="tab" data-settings-tab="remote"><svg class="icon"><use href="#i-shield"/></svg>Remote access</button>
+            <button type="button" role="tab" data-settings-tab="updates"><svg class="icon"><use href="#i-download"/></svg>Updates</button>
             <button type="button" role="tab" data-settings-tab="logs"><svg class="icon"><use href="#i-info"/></svg>Logs</button>
             <button type="button" role="tab" data-settings-tab="appearance"><svg class="icon"><use href="#i-sun"/></svg>Appearance</button>
           </div>
@@ -876,6 +885,18 @@
             </form>
             <p class="form-help" id="remote-help">Set a password before you open the app from outside. Other devices are asked for it once, then stay signed in for 30 days on that browser. Changing the password signs every other device out. This PC never needs it. Switching off refuses other devices straight away. Switching on, or a new port, takes effect after you restart Kryllix Trade.</p>
             <div class="license-actions" id="remote-signout-row" hidden><button class="secondary-button" id="remote-signout" type="button">Sign out of this device</button></div>
+          </article>
+
+          <article class="panel" data-settings-panel="updates" hidden>
+            <div class="panel-heading"><div><span class="panel-icon blue"><svg class="icon"><use href="#i-download"/></svg></span><div><h2>App updates</h2><p>New versions you publish on GitHub are offered here and on the tray icon.</p></div></div><span class="count-badge" id="update-badge">—</span></div>
+            <div class="settings-summary"><div><span>Installed</span><strong id="update-current">—</strong></div><div><span>Latest published</span><strong id="update-latest">—</strong></div><div><span>Last checked</span><strong id="update-checked">—</strong></div></div>
+            <p class="form-help remote-warning" id="update-warning" hidden></p>
+            <div class="update-notes" id="update-notes" hidden></div>
+            <div class="license-actions">
+              <button class="secondary-button" id="update-check" type="button"><svg class="icon"><use href="#i-refresh"/></svg>Check now</button>
+              <button class="primary-button" id="update-install" type="button" hidden><svg class="icon"><use href="#i-download"/></svg>Install update</button>
+            </div>
+            <p class="form-help" id="update-help">The app checks every 6 hours while it runs, through your license (an active license is needed). Installing downloads the new installer, closes the app, upgrades it and opens it again. Your sessions, settings and market data are kept. Windows may ask for permission first.</p>
           </article>
 
           <article class="panel" data-settings-panel="logs" hidden>
