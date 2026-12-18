@@ -1885,10 +1885,15 @@ function renderAutomation() {
   }
   syncSaveButton();
   connection.textContent = status.access_token_valid
-    ? `${status.auto_authorization ? "Auto-authorized" : "Token valid"} · ${status.access_token_expiry}`
+    ? `${status.auto_authorization ? "Auto-authorized" : "Token valid"} · until ${String(status.access_token_expiry).slice(0, 16).replace("T", " ")}`
     : status.auto_authorization
       ? (status.auto_authorization_error ? "Auto-authorization failed" : "Authorizing automatically…")
       : status.credentials_configured ? "Authorization required" : "Not connected";
+  if (status.active_credential_set && status.primary_credential_set
+      && status.active_credential_set !== status.primary_credential_set) {
+    connection.textContent += " · backup account in use";
+  }
+  renderDhanSets(status);
   renderHome();
   updateTopChips();
   if (building) {
@@ -3046,38 +3051,229 @@ document.querySelector("#restore-form").addEventListener("submit", async (event)
     button.disabled = false;
   }
 });
-function showDhanConnection(profile) {
-  document.querySelector("#dhan-connection-status").textContent = profile.data_validity
-    ? `Connected · data valid to ${profile.data_validity}`
-    : "Connected · Data API active";
+const dhanTesting = new Set();
+
+function dhanAccountName(item) {
+  return item.nickname || item.label || `Account ${item.credential_set}`;
 }
 
-document.querySelector("#test-dhan").addEventListener("click", async (event) => {
+function dhanAccountStatus(item) {
+  if (dhanTesting.has(item.credential_set)) return ["wait", "Testing connection…"];
+  const test = item.last_test;
+  const tested = test?.at ? ` · tested ${test.at.slice(0, 16).replace("T", " ")}` : "";
+  if (test && !test.ok) return ["bad", `Test failed: ${test.message}${tested}`];
+  if (item.last_error && !item.access_token_valid) return ["bad", item.last_error];
+  if (test?.ok) return ["ok", `${test.message}${test.name ? ` · ${test.name}` : ""}${tested}`];
+  if (item.access_token_valid) return ["ok", `Token valid until ${item.access_token_expiry.slice(0, 16).replace("T", " ")} · not tested yet`];
+  return item.auto_authorization
+    ? ["wait", "Not tested yet · token is generated when needed"]
+    : ["bad", "Needs browser approval (API key)"];
+}
+
+function renderDhanSets(status) {
+  const list = document.querySelector("#dhan-account-list");
+  if (!list) return;
+  const sets = status.credential_sets || [];
+  const max = status.max_credential_sets || 20;
+  document.querySelector("#dhan-add-account").disabled = sets.length >= max;
+  document.querySelector("#test-dhan").hidden = !sets.length;
+  document.querySelector("#revoke-dhan").hidden = !sets.length;
+  list.replaceChildren();
+  if (!sets.length) {
+    const empty = document.createElement("div");
+    empty.className = "dhan-account-empty";
+    empty.textContent = "No Dhan account yet. Add your first account; it becomes the primary.";
+    list.append(empty);
+  }
+  for (const item of sets) {
+    const card = document.createElement("div");
+    card.className = `dhan-account${item.primary ? " is-primary" : ""}${item.active ? " is-active" : ""}`;
+    const main = document.createElement("div");
+    main.className = "dhan-account-main";
+    const title = document.createElement("div");
+    title.className = "dhan-account-title";
+    const name = document.createElement("strong");
+    name.textContent = dhanAccountName(item);
+    title.append(name);
+    const pill = (text, tone = "") => {
+      const span = document.createElement("span");
+      span.className = `status-pill ${tone}`.trim();
+      span.textContent = text;
+      title.append(span);
+    };
+    if (item.primary) pill("Primary", "building");
+    else pill(`Backup ${item.failover_position}`);
+    if (item.active) pill("In use", "match");
+    const meta = document.createElement("div");
+    meta.className = "dhan-account-meta";
+    meta.textContent = `Client ${item.client_id_masked || "—"} · ${item.auto_authorization ? "PIN + TOTP, renews automatically" : "Browser approval with API key"}`;
+    const [tone, text] = dhanAccountStatus(item);
+    const line = document.createElement("div");
+    line.className = `dhan-account-status ${tone}`;
+    const dot = document.createElement("i");
+    dot.className = "dot";
+    const label = document.createElement("span");
+    label.textContent = text;
+    line.append(dot, label);
+    main.append(title, meta, line);
+    const actions = document.createElement("div");
+    actions.className = "dhan-account-actions";
+    const button = (text, action) => {
+      const element = document.createElement("button");
+      element.type = "button";
+      element.className = "secondary-button";
+      element.textContent = text;
+      element.dataset.dhanAction = action;
+      element.dataset.credentialSet = String(item.credential_set);
+      if (action === "test") element.disabled = dhanTesting.has(item.credential_set);
+      actions.append(element);
+    };
+    button("Test connection", "test");
+    if (!item.primary) button("Make primary", "primary");
+    if (!item.auto_authorization) button("Approve in browser", "consent");
+    button("Edit", "edit");
+    button("Remove", "remove");
+    card.append(main, actions);
+    list.append(card);
+  }
+  const banner = document.querySelector("#dhan-failover-note");
+  const primary = sets.find((item) => item.primary);
+  const active = sets.find((item) => item.active);
+  banner.hidden = !(primary && active && primary !== active);
+  if (!banner.hidden) {
+    const failover = status.last_failover;
+    const reason = failover && failover.to_set === active.credential_set ? ` Reason: ${failover.reason}` : "";
+    document.querySelector("#dhan-failover-text").textContent =
+      `Dhan calls are using ${dhanAccountName(active)} instead of the primary ${dhanAccountName(primary)}.${reason}`;
+  }
+}
+
+function openDhanForm(item = null) {
+  const form = document.querySelector("#dhan-form");
+  form.reset();
+  form.elements.credential_set.value = item ? String(item.credential_set) : "new";
+  form.elements.nickname.value = item?.nickname || "";
+  form.elements.client_id.value = "";
+  form.elements.client_id.required = !item;
+  form.elements.client_id.placeholder = item ? `${item.client_id_masked} · leave blank to keep` : "";
+  const first = !(state.automation?.credential_sets || []).length;
+  form.elements.make_primary.checked = first || Boolean(item?.primary);
+  form.elements.make_primary.disabled = first || Boolean(item?.primary);
+  form.elements.pin.placeholder = item ? "Leave blank to keep saved" : "4–8 digits";
+  form.elements.totp_secret.placeholder = item ? "Leave blank to keep saved" : "From Dhan's TOTP setup";
+  document.querySelector("#dhan-form-title").textContent = item ? `Edit ${dhanAccountName(item)}` : "Add Dhan account";
+  form.hidden = false;
+  form.elements[item ? "nickname" : "client_id"].focus();
+}
+
+async function testDhanAccount(credentialSet, { quiet = false } = {}) {
+  dhanTesting.add(credentialSet);
+  if (state.automation) renderDhanSets(state.automation);
+  try {
+    const result = await request("/api/dhan/test", {
+      method: "POST",
+      body: JSON.stringify({ credential_set: credentialSet }),
+    });
+    if (!quiet) notify(result.ok ? `Connection OK. ${result.message}` : `Connection failed: ${result.message}`, result.ok ? "success" : "error");
+    return result;
+  } catch (error) {
+    if (!quiet) notify(error.message, "error");
+    return { ok: false, message: error.message };
+  } finally {
+    dhanTesting.delete(credentialSet);
+    await refreshAutomation();
+  }
+}
+
+async function startDhanConsent(credentialSet, authWindow = null) {
+  const result = await request("/api/dhan/auth/start", {
+    method: "POST",
+    body: JSON.stringify({ credential_set: credentialSet }),
+  });
+  if (authWindow) authWindow.location.href = result.authorization_url;
+  else window.location.assign(result.authorization_url);
+  notify("Complete Dhan approval in the opened browser tab, then choose Test connection.");
+}
+
+document.querySelector("#dhan-account-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-dhan-action]");
+  if (!button) return;
+  const credentialSet = Number(button.dataset.credentialSet);
+  const item = (state.automation?.credential_sets || []).find((entry) => entry.credential_set === credentialSet);
+  const action = button.dataset.dhanAction;
+  if (action === "edit") { openDhanForm(item); return; }
+  if (action === "test") { await testDhanAccount(credentialSet); return; }
+  if (action === "remove" && !window.confirm(`Remove ${item ? dhanAccountName(item) : "this account"} from this app?`)) return;
+  const authWindow = action === "consent" ? window.open("about:blank", "_blank") : null;
+  if (authWindow) authWindow.opener = null;
+  button.disabled = true;
+  try {
+    if (action === "primary") {
+      await request("/api/dhan/credentials/primary", {
+        method: "POST",
+        body: JSON.stringify({ credential_set: credentialSet }),
+      });
+      notify(`${item ? dhanAccountName(item) : "The account"} is now the primary Dhan account.`);
+    } else if (action === "remove") {
+      await request(`/api/dhan/credentials/${credentialSet}`, { method: "DELETE" });
+      notify("Dhan account removed.");
+    } else if (action === "consent") {
+      await startDhanConsent(credentialSet, authWindow);
+    }
+    await refreshAutomation();
+  } catch (error) {
+    if (authWindow) authWindow.close();
+    notify(error.message, "error");
+  } finally { button.disabled = false; }
+});
+
+document.querySelector("#dhan-add-account").addEventListener("click", () => openDhanForm());
+document.querySelector("#dhan-form-cancel").addEventListener("click", () => {
+  const form = document.querySelector("#dhan-form");
+  form.reset();
+  form.hidden = true;
+});
+document.querySelector("#dhan-switch-back").addEventListener("click", async (event) => {
+  const primary = (state.automation?.credential_sets || []).find((item) => item.primary);
+  if (!primary) return;
   const button = event.currentTarget;
   button.disabled = true;
   try {
-    const result = await request("/api/dhan/test", { method: "POST", body: "{}" });
-    showDhanConnection(result.profile);
+    await request("/api/dhan/credentials/active", {
+      method: "POST",
+      body: JSON.stringify({ credential_set: primary.credential_set }),
+    });
     await refreshAutomation();
-    notify("Saved Dhan credentials revalidated successfully.");
+    notify(`Dhan calls are back on ${dhanAccountName(primary)}.`);
   } catch (error) { notify(error.message, "error"); }
   finally { button.disabled = false; }
 });
+
+document.querySelector("#test-dhan").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const sets = state.automation?.credential_sets || [];
+  button.disabled = true;
+  try {
+    let passed = 0;
+    for (const item of sets) {
+      const result = await testDhanAccount(item.credential_set, { quiet: true });
+      if (result.ok) passed += 1;
+    }
+    notify(`${passed} of ${sets.length} Dhan account${sets.length === 1 ? "" : "s"} connected.`, passed === sets.length ? "success" : "error");
+  } finally { button.disabled = false; }
+});
 document.querySelector("#revoke-dhan").addEventListener("click", async (event) => {
-  if (!window.confirm("Remove the saved Dhan credentials from this app?")) return;
+  if (!window.confirm("Remove all saved Dhan accounts from this app?")) return;
   const button = event.currentTarget;
   button.disabled = true;
   try {
     await request("/api/dhan/credentials", { method: "DELETE" });
     const form = document.querySelector("#dhan-form");
-    form.elements.client_id.value = "";
-    form.elements.pin.value = "";
-    form.elements.totp_secret.value = "";
-    form.elements.api_key.value = "";
-    form.elements.api_secret.value = "";
+    form.reset();
+    form.hidden = true;
     document.querySelector("#dhan-connection-status").textContent = "Not connected";
     await refreshAutomation();
-    notify("Saved Dhan credentials revoked from local storage.");
+    notify("All saved Dhan accounts were removed from local storage.");
   } catch (error) { notify(error.message, "error"); }
   finally { button.disabled = false; }
 });
@@ -3085,8 +3281,11 @@ document.querySelector("#dhan-form").addEventListener("submit", async (event) =>
   event.preventDefault();
   const form = event.currentTarget;
   const button = form.querySelector('button[type="submit"]');
-  const values = formValues(form);
-  const usesBrowserConsent = !(values.pin && values.totp_secret) && !state.automation?.auto_authorization;
+  const { make_primary: makePrimary, ...values } = formValues(form);
+  if (values.credential_set !== "new") values.credential_set = Number(values.credential_set);
+  const editing = (state.automation?.credential_sets || []).find((item) => item.credential_set === values.credential_set);
+  const usesBrowserConsent = !(values.pin && values.totp_secret) && !editing?.auto_authorization
+    && Boolean(values.api_key || values.api_secret || editing);
   const authWindow = usesBrowserConsent ? window.open("about:blank", "_blank") : null;
   if (authWindow) authWindow.opener = null;
   button.disabled = true;
@@ -3095,25 +3294,27 @@ document.querySelector("#dhan-form").addEventListener("submit", async (event) =>
       method: "POST",
       body: JSON.stringify(values),
     });
-    form.elements.pin.value = "";
-    form.elements.totp_secret.value = "";
-    form.elements.api_key.value = "";
-    form.elements.api_secret.value = "";
+    if (makePrimary && !editing?.primary) {
+      await request("/api/dhan/credentials/primary", {
+        method: "POST",
+        body: JSON.stringify({ credential_set: saved.credential_set }),
+      });
+    }
+    form.reset();
+    form.hidden = true;
     if (saved.auto_authorization) {
       if (authWindow) authWindow.close();
-      await refreshAutomation();
-      if (saved.authorized) notify("Dhan connected. The access token will renew automatically.");
-      else notify(saved.warning || "Credentials saved, but Dhan authorization failed.", "error");
+      if (saved.warning) {
+        await refreshAutomation();
+        notify(`Saved, but Dhan authorization failed: ${saved.warning}`, "error");
+        return;
+      }
+      const result = await testDhanAccount(saved.credential_set, { quiet: true });
+      notify(result.ok ? `Dhan account saved and connected. ${result.message}` : `Saved, but the connection test failed: ${result.message}`, result.ok ? "success" : "error");
       return;
     }
-    const result = await request("/api/dhan/auth/start", {
-      method: "POST",
-      body: "{}",
-    });
-    if (authWindow) authWindow.location.href = result.authorization_url;
-    else window.location.assign(result.authorization_url);
+    await startDhanConsent(saved.credential_set, authWindow);
     await refreshAutomation();
-    notify("Saved API credentials. Complete Dhan approval in the opened browser tab.");
   } catch (error) {
     if (authWindow) authWindow.close();
     notify(error.message, "error");

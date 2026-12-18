@@ -432,6 +432,33 @@ tbody tr:last-child td { border-bottom: 0; }
 .secondary-button:hover { border-color: var(--text-3); background: var(--surface-2); }
 .button-link { width: fit-content; }
 .dhan-actions { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dhan-account-list { display: grid; gap: 10px; margin: 4px 0 14px; }
+.dhan-account { padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.dhan-account.is-primary { border-left: 4px solid var(--accent); }
+.dhan-account-main { min-width: 0; display: grid; gap: 4px; }
+.dhan-account-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; }
+.dhan-account-meta { color: var(--text-2); font-size: 12px; }
+.dhan-account-status { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.dhan-account-status .dot { width: 8px; height: 8px; margin-top: 4px; flex: none; border-radius: 50%; background: var(--text-3); }
+.dhan-account-status.ok { color: var(--success); }
+.dhan-account-status.ok .dot { background: var(--success); }
+.dhan-account-status.bad { color: var(--danger); }
+.dhan-account-status.bad .dot { background: var(--danger); }
+.dhan-account-status.wait .dot { background: var(--warn); }
+.dhan-account-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.dhan-account-actions .secondary-button { padding: 5px 10px; font-size: 12px; }
+.dhan-account-empty { padding: 18px; border: 1px dashed var(--border); border-radius: var(--radius); color: var(--text-2); font-size: 13px; text-align: center; }
+.dhan-failover-banner { margin: 0 0 12px; padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; border: 1px solid var(--warn-border); border-radius: var(--radius); color: var(--warn); background: var(--warn-bg); font-size: 13px; }
+.dhan-account-form { margin: 4px 0 14px; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.dhan-account-form h3 { margin: 0; font-size: 14px; }
+.dhan-account-form .form-wide { grid-column: 1 / -1; }
+.dhan-account-form.form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dhan-account-form .dhan-make-primary { grid-column: 1 / -1; display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; font-size: 13px; font-weight: 500; }
+.dhan-account-form .dhan-make-primary input { width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; flex: none; }
+.dhan-list-actions { margin-bottom: 14px; }
+.dhan-help { margin: 0 0 10px; }
+.dhan-help summary { color: var(--accent-text); font-size: 13px; font-weight: 600; cursor: pointer; }
+.dhan-help .integration-note { margin-top: 8px; }
 .dhan-actions .primary-button { margin-left: auto; }
 .advanced-auth { grid-column: 1 / -1; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
 .advanced-auth summary { color: var(--accent-text); font-size: 13px; font-weight: 600; cursor: pointer; }
@@ -960,3 +987,4 @@ td { padding: 7px 10px; }
 .update-banner-actions { display: flex; gap: 8px; }
 .update-notes { margin: 12px 0 0; padding: 10px 12px; max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); white-space: pre-wrap; font-size: 13px; color: var(--text-2); }
 @media (max-width: 640px) { .update-banner { flex-wrap: wrap; } .update-banner-actions { width: 100%; justify-content: flex-end; } }
+@media (max-width: 640px) { .dhan-account-form.form-grid { grid-template-columns: minmax(0, 1fr); } .dhan-account-actions { width: 100%; } .dhan-list-actions .primary-button { width: 100%; } }

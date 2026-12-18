@@ -317,38 +317,138 @@ def _unprotect_secret(blob: bytes) -> bytes:
     return _dpapi_transform(blob, protect=False)
 
 
-def _load_dhan_credentials(db: sqlite3.Connection) -> dict[str, str] | None:
+DHAN_MAX_CREDENTIAL_SETS = 20
+DHAN_ACTIVE_SET_KEY = "dhan_active_credential_set"
+DHAN_PRIMARY_SET_KEY = "dhan_primary_credential_set"
+DHAN_TEST_RESULTS_KEY = "dhan_connection_tests"
+DHAN_NICKNAME_MAX = 40
+
+
+class DhanCredentials(dict):
+    """Saved Dhan credentials that remember which saved account (credential set) they came from.
+
+    It compares equal to a plain dict, so callers that only read fields are unchanged."""
+
+    credential_set: int = 1
+
+
+def _with_credential_set(credentials: dict[str, str] | None, credential_set: int) -> Any:
+    if credentials is None:
+        return None
+    wrapped = DhanCredentials(credentials)
+    wrapped.credential_set = credential_set
+    return wrapped
+
+
+def _credential_set_of(credentials: dict[str, str] | None) -> int:
+    return int(getattr(credentials, "credential_set", 1) or 1)
+
+
+def _dhan_credential_set_ids(db: sqlite3.Connection) -> list[int]:
+    return [
+        int(row["credential_id"])
+        for row in db.execute("SELECT credential_id FROM dhan_credentials ORDER BY credential_id")
+    ]
+
+
+def _stored_credential_set(db: sqlite3.Connection, key: str, ids: list[int]) -> int | None:
+    row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return None
+    try:
+        stored = int(json.loads(row["value"]))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return stored if stored in ids else None
+
+
+def _primary_dhan_credential_set(db: sqlite3.Connection) -> int | None:
+    """The account chosen as primary in Settings, or the oldest saved account."""
+    ids = _dhan_credential_set_ids(db)
+    if not ids:
+        return None
+    return _stored_credential_set(db, DHAN_PRIMARY_SET_KEY, ids) or ids[0]
+
+
+def _dhan_failover_order(db: sqlite3.Connection) -> list[int]:
+    """Saved accounts in the order failover tries them: the primary, then the others."""
+    primary = _primary_dhan_credential_set(db)
+    ids = _dhan_credential_set_ids(db)
+    return ([primary] if primary is not None else []) + [item for item in ids if item != primary]
+
+
+def _active_dhan_credential_set(db: sqlite3.Connection) -> int | None:
+    """The account Dhan calls use now: the primary, unless a failover (or a choice in
+    Settings) moved calls to another saved account."""
+    ids = _dhan_credential_set_ids(db)
+    if not ids:
+        return None
+    return _stored_credential_set(db, DHAN_ACTIVE_SET_KEY, ids) or _primary_dhan_credential_set(db)
+
+
+def _set_active_dhan_credential_set(db: sqlite3.Connection, credential_set: int) -> None:
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (DHAN_ACTIVE_SET_KEY, json.dumps(int(credential_set))),
+    )
+
+
+def _load_dhan_credentials(
+    db: sqlite3.Connection, credential_set: int | None = None
+) -> dict[str, str] | None:
+    """Credentials of one set, or of the set in use when no set is named."""
+    if credential_set is None:
+        credential_set = _active_dhan_credential_set(db)
+        if credential_set is None:
+            return None
     row = db.execute(
-        "SELECT encrypted_payload FROM dhan_credentials WHERE credential_id = 1"
+        "SELECT encrypted_payload FROM dhan_credentials WHERE credential_id = ?",
+        (int(credential_set),),
     ).fetchone()
     if row is None:
         return None
     try:
-        return json.loads(_unprotect_secret(bytes(row["encrypted_payload"])))
+        loaded = json.loads(_unprotect_secret(bytes(row["encrypted_payload"])))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
+        label = "" if credential_set == 1 else f" ({_dhan_set_label(credential_set)})"
         raise RequestError(
-            "Could not decrypt saved Dhan credentials. Re-enter them on this computer and user account."
+            f"Could not decrypt saved Dhan credentials{label}. "
+            "Re-enter them on this computer and user account."
         ) from exc
+    return _with_credential_set(loaded, int(credential_set))
 
 
 def _save_dhan_credentials(
-    db: sqlite3.Connection, credentials: dict[str, str]
+    db: sqlite3.Connection,
+    credentials: dict[str, str],
+    credential_set: int | None = None,
 ) -> None:
+    if credential_set is None:
+        credential_set = (
+            getattr(credentials, "credential_set", None)
+            or _active_dhan_credential_set(db)
+            or 1
+        )
+    credential_set = int(credential_set)
+    if not 1 <= credential_set <= DHAN_MAX_CREDENTIAL_SETS:
+        raise RequestError(f"Dhan credential set {credential_set} is out of range.")
+    purpose = "dhan" if credential_set == 1 else f"dhan-{credential_set}"
     try:
         encrypted = _protect_secret(
-            json.dumps(credentials, separators=(",", ":")).encode("utf-8"), "dhan"
+            json.dumps(dict(credentials), separators=(",", ":")).encode("utf-8"), purpose
         )
     except OSError as exc:
         raise RequestError(f"Could not store the Dhan credentials securely: {exc}") from exc
     db.execute(
         """
         INSERT INTO dhan_credentials (credential_id, encrypted_payload, updated_at)
-        VALUES (1, ?, ?)
+        VALUES (?, ?, ?)
         ON CONFLICT(credential_id) DO UPDATE SET
             encrypted_payload = excluded.encrypted_payload,
             updated_at = excluded.updated_at
         """,
-        (encrypted, datetime.now(IST).isoformat(timespec="seconds")),
+        (credential_set, encrypted, datetime.now(IST).isoformat(timespec="seconds")),
     )
 
 
@@ -368,12 +468,25 @@ def _discard_secret(blob: bytes | None) -> None:
         _console_log(f"Could not remove an old stored secret: {exc}")
 
 
-def _revoke_dhan_credentials(db: sqlite3.Connection) -> None:
-    row = db.execute(
-        "SELECT encrypted_payload FROM dhan_credentials WHERE credential_id = 1"
-    ).fetchone()
-    db.execute("DELETE FROM dhan_credentials WHERE credential_id = 1")
-    if row is not None:
+def _revoke_dhan_credentials(
+    db: sqlite3.Connection, credential_set: int | None = None
+) -> None:
+    """Removes one credential set, or every saved set when none is named."""
+    if credential_set is None:
+        rows = db.execute("SELECT encrypted_payload FROM dhan_credentials").fetchall()
+        db.execute("DELETE FROM dhan_credentials")
+        db.execute(
+            "DELETE FROM settings WHERE key IN (?, ?, ?)",
+            (DHAN_ACTIVE_SET_KEY, DHAN_PRIMARY_SET_KEY, DHAN_TEST_RESULTS_KEY),
+        )
+    else:
+        _store_dhan_test_result(db, int(credential_set), None)
+        rows = db.execute(
+            "SELECT encrypted_payload FROM dhan_credentials WHERE credential_id = ?",
+            (int(credential_set),),
+        ).fetchall()
+        db.execute("DELETE FROM dhan_credentials WHERE credential_id = ?", (int(credential_set),))
+    for row in rows:
         _discard_secret(bytes(row["encrypted_payload"]))
 
 
@@ -900,7 +1013,7 @@ def _initialize_db(path: Path, version: int) -> None:
                 UNIQUE (expiry, option_type, strike)
             );
             CREATE TABLE IF NOT EXISTS dhan_credentials (
-                credential_id INTEGER PRIMARY KEY CHECK (credential_id = 1),
+                credential_id INTEGER PRIMARY KEY CHECK (credential_id >= 1),
                 encrypted_payload BLOB NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -1134,6 +1247,35 @@ def _initialize_db(path: Path, version: int) -> None:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dhan_api_calls_key ON dhan_api_calls (call_key)"
             )
+        credentials_schema = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'dhan_credentials'"
+        ).fetchone()
+        if credentials_schema and (
+            "credential_id = 1" in credentials_schema["sql"]
+            or "BETWEEN 1 AND 5" in credentials_schema["sql"]
+        ):
+            # Older databases allowed one (or five) credential sets; allow any number.
+            db.execute("ALTER TABLE dhan_credentials RENAME TO dhan_credentials_previous")
+            db.execute(
+                """
+                CREATE TABLE dhan_credentials (
+                    credential_id INTEGER PRIMARY KEY CHECK (credential_id >= 1),
+                    encrypted_payload BLOB NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            db.execute("INSERT INTO dhan_credentials SELECT * FROM dhan_credentials_previous")
+            db.execute("DROP TABLE dhan_credentials_previous")
+        # The Dhan account each order was placed in; its later modifies must go to that account.
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dhan_order_accounts (
+                order_id TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL
+            )
+            """
+        )
         if "active_stop" not in {row["name"] for row in db.execute("PRAGMA table_info(market_entries)")}:
             db.execute("ALTER TABLE market_entries ADD COLUMN active_stop REAL")
         for key, value in DEFAULT_SETTINGS.items():
@@ -1858,12 +2000,58 @@ def _dhan_token_is_valid(
     return _parse_dhan_expiry(expiry) > (now or datetime.now(IST)).astimezone(IST)
 
 
-DHAN_TOKEN_LOCK = threading.Lock()
+DHAN_TOKEN_LOCK = threading.RLock()
 DHAN_TOKEN_STATE: dict[str, Any] = {
     "last_attempt": None, "last_error": "", "client_id": "",
     "last_success": None, "last_generated_token": "",
 }
+# Token-generation state per credential set; set 1 (the primary) keeps DHAN_TOKEN_STATE.
+DHAN_TOKEN_STATES: dict[int, dict[str, Any]] = {1: DHAN_TOKEN_STATE}
 DHAN_AUTH_LIMIT_KEY = "dhan_auth_rate_limit"
+DHAN_LAST_FAILOVER_KEY = "dhan_last_failover"
+# Errors that mean this Dhan account or its token cannot be used, so another set should try.
+DHAN_ACCOUNT_ERROR_CODES = ("DH-901", "DH-902", "DH-903", "DH-906")
+# Order calls carry the account's client ID and act on that account's positions; they are
+# never moved to another credential set in the middle of a call.
+DHAN_ORDER_PATHS = ("/orders", "/super/orders", "/forever/")
+
+
+def _dhan_token_state(credential_set: int) -> dict[str, Any]:
+    return DHAN_TOKEN_STATES.setdefault(int(credential_set), {
+        "last_attempt": None, "last_error": "", "client_id": "",
+        "last_success": None, "last_generated_token": "",
+    })
+
+
+def _reset_dhan_token_states() -> None:
+    for state in DHAN_TOKEN_STATES.values():
+        state.update(last_attempt=None, last_error="")
+
+
+def _dhan_auth_limit_key(credential_set: int) -> str:
+    return DHAN_AUTH_LIMIT_KEY if int(credential_set) == 1 else f"{DHAN_AUTH_LIMIT_KEY}:{int(credential_set)}"
+
+
+def _mask_client_id(client_id: Any) -> str:
+    text = str(client_id or "")
+    return f"••••{text[-4:]}" if len(text) > 4 else "••••"
+
+
+def _dhan_set_label(credential_set: int) -> str:
+    return f"Dhan account {int(credential_set)}"
+
+
+def _is_dhan_account_failure(exc: BaseException) -> bool:
+    """True when a Dhan error is about this account or its token, so another set may work.
+    Offline errors, bad requests, missing data and rate limits are not account failures."""
+    if isinstance(exc, DhanOfflineError) or isinstance(exc.__cause__, DhanOfflineError):
+        return False
+    if isinstance(exc, DhanAuthorizationError):
+        return True
+    text = str(exc)
+    return any(code in text for code in DHAN_ACCOUNT_ERROR_CODES) or (
+        "HTTP 401" in text or "HTTP 403" in text
+    )
 DHAN_TOKEN_INTERVAL_SECONDS = 130
 
 
@@ -1941,16 +2129,19 @@ def _generate_dhan_token_with_totp(credentials: dict[str, str]) -> dict[str, str
     return {**credentials, "access_token": access_token, "access_token_expiry": expiry}
 
 
-def _ensure_dhan_credentials(
+def _ensure_dhan_set_credentials(
     db: sqlite3.Connection,
+    credential_set: int,
     now: datetime | None = None,
     *,
     force: bool = False,
     rejected_access_token: str | None = None,
 ) -> dict[str, str] | None:
-    """Load saved credentials, regenerating the access token from the saved
+    """Load one credential set, regenerating its access token from the saved
     PIN and TOTP secret when it is missing, expired, or about to expire."""
-    credentials = _load_dhan_credentials(db)
+    state = _dhan_token_state(credential_set)
+    limit_key = _dhan_auth_limit_key(credential_set)
+    credentials = _load_dhan_credentials(db, credential_set)
     if not _dhan_auto_authorization_configured(credentials):
         return credentials
     current = (now or datetime.now(IST)).astimezone(IST)
@@ -1959,7 +2150,7 @@ def _ensure_dhan_credentials(
     ):
         return credentials
     with DHAN_TOKEN_LOCK:
-        credentials = _load_dhan_credentials(db)
+        credentials = _load_dhan_credentials(db, credential_set)
         if not _dhan_auto_authorization_configured(credentials):
             return credentials
         if (
@@ -1975,7 +2166,7 @@ def _ensure_dhan_credentials(
         client_id = credentials["client_id"]
         client_hash = hashlib.sha256(client_id.encode("utf-8")).hexdigest()
         stored = db.execute(
-            "SELECT value FROM settings WHERE key = ?", (DHAN_AUTH_LIMIT_KEY,)
+            "SELECT value FROM settings WHERE key = ?", (limit_key,)
         ).fetchone()
         if stored:
             limit = json.loads(stored["value"])
@@ -1987,20 +2178,20 @@ def _ensure_dhan_credentials(
                         f"Automatic retry is paused until {retry_at.astimezone(IST):%d %b %H:%M:%S IST}; "
                         "the broker's restriction may last longer."
                     )
-        last_attempt = DHAN_TOKEN_STATE["last_attempt"]
+        last_attempt = state["last_attempt"]
         if (
             last_attempt is not None
-            and DHAN_TOKEN_STATE["client_id"] == client_id
-            and DHAN_TOKEN_STATE["last_error"]
+            and state["client_id"] == client_id
+            and state["last_error"]
             and time.monotonic() - last_attempt < DHAN_TOKEN_RETRY_SECONDS
         ):
-            raise DhanAuthorizationError(DHAN_TOKEN_STATE["last_error"])
+            raise DhanAuthorizationError(state["last_error"])
         if rejected_access_token is not None:
             token_hash = hashlib.sha256(rejected_access_token.encode("utf-8")).hexdigest()
-            last_success = DHAN_TOKEN_STATE["last_success"]
+            last_success = state["last_success"]
             if (
-                DHAN_TOKEN_STATE["client_id"] == client_id
-                and DHAN_TOKEN_STATE["last_generated_token"] == token_hash
+                state["client_id"] == client_id
+                and state["last_generated_token"] == token_hash
                 and last_success is not None
                 and time.monotonic() - last_success < DHAN_TOKEN_RETRY_SECONDS
             ):
@@ -2008,12 +2199,13 @@ def _ensure_dhan_credentials(
                     "Dhan rejected a recently regenerated access token. "
                     "Automatic authorization is paused briefly to avoid repeated attempts."
                 )
-        DHAN_TOKEN_STATE["last_attempt"] = time.monotonic()
-        DHAN_TOKEN_STATE["client_id"] = client_id
+        state["last_attempt"] = time.monotonic()
+        state["client_id"] = client_id
         try:
             authorized = _generate_dhan_token_with_totp(credentials)
         except RequestError as exc:
-            message = f"Automatic Dhan authorization failed: {exc}"
+            prefix = "" if credential_set == 1 else f" ({_dhan_set_label(credential_set)})"
+            message = f"Automatic Dhan authorization failed{prefix}: {exc}"
             if (
                 "too many attempts" in str(exc).lower()
                 or "too many requests" in str(exc).lower()
@@ -2026,7 +2218,7 @@ def _ensure_dhan_credentials(
                 db.execute(
                     "INSERT INTO settings (key, value) VALUES (?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (DHAN_AUTH_LIMIT_KEY, json.dumps({
+                    (limit_key, json.dumps({
                         "client": client_hash, "retry_at": retry_at.isoformat()
                     })),
                 )
@@ -2040,23 +2232,131 @@ def _ensure_dhan_credentials(
                     " Dhan allows one token generation every 2 minutes; "
                     f"retry after {current + timedelta(seconds=DHAN_TOKEN_INTERVAL_SECONDS):%H:%M:%S IST}."
                 )
-            DHAN_TOKEN_STATE["last_error"] = message[:500]
+            state["last_error"] = message[:500]
             raise DhanAuthorizationError(message) from exc
-        DHAN_TOKEN_STATE["last_error"] = ""
-        _save_dhan_credentials(db, authorized)
+        state["last_error"] = ""
+        _save_dhan_credentials(db, authorized, credential_set)
         db.commit()
-        DHAN_TOKEN_STATE["last_success"] = time.monotonic()
-        DHAN_TOKEN_STATE["last_generated_token"] = hashlib.sha256(
+        state["last_success"] = time.monotonic()
+        state["last_generated_token"] = hashlib.sha256(
             authorized["access_token"].encode("utf-8")
         ).hexdigest()
-        return authorized
+        return _with_credential_set(authorized, credential_set)
+
+
+def _record_dhan_failover(
+    db: sqlite3.Connection, failed_set: int, new_set: int, client_id: str, reason: str,
+    current: datetime,
+) -> None:
+    _set_active_dhan_credential_set(db, new_set)
+    reason = re.sub(r"\s+", " ", str(reason)).strip()[:300]
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (DHAN_LAST_FAILOVER_KEY, json.dumps({
+            "from_set": int(failed_set), "to_set": int(new_set),
+            "at": current.isoformat(timespec="seconds"), "reason": reason,
+        })),
+    )
+    db.commit()
+    _console_log(
+        f"{_dhan_set_label(failed_set)} failed ({reason}); switched to "
+        f"{_dhan_set_label(new_set)} (client {_mask_client_id(client_id)}).",
+        level=logging.WARNING,
+    )
+
+
+def _failover_dhan_credentials(
+    db: sqlite3.Connection,
+    failed_set: int,
+    reason: object,
+    now: datetime | None = None,
+    *,
+    skip: set[int] | frozenset[int] = frozenset(),
+) -> dict[str, str] | None:
+    """Try the other saved accounts in order (primary first) and switch Dhan calls to
+    the first one that has, or can generate, a valid access token. None when none can."""
+    current = (now or datetime.now(IST)).astimezone(IST)
+    with DHAN_TOKEN_LOCK:
+        active = _active_dhan_credential_set(db)
+        candidates = _dhan_failover_order(db)
+        if active is not None and active != failed_set and active not in skip:
+            # Another thread already moved on; use its choice if it still works.
+            candidates = [active] + [item for item in candidates if item != active]
+        for credential_set in candidates:
+            if credential_set == failed_set or credential_set in skip:
+                continue
+            try:
+                credentials = _ensure_dhan_set_credentials(db, credential_set, current)
+            except RequestError as exc:
+                _console_log(
+                    f"{_dhan_set_label(credential_set)} is also unavailable: {exc}",
+                    level=logging.INFO,
+                )
+                continue
+            if credentials is None or not _dhan_token_is_valid(credentials, current):
+                continue
+            if active != credential_set:
+                _record_dhan_failover(
+                    db, failed_set, credential_set, credentials.get("client_id", ""),
+                    str(reason), current,
+                )
+            return credentials
+    return None
+
+
+def _ensure_dhan_credentials(
+    db: sqlite3.Connection,
+    now: datetime | None = None,
+    *,
+    force: bool = False,
+    rejected_access_token: str | None = None,
+    credential_set: int | None = None,
+    failover: bool = True,
+) -> dict[str, str] | None:
+    """Credentials with a valid access token for the credential set in use.
+
+    When that set cannot authorize (wrong PIN/TOTP, Dhan limits, an expired browser-consent
+    token), the other saved sets are tried in order and the first that works becomes the set
+    in use. Naming a credential set, or failover=False, never switches sets."""
+    named = credential_set is not None
+    active = credential_set if named else (_active_dhan_credential_set(db) or 1)
+    current = (now or datetime.now(IST)).astimezone(IST)
+    try:
+        credentials = _ensure_dhan_set_credentials(
+            db, active, current, force=force, rejected_access_token=rejected_access_token
+        )
+    except RequestError as exc:
+        if (
+            named or not failover or isinstance(exc.__cause__, DhanOfflineError)
+            or len(_dhan_credential_set_ids(db)) < 2
+        ):
+            raise
+        backup = _failover_dhan_credentials(db, active, exc, current)
+        if backup is None:
+            raise
+        return backup
+    if (
+        named or not failover or credentials is None
+        or _dhan_token_is_valid(credentials, current)
+        or len(_dhan_credential_set_ids(db)) < 2
+    ):
+        return credentials
+    # The set in use has no valid token and cannot renew it by itself (browser consent).
+    backup = _failover_dhan_credentials(
+        db, active, "its access token expired and cannot be renewed automatically", current
+    )
+    return backup or credentials
 
 
 def _renew_dhan_credentials_after_rejection(
-    rejected_access_token: str, path: Path = DB_PATH
+    rejected_access_token: str, path: Path = DB_PATH, credential_set: int | None = None
 ) -> dict[str, str]:
+    """Renews the rejected token of one credential set (the set in use when none is named)."""
     with connect_db(path) as db:
-        credentials = _load_dhan_credentials(db)
+        if credential_set is None:
+            credential_set = _active_dhan_credential_set(db) or 1
+        credentials = _load_dhan_credentials(db, credential_set)
         if not _dhan_auto_authorization_configured(credentials):
             raise DhanAuthorizationError(
                 "Dhan rejected the saved access token (DH-906). "
@@ -2068,7 +2368,8 @@ def _renew_dhan_credentials_after_rejection(
         ):
             return credentials
         renewed = _ensure_dhan_credentials(
-            db, force=True, rejected_access_token=rejected_access_token
+            db, force=True, rejected_access_token=rejected_access_token,
+            credential_set=credential_set,
         )
         if renewed is None:
             raise DhanAuthorizationError(
@@ -2167,8 +2468,26 @@ def _is_dhan_rate_limit(exc: Exception) -> bool:
     return "DH-904" in message or "HTTP 429" in message
 
 
+def _dhan_failover_after_api_failure(
+    failed_set: int, reason: BaseException, tried: set[int]
+) -> dict[str, str] | None:
+    """An API call failed because of its account or token: switch to another credential set."""
+    with connect_db(DB_PATH) as db:
+        if len(_dhan_credential_set_ids(db)) < 2:
+            return None
+        state = _dhan_token_state(failed_set)
+        if not state["last_error"]:
+            # Keep the failed set from being picked straight back by token renewal.
+            state["last_attempt"] = time.monotonic()
+            state["last_error"] = f"Dhan rejected {_dhan_set_label(failed_set)}: {reason}"[:500]
+        return _failover_dhan_credentials(db, failed_set, reason, skip=tried)
+
+
 class DhanApi:
-    def __init__(self, credentials: dict[str, str]):
+    """Dhan REST client. Market-data and profile calls that fail because of the account or
+    its token move to the next saved credential set; order calls and pinned clients do not."""
+
+    def __init__(self, credentials: dict[str, str], *, pinned: bool = False):
         access_token = credentials.get("access_token", "")
         if not access_token:
             raise DhanAuthorizationError(
@@ -2183,6 +2502,8 @@ class DhanApi:
             )
         self.client_id = client_id
         self.access_token = access_token
+        self.credential_set = _credential_set_of(credentials)
+        self.pinned = pinned
 
     def _request(
         self,
@@ -2220,13 +2541,15 @@ class DhanApi:
                 },
             )
 
-        def authorized_send() -> dict[str, Any]:
+        def renewing_send() -> dict[str, Any]:
             try:
                 return send()
             except DhanApiError as exc:
                 if "DH-906" not in str(exc):
                     raise
-                credentials = _renew_dhan_credentials_after_rejection(self.access_token)
+                credentials = _renew_dhan_credentials_after_rejection(
+                    self.access_token, DB_PATH, self.credential_set
+                )
                 self.access_token = credentials["access_token"]
                 self.client_id = credentials["client_id"]
                 try:
@@ -2238,6 +2561,26 @@ class DhanApi:
                             "Re-authorize Dhan and try again."
                         ) from retry_exc
                     raise
+
+        def authorized_send() -> dict[str, Any]:
+            tried = {self.credential_set}
+            while True:
+                try:
+                    return renewing_send()
+                except RequestError as exc:
+                    if (
+                        self.pinned
+                        or path.startswith(DHAN_ORDER_PATHS)
+                        or not _is_dhan_account_failure(exc)
+                    ):
+                        raise
+                    backup = _dhan_failover_after_api_failure(self.credential_set, exc, tried)
+                    if backup is None:
+                        raise
+                    self.access_token = backup["access_token"]
+                    self.client_id = backup["client_id"]
+                    self.credential_set = _credential_set_of(backup)
+                    tried.add(self.credential_set)
 
         if method == "POST" and payload is not None:
             if path.startswith("/charts/"):
@@ -6605,8 +6948,60 @@ def _send_dhan_order_call(
                     order_id, current.isoformat(timespec="seconds"),
                 ),
             )
+            db.execute(
+                "INSERT OR REPLACE INTO dhan_order_accounts (order_id, client_id) VALUES (?, ?)",
+                (order_id, str(api.client_id)),
+            )
     _console_log(f"Dhan {DHAN_ACTION_LABELS[action]} {record['option_type']}: {status} - {message}")
     return status == "success"
+
+
+class _UnavailableOrderApi:
+    """Stands in for the Dhan account that owns an order when it cannot be used, so the
+    modify is logged as a failed call instead of being sent to a different account."""
+
+    def __init__(self, client_id: str, message: str):
+        self.client_id = client_id
+        self.message = message
+
+    def post(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise DhanApiError(self.message)
+
+    put = post
+
+
+def _dhan_order_api(path: Path, api: Any, client_id: str, cache: dict[str, Any]) -> Any:
+    """The Dhan client for the account that placed an order. An order's later modifies always
+    go to that account, even after Dhan calls failed over to another credential set."""
+    if not client_id or client_id == api.client_id:
+        return api
+    if client_id in cache:
+        return cache[client_id]
+    owner: Any
+    try:
+        with connect_db(path) as db:
+            match = next(
+                (item for item in _dhan_credential_set_ids(db)
+                 if (_load_dhan_credentials(db, item) or {}).get("client_id") == client_id),
+                None,
+            )
+            credentials = (
+                _ensure_dhan_credentials(db, credential_set=match) if match is not None else None
+            )
+        if match is None:
+            raise RequestError(
+                f"The Dhan account that placed this order (client {_mask_client_id(client_id)}) "
+                "is no longer saved in Settings."
+            )
+        owner = DhanApi(credentials or {}, pinned=True)
+    except RequestError as exc:
+        owner = _UnavailableOrderApi(
+            client_id,
+            f"Could not use the Dhan account that placed this order "
+            f"(client {_mask_client_id(client_id)}): {exc}",
+        )
+    cache[client_id] = owner
+    return owner
 
 
 def _gap_final_statuses(
@@ -6714,8 +7109,13 @@ def _apply_holding_gap_actions(path: Path, api: DhanApi, current: datetime) -> N
             (row["session_date"], row["option_type"]): row["order_id"]
             for row in db.execute("SELECT session_date, option_type, order_id FROM dhan_orders")
         }
+        owners = {
+            row["order_id"]: row["client_id"]
+            for row in db.execute("SELECT order_id, client_id FROM dhan_order_accounts")
+        }
     if not orders:
         return
+    order_apis: dict[str, Any] = {}
     holdings = _market_holdings_payload(
         path, HOLDINGS_DEFAULT_LOOKBACK_DAYS, current, live_quotes=False, persist=False
     )["holdings"]
@@ -6737,11 +7137,12 @@ def _apply_holding_gap_actions(path: Path, api: DhanApi, current: datetime) -> N
                 done, failed = _dhan_call_counts(db, call_key)
             if done or failed >= DHAN_MAX_MODIFY_ATTEMPTS:
                 continue
+            order_api = _dhan_order_api(path, api, owners.get(order_id, ""), order_apis)
             _send_dhan_order_call(
-                path, api,
+                path, order_api,
                 call_key=call_key, action=action, record=row, method="PUT",
                 endpoint=f"/super/orders/{order_id}",
-                payload={"dhanClientId": api.client_id, "orderId": order_id, **leg},
+                payload={"dhanClientId": order_api.client_id, "orderId": order_id, **leg},
                 current=current, known_order_id=order_id,
             )
 
@@ -6761,8 +7162,13 @@ def _apply_recalculated_stop_orders(
                 "SELECT session_date, option_type, order_id FROM dhan_orders"
             )
         }
+        owners = {
+            row["order_id"]: row["client_id"]
+            for row in db.execute("SELECT order_id, client_id FROM dhan_order_accounts")
+        }
     if not orders:
         return
+    order_apis: dict[str, Any] = {}
 
     holdings = _market_holdings_payload(
         path, HOLDINGS_DEFAULT_LOOKBACK_DAYS, current, live_quotes=False
@@ -6817,16 +7223,17 @@ def _apply_recalculated_stop_orders(
             f"recalculated_stop:{row['session_date']}:{row['option_type']}:"
             f"{current.date().isoformat()}:{stop:.2f}"
         )
+        order_api = _dhan_order_api(path, api, owners.get(order_id, ""), order_apis)
         _send_dhan_order_call(
             path,
-            api,
+            order_api,
             call_key=call_key,
             action="recalculated_stop",
             record=row,
             method="PUT",
             endpoint=f"/super/orders/{order_id}",
             payload={
-                "dhanClientId": api.client_id,
+                "dhanClientId": order_api.client_id,
                 "orderId": order_id,
                 "legName": "STOP_LOSS_LEG",
                 "stopLossPrice": stop,
@@ -8279,12 +8686,67 @@ def _refresh_live_test_locked(
         return result
 
 
-def save_dhan_credentials(db: sqlite3.Connection, payload: dict[str, Any]) -> None:
+def _parse_credential_set(value: Any) -> int:
+    if value in (None, ""):
+        return 1
+    try:
+        credential_set = int(value)
+    except (TypeError, ValueError):
+        credential_set = 0
+    if isinstance(value, bool) or not 1 <= credential_set <= DHAN_MAX_CREDENTIAL_SETS:
+        raise RequestError(
+            f"Dhan account number must be from 1 to {DHAN_MAX_CREDENTIAL_SETS}."
+        )
+    return credential_set
+
+
+def _next_free_credential_set(db: sqlite3.Connection) -> int:
+    used = _dhan_credential_set_ids(db)
+    if len(used) >= DHAN_MAX_CREDENTIAL_SETS:
+        raise RequestError(
+            f"Up to {DHAN_MAX_CREDENTIAL_SETS} Dhan accounts can be saved. Remove one first."
+        )
+    candidate = (max(used) + 1) if used else 1
+    if candidate > DHAN_MAX_CREDENTIAL_SETS:
+        candidate = next(
+            item for item in range(1, DHAN_MAX_CREDENTIAL_SETS + 1) if item not in used
+        )
+    return candidate
+
+
+def save_dhan_credentials(db: sqlite3.Connection, payload: dict[str, Any]) -> int:
+    """Saves one Dhan account (credential set) and returns its number.
+
+    A payload with credential_set "new" adds another account. The first saved account
+    becomes the primary; any account can be made primary later. Leaving the PIN, TOTP
+    secret or API fields blank keeps the saved values."""
+    if payload.get("credential_set") == "new":
+        credential_set = _next_free_credential_set(db)
+    else:
+        credential_set = _parse_credential_set(payload.get("credential_set"))
     client_id = str(payload.get("client_id") or "").strip()
+    if not client_id and credential_set in _dhan_credential_set_ids(db):
+        # Editing an account: a blank client ID keeps the saved one (Settings shows it masked).
+        try:
+            client_id = str((_load_dhan_credentials(db, credential_set) or {}).get("client_id", ""))
+        except RequestError:
+            client_id = ""
     if not client_id.isdigit():
         raise RequestError("Dhan client ID must contain only digits.")
+    for other in _dhan_credential_set_ids(db):
+        if other == credential_set:
+            continue
+        try:
+            other_client = (_load_dhan_credentials(db, other) or {}).get("client_id")
+        except RequestError:
+            other_client = None
+        if other_client == client_id:
+            raise RequestError(
+                f"Client ID {_mask_client_id(client_id)} is already saved as "
+                f"{_dhan_set_label(other)}. Edit that account instead of adding it again."
+            )
     try:
-        existing = _load_dhan_credentials(db)
+        existing = _load_dhan_credentials(db, credential_set)
     except RequestError:
         existing = None
     if existing and existing.get("client_id") != client_id:
@@ -8293,6 +8755,13 @@ def save_dhan_credentials(db: sqlite3.Connection, payload: dict[str, Any]) -> No
 
     def field(name: str) -> str:
         return str(payload.get(name) or "").strip() or existing.get(name, "")
+
+    if "nickname" in payload:
+        nickname = re.sub(r"[\x00-\x1f\x7f]", "", str(payload.get("nickname") or "")).strip()
+    else:
+        nickname = existing.get("nickname", "")
+    if len(nickname) > DHAN_NICKNAME_MAX:
+        raise RequestError(f"Keep the account name to {DHAN_NICKNAME_MAX} characters.")
 
     api_key = field("api_key")
     api_secret = field("api_secret")
@@ -8321,11 +8790,179 @@ def save_dhan_credentials(db: sqlite3.Connection, payload: dict[str, Any]) -> No
         ):
             raise RequestError("Enter a valid Dhan API secret.")
     credentials = {"client_id": client_id}
+    if nickname:
+        credentials["nickname"] = nickname
     if api_key:
         credentials.update(api_key=api_key, api_secret=api_secret)
     if auto_authorization:
         credentials.update(pin=pin, totp_secret=totp_secret)
-    _save_dhan_credentials(db, credentials)
+    if existing.get("access_token") and existing.get("client_id") == client_id and not (
+        payload.get("pin") or payload.get("totp_secret")
+        or payload.get("api_key") or payload.get("api_secret")
+    ):
+        # Only the name changed: keep the working access token.
+        credentials.update(
+            access_token=existing["access_token"],
+            access_token_expiry=existing.get("access_token_expiry", ""),
+        )
+    first_account = not _dhan_credential_set_ids(db)
+    _save_dhan_credentials(db, credentials, credential_set)
+    _dhan_token_state(credential_set).update(last_attempt=None, last_error="")
+    if first_account:
+        _set_primary_dhan_credential_set(db, credential_set)
+    if credential_set == _primary_dhan_credential_set(db) and "access_token" not in credentials:
+        # Re-entering the primary account's secrets means it was fixed: calls go back to it.
+        _set_active_dhan_credential_set(db, credential_set)
+    return credential_set
+
+
+def _set_primary_dhan_credential_set(db: sqlite3.Connection, credential_set: int) -> None:
+    for key in (DHAN_PRIMARY_SET_KEY, DHAN_ACTIVE_SET_KEY):
+        db.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(int(credential_set))),
+        )
+
+
+def set_primary_dhan_credential_set(
+    db: sqlite3.Connection, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Makes a saved account the primary: Dhan calls use it now and failover tries it first."""
+    credential_set = _parse_credential_set(payload.get("credential_set"))
+    if credential_set not in _dhan_credential_set_ids(db):
+        raise RequestError(f"{_dhan_set_label(credential_set)} is not saved.")
+    _set_primary_dhan_credential_set(db, credential_set)
+    _dhan_token_state(credential_set).update(last_attempt=None, last_error="")
+    db.commit()
+    _console_log(f"{_dhan_set_label(credential_set)} is now the primary Dhan account.")
+    return {"ok": True, "primary_credential_set": credential_set}
+
+
+def _dhan_test_results(db: sqlite3.Connection) -> dict[str, Any]:
+    row = db.execute(
+        "SELECT value FROM settings WHERE key = ?", (DHAN_TEST_RESULTS_KEY,)
+    ).fetchone()
+    try:
+        value = json.loads(row["value"]) if row else {}
+    except (TypeError, json.JSONDecodeError):
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def _store_dhan_test_result(
+    db: sqlite3.Connection, credential_set: int, result: dict[str, Any] | None
+) -> None:
+    results = _dhan_test_results(db)
+    if result is None:
+        results.pop(str(credential_set), None)
+    else:
+        results[str(credential_set)] = result
+    db.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (DHAN_TEST_RESULTS_KEY, json.dumps(results)),
+    )
+
+
+def check_dhan_credential_set(credential_set: int, path: Path | None = None) -> dict[str, Any]:
+    """Settings → Test connection for one account: renews its token if needed and reads its
+    Dhan profile with that account only (never failing over). The result is remembered."""
+    database = path or DB_PATH
+    current = datetime.now(IST)
+    profile: dict[str, Any] | None = None
+    try:
+        with connect_db(database) as db:
+            if credential_set not in _dhan_credential_set_ids(db):
+                raise RequestError(f"{_dhan_set_label(credential_set)} is not saved.")
+            credentials = _ensure_dhan_credentials(db, credential_set=credential_set)
+        if not credentials or not _dhan_token_is_valid(credentials):
+            raise DhanAuthorizationError(
+                "This account has no valid access token. Save its PIN and TOTP secret, "
+                "or approve it in the browser."
+            )
+        profile = _load_profile(DhanApi(credentials, pinned=True))
+        result: dict[str, Any] = {
+            "ok": True, "at": current.isoformat(timespec="seconds"),
+            "message": "Connected" + (
+                f" · data valid to {profile['data_validity']}" if profile["data_validity"] else ""
+            ),
+            "name": profile["name"][:80],
+        }
+    except RequestError as exc:
+        if isinstance(exc, RequestError) and "is not saved" in str(exc):
+            raise
+        result = {"ok": False, "at": current.isoformat(timespec="seconds"),
+                  "message": str(exc)[:300], "name": ""}
+    with connect_db(database) as db:
+        _store_dhan_test_result(db, credential_set, result)
+    return {**result, "credential_set": credential_set}
+
+
+def _dhan_credential_sets_payload(
+    db: sqlite3.Connection, current: datetime
+) -> list[dict[str, Any]]:
+    """Every saved account for Settings in failover order (primary first), with secrets
+    left out: the client ID is masked and PINs, TOTP secrets and tokens are never sent."""
+    active = _active_dhan_credential_set(db)
+    primary = _primary_dhan_credential_set(db)
+    tests = _dhan_test_results(db)
+    sets = []
+    for position, credential_set in enumerate(_dhan_failover_order(db)):
+        entry: dict[str, Any] = {
+            "credential_set": credential_set,
+            "label": f"Account {credential_set}",
+            "nickname": "",
+            "primary": credential_set == primary,
+            "failover_position": position,
+            "last_test": tests.get(str(credential_set)),
+            "active": credential_set == active,
+            "client_id_masked": "",
+            "auto_authorization": False,
+            "access_token_valid": False,
+            "access_token_expiry": "",
+            "last_error": _dhan_token_state(credential_set)["last_error"],
+        }
+        try:
+            credentials = _load_dhan_credentials(db, credential_set)
+        except RequestError as exc:
+            entry["last_error"] = str(exc)
+            credentials = None
+        if credentials:
+            entry.update(
+                nickname=str(credentials.get("nickname", "")),
+                client_id_masked=_mask_client_id(credentials.get("client_id")),
+                auto_authorization=_dhan_auto_authorization_configured(credentials),
+                access_token_valid=_dhan_token_is_valid(credentials, current),
+                access_token_expiry=credentials.get("access_token_expiry", ""),
+            )
+        sets.append(entry)
+    return sets
+
+
+def _dhan_last_failover(db: sqlite3.Connection) -> dict[str, Any] | None:
+    row = db.execute(
+        "SELECT value FROM settings WHERE key = ?", (DHAN_LAST_FAILOVER_KEY,)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        value = json.loads(row["value"])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def use_dhan_credential_set(db: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    """Switches Dhan calls to the chosen saved credential set (Settings → Use this set)."""
+    credential_set = _parse_credential_set(payload.get("credential_set"))
+    if credential_set not in _dhan_credential_set_ids(db):
+        raise RequestError(f"{_dhan_set_label(credential_set)} is not saved.")
+    _set_active_dhan_credential_set(db, credential_set)
+    _dhan_token_state(credential_set).update(last_attempt=None, last_error="")
+    db.commit()
+    _console_log(f"Dhan calls now use {_dhan_set_label(credential_set)} (chosen in Settings).")
+    return {"ok": True, "active_credential_set": credential_set}
 
 
 def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> dict[str, Any]:
@@ -8358,6 +8995,7 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
         (preferred.isoformat(),),
     ).fetchone()
     credentials = _load_dhan_credentials(db)
+    active_set = _credential_set_of(credentials)
     auto_authorization = _dhan_auto_authorization_configured(credentials)
     configured = bool(
         credentials
@@ -8399,7 +9037,12 @@ def _automation_status(db: sqlite3.Connection, now: datetime | None = None) -> d
         "desktop_alerts": _read_integration_settings(db)["desktop_alerts"],
         "auto_authorization": auto_authorization,
         "session_building": SESSION_LOCK.locked(),
-        "auto_authorization_error": DHAN_TOKEN_STATE["last_error"],
+        "auto_authorization_error": _dhan_token_state(active_set)["last_error"],
+        "active_credential_set": active_set if credentials else None,
+        "primary_credential_set": _primary_dhan_credential_set(db),
+        "credential_sets": _dhan_credential_sets_payload(db, current),
+        "max_credential_sets": DHAN_MAX_CREDENTIAL_SETS,
+        "last_failover": _dhan_last_failover(db),
         "access_token_valid": token_valid,
         "access_token_expiry": (
             credentials.get("access_token_expiry", "") if credentials else ""
@@ -9707,6 +10350,7 @@ def _restore_database_backup(
 
 
 DHAN_AUTH_PENDING_SINCE: float | None = None
+DHAN_AUTH_PENDING_SET: list[int] = [1]  # the account a browser approval is for
 DHAN_AUTH_PENDING_LOCK = threading.Lock()
 DHAN_CALLBACK_SERVER: ThreadingHTTPServer | None = None
 DHAN_CALLBACK_THREAD: threading.Thread | None = None
@@ -10292,19 +10936,33 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
+            if path == "/api/dhan/credentials/active":
+                with connect_db() as db:
+                    self._send_json(HTTPStatus.OK, use_dhan_credential_set(db, payload))
+                return
+            if path == "/api/dhan/credentials/primary":
+                with connect_db() as db:
+                    self._send_json(HTTPStatus.OK, set_primary_dhan_credential_set(db, payload))
+                return
             if path == "/api/dhan/credentials":
                 with connect_db() as db:
-                    save_dhan_credentials(db, payload)
+                    saved_set = save_dhan_credentials(db, payload)
                 with DHAN_AUTH_PENDING_LOCK:
                     DHAN_AUTH_PENDING_SINCE = None
-                result: dict[str, Any] = {"ok": True, "authorized": False}
+                result: dict[str, Any] = {
+                    "ok": True, "authorized": False, "credential_set": saved_set,
+                }
                 with connect_db() as db:
                     auto = _dhan_auto_authorization_configured(
-                        _load_dhan_credentials(db)
+                        _load_dhan_credentials(db, saved_set)
                     )
                     if auto:
                         try:
-                            authorized = _ensure_dhan_credentials(db, force=True)
+                            # New secrets drop the old token, so this generates one; a rename
+                            # keeps the working token and does not use up Dhan's token limit.
+                            authorized = _ensure_dhan_credentials(
+                                db, credential_set=saved_set
+                            )
                             result["authorized"] = True
                             result["access_token_expiry"] = authorized[
                                 "access_token_expiry"
@@ -10315,8 +10973,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, result)
                 return
             if path == "/api/dhan/auth/start":
+                consent_set = _parse_credential_set(payload.get("credential_set"))
                 with connect_db() as db:
-                    credentials = _load_dhan_credentials(db)
+                    credentials = _load_dhan_credentials(db, consent_set)
                 if (
                     not credentials
                     or not credentials.get("client_id")
@@ -10336,6 +10995,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 consent_id = _generate_dhan_consent(credentials)
                 with DHAN_AUTH_PENDING_LOCK:
                     DHAN_AUTH_PENDING_SINCE = time.monotonic()
+                    DHAN_AUTH_PENDING_SET[0] = consent_set
                 login_query = urlencode({"consentAppId": consent_id})
                 self._send_json(
                     HTTPStatus.OK,
@@ -10346,6 +11006,11 @@ class AppHandler(BaseHTTPRequestHandler):
                         "redirect_uri": DHAN_CALLBACK_URI,
                     },
                 )
+                return
+            if path == "/api/dhan/test" and payload.get("credential_set") not in (None, ""):
+                self._send_json(HTTPStatus.OK, check_dhan_credential_set(
+                    _parse_credential_set(payload.get("credential_set"))
+                ))
                 return
             if path == "/api/dhan/test":
                 with connect_db() as db:
@@ -10448,11 +11113,28 @@ class AppHandler(BaseHTTPRequestHandler):
             except sqlite3.Error as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Database error: {exc}"})
             return
+        set_match = re.fullmatch(r"/api/dhan/credentials/(\d+)", path)
+        if set_match:
+            try:
+                credential_set = _parse_credential_set(set_match.group(1))
+                with connect_db() as db:
+                    _revoke_dhan_credentials(db, credential_set)
+                    _dhan_token_state(credential_set).update(last_attempt=None, last_error="")
+                    active = _active_dhan_credential_set(db)
+                self._send_json(HTTPStatus.OK, {"ok": True, "active_credential_set": active})
+            except RequestError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except sqlite3.Error as exc:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": f"Database error: {exc}"},
+                )
+            return
         if path == "/api/dhan/credentials":
             try:
                 with connect_db() as db:
                     _revoke_dhan_credentials(db)
-                DHAN_TOKEN_STATE.update(last_attempt=None, last_error="")
+                _reset_dhan_token_states()
                 with DHAN_AUTH_PENDING_LOCK:
                     DHAN_AUTH_PENDING_SINCE = None
                 self._send_json(HTTPStatus.OK, {"ok": True})
@@ -10509,18 +11191,19 @@ def _finish_dhan_authorization(token_id: str, path: Path = DB_PATH) -> None:
         raise RequestError("Dhan returned an invalid consent token ID.")
     with DHAN_AUTH_PENDING_LOCK:
         started = DHAN_AUTH_PENDING_SINCE
+        consent_set = DHAN_AUTH_PENDING_SET[0]
         DHAN_AUTH_PENDING_SINCE = None
     if started is None:
         raise RequestError("No Dhan authorization is pending. Start the consent flow again.")
     if time.monotonic() - started > 600:
         raise RequestError("Dhan authorization timed out. Start the consent flow again.")
     with connect_db(path) as db:
-        credentials = _load_dhan_credentials(db)
+        credentials = _load_dhan_credentials(db, consent_set)
     if not credentials or not credentials.get("api_key") or not credentials.get("api_secret"):
         raise RequestError("Save your Dhan API credentials and restart authorization.")
     authorized = _consume_dhan_consent(credentials, token_id)
     with connect_db(path) as db:
-        _save_dhan_credentials(db, authorized)
+        _save_dhan_credentials(db, authorized, consent_set)
 
 
 def _ensure_dhan_callback_server() -> None:

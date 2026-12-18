@@ -770,29 +770,45 @@
 
           <article class="panel" data-settings-panel="dhan" hidden>
             <div class="panel-heading">
-              <div><span class="panel-icon mint"><svg class="icon"><use href="#i-link"/></svg></span><div><h2>Dhan data connection</h2><p>One read-only connection for all strategies.</p></div></div>
+              <div><span class="panel-icon mint"><svg class="icon"><use href="#i-link"/></svg></span><div><h2>Dhan accounts</h2><p>Add one or more Dhan accounts. The primary account is used first; if it fails, the next account takes over automatically.</p></div></div>
               <span class="count-badge" id="dhan-connection-status">Not connected</span>
             </div>
-            <p class="integration-note">Enter your Dhan client ID, 4–8 digit PIN and the TOTP secret from Dhan's authenticator setup (Dhan Web → DhanHQ Trading APIs → Setup TOTP). They are protected by your operating system (Windows DPAPI or the macOS Keychain) and only a reference is kept in this app's SQLite database. The app then generates and renews the 24-hour access token by itself, so you never have to authorize again. Only read-only data requests are made.</p>
-            <form id="dhan-form" class="form-grid quote-form">
+            <div class="dhan-failover-banner" id="dhan-failover-note" role="status" hidden>
+              <span id="dhan-failover-text"></span>
+              <button id="dhan-switch-back" class="secondary-button" type="button">Switch back to primary</button>
+            </div>
+            <div class="dhan-account-list" id="dhan-account-list" aria-live="polite"></div>
+            <div class="dhan-actions dhan-list-actions">
+              <button id="test-dhan" class="secondary-button" type="button">Test all accounts</button>
+              <button id="revoke-dhan" class="secondary-button" type="button">Remove all</button>
+              <button id="dhan-add-account" class="primary-button" type="button">+ Add Dhan account</button>
+            </div>
+            <form id="dhan-form" class="form-grid quote-form dhan-account-form" hidden>
+              <input type="hidden" name="credential_set" value="new">
+              <h3 class="form-wide" id="dhan-form-title">Add Dhan account</h3>
+              <label>Account name<input name="nickname" maxlength="40" autocomplete="off" placeholder="Optional, e.g. Main or Family"></label>
               <label>Client ID<input name="client_id" inputmode="numeric" autocomplete="off" required></label>
-              <label>Dhan PIN<input name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="Leave blank to keep saved"></label>
-              <label>TOTP secret<input name="totp_secret" type="password" autocomplete="off" placeholder="Leave blank to keep saved"></label>
+              <label>Dhan PIN<input name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="4–8 digits"></label>
+              <label>TOTP secret<input name="totp_secret" type="password" autocomplete="off" placeholder="From Dhan's TOTP setup"></label>
+              <label class="dhan-make-primary"><input type="checkbox" name="make_primary"> Make this the primary account</label>
               <details class="advanced-auth">
                 <summary>Alternative: browser consent with API key</summary>
-                <p class="integration-note">Optional. Register this exact Redirect URL in Dhan: <code>http://127.0.0.1:8765/api/dhan/oauth/callback</code>. Browser-consent tokens expire after 24 hours and must be approved again, so prefer the PIN and TOTP method above.</p>
+                <p class="integration-note">Optional. Register this exact Redirect URL in Dhan: <code>http://127.0.0.1:8765/api/dhan/oauth/callback</code>. Browser-consent tokens expire after 24 hours and must be approved again, so prefer the PIN and TOTP method above. An account that needs browser approval can only take over while its token is still valid.</p>
                 <div class="form-grid">
                   <label>Dhan API key<input name="api_key" type="password" autocomplete="off" placeholder="Leave blank to keep saved"></label>
                   <label>Dhan API secret<input name="api_secret" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved"></label>
                 </div>
               </details>
               <div class="dhan-actions">
-                <button id="test-dhan" class="secondary-button" type="button">Revalidate connection</button>
-                <button id="revoke-dhan" class="secondary-button" type="button">Revoke credentials</button>
-                <button class="primary-button" type="submit">Save &amp; connect</button>
+                <button id="dhan-form-cancel" class="secondary-button" type="button">Cancel</button>
+                <button class="primary-button" type="submit">Save &amp; test</button>
               </div>
             </form>
-            <p class="integration-note" id="dhan-help">With PIN and TOTP saved, the access token is renewed automatically whenever the app is running. No order-placement endpoints are used.</p>
+            <details class="dhan-help">
+              <summary>Where do I find the PIN and TOTP secret?</summary>
+              <p class="integration-note">In Dhan Web open DhanHQ Trading APIs → Setup TOTP and keep the secret key shown there. Enter it with the account's client ID and 4–8 digit PIN. They are protected by your operating system (Windows DPAPI or the macOS Keychain) and only a reference is kept in this app's database. The app then generates and renews each account's 24-hour access token by itself. When editing, leave the PIN and TOTP fields blank to keep the saved values.</p>
+            </details>
+            <p class="form-help" id="dhan-help">How failover works: if the account in use cannot generate its token, or Dhan rejects it (invalid token, DH-901/902/903, HTTP 401/403), market-data calls move to the next account in the list and retry. The app stays on that account until you switch back or make another account primary. Being offline, bad requests and rate limits never switch accounts. Order calls are never moved between accounts: an order's later changes always go to the account that placed it. Only the last four digits of a client ID are shown; PINs, TOTP secrets and tokens are never shown or logged.</p>
           </article>
 
           <article class="panel" data-settings-panel="strategies" hidden>

@@ -266,8 +266,26 @@ saved sessions and history are kept and reappear when it is switched on again.
    `http://127.0.0.1:8765/api/dhan/oauth/callback` and approve in the browser.
    This token expires after 24 hours and must be approved again, unless PIN and
    TOTP are also saved. **Revalidate connection** tests the saved token, while
-   **Revoke credentials** removes everything saved.
-4. Configure the strategy's session cutoff under **Strategy rules** (default:
+   **Revoke credentials** removes everything saved (primary and backup sets).
+4. **Several Dhan accounts with automatic failover.** The Dhan tab lists every
+   saved account as a card (up to 20). Choose **+ Add Dhan account** and enter
+   an optional name, the client ID, PIN and TOTP secret, then **Save & test**.
+   The first account becomes the **Primary**; any other account can be made
+   primary with **Make primary**. Each card has **Test connection** (checks
+   that account only and remembers the result), **Edit** (blank fields keep
+   the saved values) and **Remove**; **Test all accounts** checks them all. If
+   the account in use cannot generate its token (wrong PIN/TOTP, Dhan's
+   authorization limits, an expired browser-consent token) or Dhan rejects it
+   on a call (DH-901, DH-902, DH-903, an invalid token that cannot be renewed,
+   or HTTP 401/403), market-data and profile calls move to the next account in
+   the list, primary first, and retry. Buying and selling both use this. The
+   app stays on that account (also after a restart) and shows a banner with
+   the reason and **Switch back to primary**. Offline errors, bad requests,
+   missing data and rate limits never switch accounts. Order calls are never
+   moved between accounts: an order's later modifies always go to the account
+   that placed it. Client IDs are shown with only their last four digits, and
+   PINs, TOTP secrets and tokens are never shown or logged.
+5. Configure the strategy's session cutoff under **Strategy rules** (default:
    3:45 PM IST). The allowed
    range is 3:00 AM through 2:00 AM the following day. Before the cutoff, a
    generated session is for today and uses the latest completed

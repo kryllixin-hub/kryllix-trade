@@ -4457,7 +4457,7 @@ class StrategyTests(unittest.TestCase):
 
         self.assertEqual(result, {"timestamp": []})
         self.assertEqual(client.access_token, "renewed-token")
-        renew.assert_called_once_with("rejected-token")
+        renew.assert_called_once_with("rejected-token", app.DB_PATH, 1)
         self.assertEqual(request.call_count, 2)
         self.assertEqual(
             request.call_args_list[0].kwargs["headers"]["access-token"],
@@ -6683,6 +6683,271 @@ class ErrorHandlingAndLogTests(unittest.TestCase):
             app._console_log("GET /x 200", level=logging.DEBUG)
         self.assertIn("Market cache: HTTP 429", stream.getvalue())
         self.assertNotIn("GET /x 200", stream.getvalue())
+
+
+class DhanCredentialFailoverTests(unittest.TestCase):
+    PRIMARY = {"client_id": "1100000001", "pin": "123456", "totp_secret": "JBSWY3DPEHPK3PXP"}
+    BACKUP = {"client_id": "2200000002", "pin": "654321", "totp_secret": "KRSXG5CTMVRXEZLU"}
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+        for patcher in (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_protect_secret", side_effect=lambda data, purpose: data),
+            patch.object(app, "_unprotect_secret", side_effect=lambda data: data),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for state in app.DHAN_TOKEN_STATES.values():
+            state.update(last_attempt=None, last_error="", client_id="",
+                         last_success=None, last_generated_token="")
+        self.addCleanup(app._reset_dhan_token_states)
+        self.valid = (datetime.now(app.IST) + timedelta(hours=20)).isoformat()
+
+    def save_sets(self, *, tokens: bool = False) -> None:
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(app.save_dhan_credentials(db, dict(self.PRIMARY)), 1)
+            self.assertEqual(
+                app.save_dhan_credentials(db, {**self.BACKUP, "credential_set": "new"}), 2
+            )
+            if tokens:
+                for credential_set, token in ((1, "primary-token"), (2, "backup-token")):
+                    credentials = app._load_dhan_credentials(db, credential_set)
+                    credentials.update(access_token=token, access_token_expiry=self.valid)
+                    app._save_dhan_credentials(db, credentials, credential_set)
+            db.commit()
+
+    def token_for(self, credentials: dict[str, str]) -> dict[str, str]:
+        if credentials["client_id"] == self.PRIMARY["client_id"]:
+            raise app.DhanApiError(
+                "Dhan POST /app/generateAccessToken returned an error: DH-901: Invalid PIN"
+            )
+        return {**credentials, "access_token": "backup-token", "access_token_expiry": self.valid}
+
+    def test_old_single_set_table_is_widened_for_backup_sets(self) -> None:
+        old = Path(self.temp_dir.name) / "old.sqlite3"
+        with sqlite3.connect(old) as db:
+            db.execute(
+                "CREATE TABLE dhan_credentials (credential_id INTEGER PRIMARY KEY "
+                "CHECK (credential_id = 1), encrypted_payload BLOB NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            db.execute("INSERT INTO dhan_credentials VALUES (1, x'7b7d', '2026-01-01')")
+        app.initialize_db(old)
+        with app.connect_db(old) as db:
+            db.execute("INSERT INTO dhan_credentials VALUES (2, x'7b7d', '2026-01-02')")
+            self.assertEqual(app._dhan_credential_set_ids(db), [1, 2])
+            db.execute("INSERT INTO dhan_credentials VALUES (9, x'7b7d', '2026-01-02')")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO dhan_credentials VALUES (0, x'7b7d', '2026-01-02')")
+
+    def test_backup_sets_are_validated_and_shown_masked(self) -> None:
+        self.save_sets()
+        with app.connect_db(self.db_path) as db:
+            with self.assertRaisesRegex(app.RequestError, "already saved as Dhan account 1"):
+                app.save_dhan_credentials(db, {**self.PRIMARY, "credential_set": "new"})
+            with self.assertRaisesRegex(app.RequestError, "valid Dhan API key"):
+                app.save_dhan_credentials(db, {"client_id": "3300000003", "credential_set": "new"})
+            sets = app._dhan_credential_sets_payload(db, datetime.now(app.IST))
+            status = app._automation_status(db)
+        self.assertEqual([item["credential_set"] for item in sets], [1, 2])
+        self.assertEqual(sets[0]["client_id_masked"], "••••0001")
+        self.assertEqual(sets[1]["client_id_masked"], "••••0002")
+        self.assertTrue(sets[0]["active"])
+        dumped = json.dumps(status)
+        for secret in ("1100000001", "2200000002", "123456", "654321",
+                       self.PRIMARY["totp_secret"], self.BACKUP["totp_secret"]):
+            self.assertNotIn(secret, dumped)
+
+    def test_token_generation_fails_over_to_the_backup_set_and_stays_there(self) -> None:
+        self.save_sets()
+        logs: list[str] = []
+        with patch.object(app, "_generate_dhan_token_with_totp", side_effect=self.token_for) as generate, \
+                patch.object(app, "_console_log", side_effect=lambda message, **_: logs.append(message)), \
+                app.connect_db(self.db_path) as db:
+            credentials = app._ensure_dhan_credentials(db)
+            self.assertEqual(credentials["client_id"], self.BACKUP["client_id"])
+            self.assertEqual(credentials["access_token"], "backup-token")
+            self.assertEqual(app._active_dhan_credential_set(db), 2)
+            self.assertEqual(generate.call_count, 2)
+            again = app._ensure_dhan_credentials(db)
+            self.assertEqual(again["access_token"], "backup-token")
+            self.assertEqual(generate.call_count, 2)
+            failover = app._dhan_last_failover(db)
+        self.assertEqual((failover["from_set"], failover["to_set"]), (1, 2))
+        self.assertIn("DH-901", failover["reason"])
+        joined = " ".join(logs)
+        self.assertIn("switched to Dhan account 2", joined)
+        for secret in ("2200000002", "654321", self.BACKUP["totp_secret"], "backup-token"):
+            self.assertNotIn(secret, joined)
+
+    def test_named_set_and_single_set_never_fail_over(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            app.save_dhan_credentials(db, dict(self.PRIMARY))
+            with patch.object(app, "_generate_dhan_token_with_totp", side_effect=self.token_for):
+                with self.assertRaisesRegex(app.DhanAuthorizationError, "DH-901"):
+                    app._ensure_dhan_credentials(db)
+        app._reset_dhan_token_states()
+        self.save_sets()
+        with app.connect_db(self.db_path) as db, \
+                patch.object(app, "_generate_dhan_token_with_totp", side_effect=self.token_for):
+            with self.assertRaises(app.DhanAuthorizationError):
+                app._ensure_dhan_credentials(db, credential_set=1)
+            self.assertEqual(app._active_dhan_credential_set(db), 1)
+
+    def test_market_data_call_switches_set_when_dhan_rejects_the_account(self) -> None:
+        self.save_sets(tokens=True)
+        with app.connect_db(self.db_path) as db:
+            client = app.DhanApi(app._ensure_dhan_credentials(db))
+        self.assertEqual(client.credential_set, 1)
+        with patch.object(app, "_request_dhan_json", side_effect=[
+            app.DhanApiError("Dhan POST /marketfeed/ltp failed with HTTP 401: DH-901: Client ID or token invalid"),
+            {"data": {"ok": True}},
+        ]) as request, patch.object(app, "_pace_dhan_data_request"):
+            result = client.post("/marketfeed/ltp", {"IDX_I": [13]})
+        self.assertEqual(result, {"data": {"ok": True}})
+        self.assertEqual(request.call_args_list[1].kwargs["headers"], {
+            "access-token": "backup-token", "client-id": self.BACKUP["client_id"],
+        })
+        self.assertEqual(client.credential_set, 2)
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(app._active_dhan_credential_set(db), 2)
+            # The rejected primary set is not picked straight back by the next token check.
+            self.assertEqual(app._ensure_dhan_credentials(db)["client_id"], self.BACKUP["client_id"])
+
+    def test_order_calls_bad_requests_and_offline_errors_do_not_switch_sets(self) -> None:
+        self.save_sets(tokens=True)
+        with app.connect_db(self.db_path) as db:
+            credentials = app._ensure_dhan_credentials(db)
+        for path, error in (
+            ("/super/orders", app.DhanApiError("Dhan POST /super/orders failed with HTTP 401: DH-901")),
+            ("/charts/intraday", app.DhanApiError("Dhan POST /charts/intraday failed with HTTP 400: DH-905: bad input")),
+            ("/charts/intraday", app.DhanOfflineError(app.DHAN_OFFLINE_MESSAGE)),
+        ):
+            with self.subTest(path=path, error=str(error)):
+                client = app.DhanApi(credentials)
+                with patch.object(app, "_request_dhan_json", side_effect=error) as request, \
+                        patch.object(app, "_pace_dhan_data_request"):
+                    with self.assertRaises(app.DhanApiError):
+                        client.post(path, {"securityId": "1"})
+                self.assertEqual(request.call_count, 1)
+                self.assertEqual(client.credential_set, 1)
+        pinned = app.DhanApi(credentials, pinned=True)
+        with patch.object(app, "_request_dhan_json",
+                          side_effect=app.DhanApiError("HTTP 403: DH-902")) as request:
+            with self.assertRaises(app.DhanApiError):
+                pinned.get("/profile")
+        self.assertEqual(request.call_count, 1)
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(app._active_dhan_credential_set(db), 1)
+
+    def test_order_modifies_go_to_the_account_that_placed_the_order(self) -> None:
+        self.save_sets(tokens=True)
+        with app.connect_db(self.db_path) as db:
+            backup_api = app.DhanApi(app._ensure_dhan_credentials(db, credential_set=2))
+        cache: dict[str, object] = {}
+        owner = app._dhan_order_api(self.db_path, backup_api, self.PRIMARY["client_id"], cache)
+        self.assertEqual(owner.client_id, self.PRIMARY["client_id"])
+        self.assertTrue(owner.pinned)
+        self.assertIs(app._dhan_order_api(self.db_path, backup_api, self.BACKUP["client_id"], cache), backup_api)
+        self.assertIs(app._dhan_order_api(self.db_path, backup_api, "", cache), backup_api)
+        missing = app._dhan_order_api(self.db_path, backup_api, "9900000009", cache)
+        with self.assertRaisesRegex(app.DhanApiError, "••••0009.*no longer saved"):
+            missing.put("/super/orders/1", {})
+
+    def test_any_account_can_be_primary_and_leads_failover(self) -> None:
+        self.save_sets()
+        third = {"client_id": "3300000003", "pin": "111111", "totp_secret": "MFRGGZDFMZTWQ2LK"}
+        with app.connect_db(self.db_path) as db:
+            for index in range(3, 8):
+                app.save_dhan_credentials(db, {
+                    **third, "client_id": f"33000000{index:02d}", "credential_set": "new",
+                })
+            self.assertEqual(app._dhan_credential_set_ids(db), [1, 2, 3, 4, 5, 6, 7])
+            self.assertEqual(app._primary_dhan_credential_set(db), 1)
+            app.set_primary_dhan_credential_set(db, {"credential_set": 3})
+            self.assertEqual(app._primary_dhan_credential_set(db), 3)
+            self.assertEqual(app._active_dhan_credential_set(db), 3)
+            self.assertEqual(app._dhan_failover_order(db)[:3], [3, 1, 2])
+            sets = app._dhan_credential_sets_payload(db, datetime.now(app.IST))
+            self.assertEqual([item["credential_set"] for item in sets][:2], [3, 1])
+            self.assertTrue(sets[0]["primary"] and sets[0]["active"])
+            with self.assertRaisesRegex(app.RequestError, "not saved"):
+                app.set_primary_dhan_credential_set(db, {"credential_set": 12})
+            # Removing the primary account hands the role to the oldest remaining account.
+            app._revoke_dhan_credentials(db, 3)
+            self.assertEqual(app._primary_dhan_credential_set(db), 1)
+
+        def generate(credentials: dict[str, str]) -> dict[str, str]:
+            if credentials["client_id"] == "3300000004":
+                return {**credentials, "access_token": "four", "access_token_expiry": self.valid}
+            raise app.DhanApiError("DH-901: Invalid PIN")
+
+        with app.connect_db(self.db_path) as db:
+            app.set_primary_dhan_credential_set(db, {"credential_set": 2})
+            with patch.object(app, "_generate_dhan_token_with_totp", side_effect=generate):
+                credentials = app._ensure_dhan_credentials(db)
+            self.assertEqual(credentials["client_id"], "3300000004")
+            self.assertEqual(app._active_dhan_credential_set(db), 4)
+            self.assertEqual(app._primary_dhan_credential_set(db), 2)
+
+    def test_each_account_has_its_own_connection_test(self) -> None:
+        self.save_sets(tokens=True)
+        profile = {"dhanClientId": self.BACKUP["client_id"], "dataPlan": "Active",
+                   "dhanClientName": "Backup Holder", "dataValidity": "2027-01-01"}
+        with patch.object(app, "_request_dhan_json", return_value=profile) as request:
+            result = app.check_dhan_credential_set(2)
+        self.assertTrue(result["ok"])
+        self.assertIn("data valid to 2027-01-01", result["message"])
+        self.assertEqual(request.call_args.kwargs["headers"]["client-id"], self.BACKUP["client_id"])
+        with patch.object(app, "_request_dhan_json",
+                          side_effect=app.DhanApiError("HTTP 401: DH-901: invalid token")):
+            failed = app.check_dhan_credential_set(1)
+        self.assertFalse(failed["ok"])
+        self.assertIn("DH-901", failed["message"])
+        with app.connect_db(self.db_path) as db:
+            # A connection test never moves Dhan calls to another account.
+            self.assertEqual(app._active_dhan_credential_set(db), 1)
+            sets = {item["credential_set"]: item for item in
+                    app._dhan_credential_sets_payload(db, datetime.now(app.IST))}
+        self.assertTrue(sets[2]["last_test"]["ok"])
+        self.assertFalse(sets[1]["last_test"]["ok"])
+        with self.assertRaisesRegex(app.RequestError, "not saved"):
+            app.check_dhan_credential_set(9)
+
+    def test_renaming_an_account_keeps_its_secrets_and_token(self) -> None:
+        self.save_sets(tokens=True)
+        with app.connect_db(self.db_path) as db:
+            app.save_dhan_credentials(db, {
+                "credential_set": 2, "client_id": "", "nickname": "Family",
+            })
+            saved = app._load_dhan_credentials(db, 2)
+            sets = app._dhan_credential_sets_payload(db, datetime.now(app.IST))
+        self.assertEqual(saved["nickname"], "Family")
+        self.assertEqual(saved["pin"], self.BACKUP["pin"])
+        self.assertEqual(saved["access_token"], "backup-token")
+        self.assertEqual(sets[1]["nickname"], "Family")
+
+    def test_use_remove_and_revoke_credential_sets(self) -> None:
+        self.save_sets()
+        with app.connect_db(self.db_path) as db:
+            app.use_dhan_credential_set(db, {"credential_set": 2})
+            self.assertEqual(app._active_dhan_credential_set(db), 2)
+            self.assertEqual(app._load_dhan_credentials(db)["client_id"], self.BACKUP["client_id"])
+            with self.assertRaisesRegex(app.RequestError, "not saved"):
+                app.use_dhan_credential_set(db, {"credential_set": 4})
+            # Re-saving the primary set means it was fixed, so calls return to it.
+            app.save_dhan_credentials(db, {"client_id": self.PRIMARY["client_id"]})
+            self.assertEqual(app._active_dhan_credential_set(db), 1)
+            app._revoke_dhan_credentials(db, 2)
+            self.assertEqual(app._dhan_credential_set_ids(db), [1])
+            app.save_dhan_credentials(db, {**self.BACKUP, "credential_set": "new"})
+            app._revoke_dhan_credentials(db)
+            self.assertEqual(app._dhan_credential_set_ids(db), [])
+            self.assertIsNone(app._load_dhan_credentials(db))
+            self.assertIsNone(app._ensure_dhan_credentials(db))
 
 
 class PrintStylesheetTests(unittest.TestCase):
