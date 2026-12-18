@@ -1,4 +1,9 @@
 function doPost(event) {
+  if (!event || !event.postData) {
+    // Pressing Run on doPost in the Apps Script editor sends no request.
+    console.log("doPost runs only when the app calls the Web App URL. Deploy a new version, then use Activate in the app.");
+    return response({ active: false, message: "No request received. Use Activate in the app." });
+  }
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
@@ -38,17 +43,8 @@ function doPost(event) {
         message: "Add the Name, Email, License, StartDate, EndDate, Status, and MachineID headers.",
       });
     }
-    let lastCheckColumn = headers.indexOf("lastcheck");
-    if (lastCheckColumn < 0) {
-      lastCheckColumn = headers.length;
-      sheet.getRange(1, lastCheckColumn + 1).setValue("LastCheck");
-      headers.push("lastcheck");
-    }
-    let currentVersionColumn = headers.indexOf("currentversion");
-    if (currentVersionColumn < 0) {
-      currentVersionColumn = headers.length;
-      sheet.getRange(1, currentVersionColumn + 1).setValue("currentVersion");
-    }
+    const lastCheckColumn = ensureColumn(sheet, headers, "LastCheck");
+    const currentVersionColumn = ensureColumn(sheet, headers, "currentVersion");
 
     const matches = values.slice(1).map((row, index) => ({ row, index })).filter(({ row }) =>
       String(row[columns.email]).trim().toLowerCase() === email
@@ -103,6 +99,9 @@ function doPost(event) {
     // App updates: only for an active license on its own machine. The GitHub token never
     // leaves this script (Project Settings > Script properties: GITHUB_TOKEN, RELEASES_REPO).
     if (request.action === "update_check" || request.action === "update_download") {
+      // The sheet work is done. GitHub can take many seconds to answer, and holding the
+      // lock through that made every other license check fail with "Lock timeout".
+      lock.releaseLock();
       try {
         return request.action === "update_check"
           ? response({ active: true, message: "License active.", update: latestRelease() })
@@ -121,10 +120,29 @@ function doPost(event) {
       endDate: endDate,
     });
   } catch (error) {
-    return response({ active: false, message: "License verification failed." });
+    // The reason shows in the app and in Apps Script > Executions, so a broken sheet or
+    // deployment can be fixed without guessing. Error texts never contain the license key.
+    const reason = String((error && error.message) || error || "unknown error").slice(0, 160);
+    console.error(`License check failed: ${reason}`);
+    return response({ active: false, message: `License verification failed: ${reason}` });
   } finally {
     if (lock.hasLock()) lock.releaseLock();
   }
+}
+
+// Finds a header (case-insensitive) or adds it after the last header. A sheet trimmed to
+// exactly its used columns has no room for a new one, so widen it first; writing outside
+// the sheet's grid throws "The coordinates of the range are outside the dimensions".
+function ensureColumn(sheet, headers, title) {
+  const existing = headers.indexOf(title.toLowerCase());
+  if (existing >= 0) return existing;
+  const column = headers.length;
+  if (typeof sheet.getMaxColumns === "function" && sheet.getMaxColumns() < column + 1) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), column + 1 - sheet.getMaxColumns());
+  }
+  sheet.getRange(1, column + 1).setValue(title);
+  headers.push(title.toLowerCase());
+  return column;
 }
 
 function dateValue(value, timezone, locale) {
