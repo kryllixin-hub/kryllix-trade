@@ -1372,15 +1372,22 @@ def evaluate_session(
             and (scenario is None or scenario["status"] in ("pending", "failed"))
         )
         if gap_waiting:
+            # Entries wait for the gap check, but the contract's candles so far still draw the chart.
+            waiting_candles: list[dict[str, Any]] = []
+            try:
+                waiting_candles = _day_candles(path, api, record["security_id"], day, current)
+            except core.DhanApiError as exc:
+                warnings.append(f"{record['label']}: {exc}")
             trades.append({
                 **{k: v for k, v in record.items() if k not in ("prior_lows", "tsl_pct", "gap_pct")},
-                "lot_size": lot_sizes.get(record["security_id"], 0), "candles_count": 0,
+                "lot_size": lot_sizes.get(record["security_id"], 0), "candles_count": len(waiting_candles),
                 "status": "waiting", "entries": [], "entry_count": 0, "entry_price": None,
-                "entry_time": None, "exit_price": None, "exit_time": None, "last_price": None,
+                "entry_time": None, "exit_price": None, "exit_time": None,
+                "last_price": waiting_candles[-1]["close"] if waiting_candles else None,
                 "pnl_points": 0.0, "pnl": 0.0, "stop_adjustments": [], "market_exit": False,
                 "exit_reason": "Waiting for the 09:15-09:30 gap check.", "planned_stop": record["stop"],
             })
-            candles_by_side[record["option_type"]] = []
+            candles_by_side[record["option_type"]] = waiting_candles
             continue
         trade, candles = _evaluate_record(
             path, api, record, lot_sizes.get(record["security_id"], 0), entry_start, current, warnings

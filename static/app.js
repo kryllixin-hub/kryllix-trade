@@ -1613,7 +1613,9 @@ function renderHoldings(data) {
   state.holdings = data;
   const live = data.market_open && data.chart_date === data.today;
   document.querySelector("#holdings-state").className = `live-state ${live ? "running" : ""}`;
-  setText("#holdings-status", live ? `Live · ${clockTime(data.generated_at)} IST` : "Market closed");
+  const waitingForToday = data.market_open && data.chart_date !== data.today;
+  setText("#holdings-status", live ? `Live · ${clockTime(data.generated_at)} IST`
+    : waitingForToday ? `Today's setups from ${data.entry_start_time || "09:30"} IST` : "Market closed");
   const warning = document.querySelector("#holdings-warning");
   const warnings = [...(data.warnings || []), ...(state.holdingsSelected?.data?.warnings || [])];
   warning.hidden = !warnings.length;
@@ -3183,11 +3185,17 @@ window.setInterval(() => {
 window.setInterval(updateTopChips, 15000);
 window.setInterval(refreshNseLiveQuote, 30000);
 window.setInterval(() => {
-  if (state.holdings?.market_open && !document.hidden
+  if (holdingsShouldPoll(state.holdings) && !document.hidden
     && document.querySelector("#view-holdings").classList.contains("active")) {
     refreshHoldings(true);
   }
 }, 30000);
+// A screen opened before 09:15 keeps polling until the close, or it never moves to today's session.
+function holdingsShouldPoll(data) {
+  if (!data) return false;
+  const stamp = data.generated_at || "";
+  return Boolean(data.market_open || (stamp.slice(0, 10) === data.today && stamp.slice(11, 16) < "15:30"));
+}
 document.querySelector("#holdings-refresh").addEventListener("click", () => refreshHoldings());
 document.querySelector("#holdings-filters").addEventListener("click", (event) => {
   const button = event.target.closest("[data-holdings-filter]");

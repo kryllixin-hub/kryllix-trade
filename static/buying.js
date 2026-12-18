@@ -977,7 +977,9 @@ function renderBuyLegChart(side, data) {
     buyChart(`buyHoldings${side}`).setTrade(data.candles?.[side] || [], trade, {
       key: `buy-holdings|${data.session_date}|${side}`,
       title: trade.label,
-      emptyMessage: "No 1-minute candles are available for this contract yet.",
+      emptyMessage: data.session_date === data.today && (data.generated_at || "").slice(11, 16) < "09:15"
+        ? "The market opens at 09:15 IST. The chart fills in from the first 1-minute candle."
+        : "No 1-minute candles are available for this contract yet.",
     });
   }
 }
@@ -1627,6 +1629,11 @@ document.querySelector("#bz-start-form").addEventListener("submit", (event) => b
 window.setInterval(() => {
   if (document.hidden || !state.license?.active || !isBuyingView()) return;
   const view = document.querySelector(".view.active")?.id;
-  if (view === "view-buy-holdings" && buy.holdings?.market_open) refreshBuyingHoldings(true);
-  if (view === "view-buy-backtest" && buy.liveTab && buy.live?.market_open) refreshBuyLive().catch(quietError);
+  if (view === "view-buy-holdings" && buyShouldPoll(buy.live, buy.holdings?.market_open)) refreshBuyingHoldings(true);
+  if (view === "view-buy-backtest" && buy.liveTab && buyShouldPoll(buy.live, buy.live?.market_open)) refreshBuyLive().catch(quietError);
 }, 30000);
+
+// A screen opened before 09:15 must keep polling, or today's chart stays empty after the open.
+function buyShouldPoll(live, marketOpen) {
+  return Boolean(marketOpen || (live?.session_date && live.session_date === live.today && !live.session_over));
+}

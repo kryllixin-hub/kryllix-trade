@@ -5979,6 +5979,28 @@ class BuyingStrategyTests(unittest.TestCase):
         self.assertEqual((holdings["stop"], holdings["planned_stop"]), (93.63, 93.63))
         self.assertIn("holdings_recalculated", events)
 
+    def test_holdings_chart_shows_candles_while_the_gap_check_is_pending(self) -> None:
+        self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))
+        with patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}):
+            buying.save_session(self.db_path, "2026-12-10")
+        day = date(2026, 12, 10)
+        candles = {"111": _buy_candles(day, [(200, 201, 199, 200.5)] * 8),
+                   "222": _buy_candles(day, [(170, 171, 169, 170.5)] * 8)}
+        before_gap = datetime(2026, 12, 10, 9, 23, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value=None),
+            patch.object(app, "_calendar_status", return_value={"is_trading_day": True}),
+            patch.object(buying, "_now", return_value=before_gap),
+            patch.object(buying, "_lot_sizes", return_value={"111": 75, "222": 75}),
+            patch.object(buying, "_day_candles", side_effect=lambda path, api, sid, *_: candles[sid]),
+            patch.object(buying.time, "sleep"),
+        ):
+            data = buying.live_payload(self.db_path, day)
+        self.assertEqual({leg["status"] for leg in data["legs"]}, {"waiting"})
+        self.assertEqual({side: len(rows) for side, rows in data["candles"].items()}, {"CALL": 8, "PUT": 8})
+        self.assertEqual({leg["option_type"]: leg["last_price"] for leg in data["legs"]}, {"CALL": 200.5, "PUT": 170.5})
+        self.assertEqual(data["pnl_series"][-1]["pnl"], 0.0)
+
     def test_calculation_rules_are_fixed_and_only_the_times_are_editable(self) -> None:
         with app.connect_db(self.db_path) as db:
             saved = buying.update_settings(db, {"entry_start_time": "09:45", "gap_regeneration_time": "09:40"})
