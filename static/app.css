@@ -284,6 +284,8 @@ h1, h2, h3, p { margin-top: 0; }
 .text-button { padding: 4px 0; border: 0; color: var(--accent-text); background: transparent; font-size: 13px; font-weight: 600; }
 .text-button:hover { text-decoration: underline; }
 .setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.silver-setup-grid { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.silver-setup-grid .setup-stats + .setup-stats { margin-top: 12px; }
 .setup-card { min-height: 215px; padding: 18px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
 .setup-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .setup-name { display: flex; align-items: center; gap: 10px; }
@@ -970,7 +972,9 @@ td { padding: 7px 10px; }
   .app-shell { padding-top: 0; }
   .main-area { margin: 0; padding: 0; }
   .view { display: none !important; padding: 0; }
-  #view-overview.view.active, #view-buy-overview.view.active { display: block !important; }
+  #view-overview.view.active, #view-buy-overview.view.active, #view-silver-overview.view.active { display: block !important; }
+  .setup-card, .sv-side { break-inside: avoid; }
+  #view-silver-overview .heading-actions { display: none !important; }
   .page-heading { margin-bottom: 15px; }
   .setup-card, .metric-card, .expiry-panel, .gap-reference-panel { break-inside: avoid; }
   .section-heading { break-after: avoid; }
@@ -988,3 +992,74 @@ td { padding: 7px 10px; }
 .update-notes { margin: 12px 0 0; padding: 10px 12px; max-height: 220px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); white-space: pre-wrap; font-size: 13px; color: var(--text-2); }
 @media (max-width: 640px) { .update-banner { flex-wrap: wrap; } .update-banner-actions { width: 100%; justify-content: flex-end; } }
 @media (max-width: 640px) { .dhan-account-form.form-grid { grid-template-columns: minmax(0, 1fr); } .dhan-account-actions { width: 100%; } .dhan-list-actions .primary-button { width: 100%; } }
+
+/* ───────── Spacing fixes (all screens) ───────── */
+/* Forms: a second label under a control row, help text before switches */
+.cutoff-form .cutoff-controls + label { margin-top: 12px; }
+.cutoff-form .form-help + .switch-row,
+.cutoff-form .form-help + .chip-group { margin-top: 14px; }
+.cutoff-form .switch-row:last-of-type { margin-bottom: 14px; }
+/* Summary grids followed by a rule list */
+.settings-summary + .rule-list, .settings-summary + .form-help { margin-top: 14px; }
+/* Docs panels whose headings are bare h2 elements */
+.docs-panel > h2 { margin-bottom: 10px; }
+.docs-panel > * + h2 { margin-top: 22px; }
+.docs-panel > h2 + .rule-list, .docs-panel > p + .rule-list { margin-top: 0; }
+.docs-panel > p:last-child, .docs-panel > .rule-list:last-child { margin-bottom: 0; }
+/* Dashboard: section label to its glossary line */
+.section-label + .setup-glossary { margin-top: 0; }
+/* Silver setup cards: three columns so MSL and TSL each get their own cell */
+.setup-stats.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.setup-stats strong { overflow-wrap: anywhere; }
+/* Settings tabs: keep all eleven on one row at desktop widths */
+.settings-tabs button { padding: 0 10px; gap: 6px; }
+/* A history table that follows a settings form gets a divider, like the buying page */
+.cutoff-form + .panel-heading { margin-top: 6px; padding-top: 16px; border-top: 1px solid var(--border); }
+/* Stacked panels inside a content grid: one gap, not grid gap plus panel margin */
+.content-grid { gap: 12px; margin-bottom: 12px; }
+.content-grid > .panel { margin-bottom: 0; }
+/* Silver pages: same vertical rhythm as the option pages (filter bar, KPI cards, warnings) */
+[id^="view-silver-"] > .run-bar,
+[id^="view-silver-"] > .kpi-strip,
+[id^="view-silver-"] > .chart-warning,
+[id^="view-silver-"] > .run-note,
+[id^="view-silver-"] > .terminal-chart { margin-bottom: 14px; }
+[id^="view-silver-"] .run-bar .run-note { margin: 10px 0 0; }
+/* Silver chart: setup picker gets room above the chart toolbar */
+.terminal-chart > .chip-group { display: flex; margin-bottom: 12px; }
+/* Chart legend sits clear of the toolbar line */
+.tc-legend { top: 12px; left: 12px; }
+/* Silver: lots per order (Strategy rules) */
+.sv-lots-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.sv-lots-side { margin: 0; padding: 12px 14px 14px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.sv-lots-side legend { padding: 0 6px; display: inline-flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; font-weight: 650; }
+.sv-lots-side label { display: grid; gap: 6px; align-content: end; color: var(--text); font-size: 12px; font-weight: 600; }
+.sv-lots-side input { width: 100%; min-height: 32px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); outline: 0; color: var(--text); background: var(--surface); font-size: 13px; }
+.sv-lots-side input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+.sv-lots-check { grid-column: 1 / -1; color: var(--text-2); font-size: 12px; }
+.sv-lots-check.bad { color: var(--danger); }
+.sv-lots-form .form-help + .cutoff-controls { margin-top: 12px; }
+td small.muted { color: var(--text-3); font-size: 11px; }
+@media (max-width: 1100px) { .sv-lots-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 640px) { .sv-lots-side { grid-template-columns: minmax(0, 1fr); } }
+.sv-lots-instrument + .sv-lots-instrument { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.sv-lots-instrument h3 { margin: 0 0 10px; color: var(--text); font-size: 13px; font-weight: 650; }
+.sv-lots-instrument h3 span { color: var(--text-2); font-size: 12px; font-weight: 400; }
+.sv-lots-instrument + .form-help { margin-top: 14px; }
+#view-silver-holdings td:has(> .side-badge) { white-space: nowrap; }
+/* Silver setup cards: BUY and SELL blocks told apart by colour. */
+.sv-side { margin-top: 12px; padding: 10px 12px 10px; border: 1px solid var(--border); border-left: 4px solid var(--success); border-radius: 8px; background: color-mix(in srgb, var(--success-bg) 45%, transparent); }
+.sv-side.sell { border-left-color: var(--danger); background: color-mix(in srgb, var(--danger-bg) 45%, transparent); }
+.sv-side-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 2px; }
+.sv-side-head small { color: var(--text-2); font-size: 11px; }
+.sv-side-tag { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--success); background: var(--success-bg); }
+.sv-side.sell .sv-side-tag { color: var(--danger); background: var(--danger-bg); }
+.sv-side .setup-stats { margin-top: 0; padding-top: 6px; border-top: 0; }
+/* Silver BUY / SELL colours: green BUY, red SELL (badges, side text, chart chips). */
+.side-badge.buy { color: var(--success); background: var(--success-bg); }
+.side-badge.sell { color: var(--danger); background: var(--danger-bg); }
+.sv-side-text { font-weight: 650; }
+.sv-side-text.buy { color: var(--success); }
+.sv-side-text.sell { color: var(--danger); }
+.sv-lots-side legend { display: flex; align-items: center; gap: 6px; }
+[id^="view-silver-"] td > .side-badge { display: inline-grid; width: 26px; height: 26px; margin-right: 4px; vertical-align: middle; }

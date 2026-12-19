@@ -72,6 +72,24 @@ const STRATEGIES = [
       ["buy-docs", "Docs", "info"],
     ],
   },
+  {
+    id: "silver-mcx-three-day-breakout",
+    name: "Silver MCX 3-Day Breakout",
+    icon: "Ag",
+    tagline: "MCX commodity futures",
+    description: "Trades SILVER, SILVERM and SILVERMIC futures on a breakout beyond the contract's last-three-session high or low, with the contract rolled 6 trading days before expiry.",
+    views: [
+      ["silver-sessions", "Session history", "history"],
+      ["silver-overview", "Overview", "layers"],
+      ["silver-holdings", "Market & Holdings", "chart"],
+      ["silver-market", "Market Data", "database"],
+      ["silver-contracts", "Contracts & expiry", "grid"],
+      ["silver-backtest", "Backtest / Live Test", "flask"],
+      ["silver-report", "Market Report", "trend-up"],
+      ["silver-rules", "Strategy rules", "sliders"],
+      ["silver-docs", "Docs", "info"],
+    ],
+  },
 ];
 
 function icon(name, extra = "") {
@@ -298,7 +316,11 @@ function strategyForView(view) {
 }
 
 // Settings → Strategies switches; a switched-off strategy is hidden everywhere.
-const STRATEGY_SWITCHES = { "nifty-two-day-premium": "sell_enabled", "nifty-two-day-premium-buying": "buy_enabled" };
+const STRATEGY_SWITCHES = {
+  "nifty-two-day-premium": "sell_enabled",
+  "nifty-two-day-premium-buying": "buy_enabled",
+  "silver-mcx-three-day-breakout": "silver_enabled",
+};
 
 function strategyEnabled(strategy) {
   return state.integrationSettings?.[STRATEGY_SWITCHES[strategy.id]] !== false;
@@ -313,6 +335,7 @@ function applyStrategySwitches() {
   renderNavigation();
   document.querySelector("#strategy-sell-toggle").checked = state.integrationSettings?.sell_enabled !== false;
   document.querySelector("#strategy-buy-toggle").checked = state.integrationSettings?.buy_enabled !== false;
+  document.querySelector("#strategy-silver-toggle").checked = state.integrationSettings?.silver_enabled !== false;
   if (!current) return;
   const owner = strategyForView(current);
   if (owner && !strategyEnabled(owner)) {
@@ -349,7 +372,8 @@ function viewTitle(view) {
   if (view === "settings") return "Settings & data";
   const strategy = strategyForView(view);
   const label = strategy?.views.find(([id]) => id === view)?.[1] || "";
-  const sessionDate = document.querySelector("#session-date")?.value;
+  // Silver MCX keeps its own session date, because MCX has its own trading calendar.
+  const sessionDate = isSilverView(view) ? sv.date : document.querySelector("#session-date")?.value;
   return strategy
     ? `${strategy.name} › ${label}${sessionDate ? ` › ${dateLabel(sessionDate)}` : ""}`
     : "Dashboard";
@@ -388,6 +412,10 @@ function showView(view) {
   navigate(view);
   if (isBuyingView(view)) {
     buyingShowView(view);
+    return;
+  }
+  if (isSilverView(view)) {
+    silverShowView(view);
     return;
   }
   if (view === "dashboard") {
@@ -877,6 +905,7 @@ async function refreshHome() {
   state.home = await request(`/api/dashboard?date=${encodeURIComponent(date)}`);
   state.liveTest = await request("/api/live-test").catch(() => state.liveTest);
   await refreshBuyingHome();
+  await refreshSilverHome();
   renderHome();
 }
 
@@ -2003,6 +2032,7 @@ async function initializeApp() {
       state.home = state.dashboard;
       state.liveTest = await request("/api/live-test").catch(() => null);
       await refreshBuyingHome();
+      await refreshSilverHome();
       renderHome();
       // The tray menu opens pages with a #view link.
       const linked = window.location.hash.slice(1);
@@ -2189,7 +2219,8 @@ function renderHome() {
     "#dashboard-strategies",
     enabledStrategies().map((strategy) => strategy.id === BUYING_ID
       ? buyingCardMarkup(strategy, state.buyingHome, status)
-      : strategyCardMarkup(strategy, state.home, status)).join(""),
+      : strategy.id === SILVER_ID ? silverCardMarkup(strategy, state.silverHome)
+        : strategyCardMarkup(strategy, state.home, status)).join(""),
   );
 }
 
@@ -2569,9 +2600,10 @@ document.querySelectorAll("[data-strategy-switch]").forEach((toggle) => toggle.a
     applyStrategySwitches();
     if (state.license?.active) {
       if (key === "buy_enabled" && toggle.checked) await refreshBuyingHome();
+      if (key === "silver_enabled" && toggle.checked) await refreshSilverHome();
       renderHome();
     }
-    const name = key === "sell_enabled" ? "SELL" : "BUY";
+    const name = { sell_enabled: "SELL", buy_enabled: "BUY", silver_enabled: "Silver MCX" }[key];
     notify(toggle.checked ? `${name} strategy turned on.` : `${name} strategy turned off. It creates no sessions and makes no Dhan calls.`);
   } catch (error) {
     toggle.checked = !toggle.checked;
@@ -2825,7 +2857,8 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") toggleSessionCalendar(false);
 });
 document.querySelector("#refresh-button").addEventListener("click", () =>
-  (isBuyingView() ? refreshBuyingDashboard() : refreshDashboard()).catch((error) => notify(error.message, "error")));
+  (isSilverView() ? refreshSilverDashboard() : isBuyingView() ? refreshBuyingDashboard() : refreshDashboard())
+    .catch((error) => notify(error.message, "error")));
 document.querySelector("#export-pdf").addEventListener("click", () => window.print());
 document.querySelector("#session-history").addEventListener("click", async (event) => {
   const deleteButton = event.target.closest("[data-session-delete]");

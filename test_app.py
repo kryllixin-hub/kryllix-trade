@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, call, patch
 
 import app
 import buying
+import silver
 
 class StrategyTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -6014,6 +6015,437 @@ class BuyingStrategyTests(unittest.TestCase):
             self.assertEqual(app._read_strategy_settings(db)["entry_start_time"], "09:30")
 
 
+class SilverMcxStrategyTests(unittest.TestCase):
+    """Silver MCX 3-Day Breakout, using the worked example in req/Silver MCX.xlsx."""
+
+    MASTER = (
+        "SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_SMST_SECURITY_ID,SEM_INSTRUMENT_NAME,SEM_EXPIRY_CODE,SEM_TRADING_SYMBOL,"
+        "SEM_LOT_UNITS,SEM_CUSTOM_SYMBOL,SEM_EXPIRY_DATE,SEM_STRIKE_PRICE,SEM_OPTION_TYPE,SEM_TICK_SIZE,"
+        "SEM_EXPIRY_FLAG,SEM_EXCH_INSTRUMENT_TYPE,SEM_SERIES,SM_SYMBOL_NAME\n"
+        "MCX,M,564619,FUTCOM,0,SILVER-05Mar2027-FUT,1.0,SILVER MAR FUT,2027-03-05 23:30:00,0,XX,100,M,FUTCOM,2,SILVER\n"
+        "MCX,M,572772,FUTCOM,0,SILVER-05May2027-FUT,1.0,SILVER MAY FUT,2027-05-05 23:30:00,0,XX,100,M,FUTCOM,2,SILVER\n"
+        "MCX,M,564620,FUTCOM,0,SILVERM-26Feb2027-FUT,1.0,SILVERM FEB FUT,2027-02-26 23:30:00,0,XX,100,M,FUTCOM,2,SILVERM\n"
+        "MCX,M,572773,FUTCOM,0,SILVERM-30Apr2027-FUT,1.0,SILVERM APR FUT,2027-04-30 23:30:00,0,XX,100,M,FUTCOM,2,SILVERM\n"
+        "MCX,M,574843,FUTCOM,0,SILVERMIC-26Feb2027-FUT,1.0,SILVERMIC FEB FUT,2027-02-26 23:30:00,0,XX,100,M,FUTCOM,2,SILVERMIC\n"
+        "MCX,M,581709,FUTCOM,0,SILVERMIC-30Apr2027-FUT,1.0,SILVERMIC APR FUT,2027-04-30 23:30:00,0,XX,100,M,FUTCOM,2,SILVERMIC\n"
+        "MCX,M,578641,FUTCOM,0,SILVER100-31Dec2026-FUT,1.0,SILVER100 DEC FUT,2026-12-31 23:30:00,0,XX,100,M,FUTCOM,2,SILVER100\n"
+        "MCX,M,999999,OPTFUT,0,SILVER-05Mar2027-150000-CE,1.0,SILVER MAR 150000 CALL,2027-03-05 23:30:00,150000,CE,100,M,OPTFUT,2,SILVER\n"
+        "NSE,D,35001,OPTIDX,0,NIFTY-Dec2026-26000-CE,75,NIFTY 26000 CALL,2026-12-29 14:30:00,26000,CE,5,W,OPTIDX,X,NIFTY\n"
+    )
+    # Workbook rows 11-13: the last three sessions' highs and lows per instrument.
+    WORKBOOK = {
+        "564619": ([153021, 152900, 150828], [148000, 149209, 146979]),
+        "564620": ([154551, 154186, 152800], [149594, 150606, 148555]),
+        "574843": ([155092, 154211, 153001], [149600, 150600, 148580]),
+    }
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = Path(self.temp_dir.name) / "test.sqlite3"
+        app.initialize_db(self.db_path)
+        app._set_license_state(active=True, message="Test license active.")
+        self.addCleanup(silver.clear_previews, str(self.db_path.expanduser().resolve()))
+
+    def _sync_contracts(self) -> None:
+        with patch.object(silver, "fetch_instrument_master", return_value=self.MASTER):
+            self.assertEqual(silver.sync_contracts(self.db_path)["count"], 6)
+
+    def _bars(self, security_id: str, sessions: list[date]) -> dict[date, dict[str, float]]:
+        highs, lows = self.WORKBOOK.get(security_id, ([1000, 1001, 1002], [900, 901, 902]))
+        return {day: {"high": float(high), "low": float(low)} for day, high, low in zip(sessions, highs, lows)}
+
+    @staticmethod
+    def _candle(moment: datetime, open_: float, high: float, low: float, close: float) -> dict:
+        return {"timestamp": int(moment.timestamp()), "time": moment.isoformat(timespec="seconds"),
+                "open": open_, "high": high, "low": low, "close": close}
+
+    # ── Pure rules ──
+
+    def test_levels_match_the_workbook(self) -> None:
+        levels = silver.compute_levels(153021, 146979)
+        self.assertEqual(levels["BUY"], {"entry": 153204.63, "target": 156268.72, "main_stop": 150140.53,
+                                         "trailing_stop": 146802.63, "stop_loss": 150140.53})
+        self.assertEqual(levels["SELL"], {"entry": 146802.63, "target": 143866.57, "main_stop": 149738.68,
+                                          "trailing_stop": 153204.63, "stop_loss": 149738.68})
+        mini = silver.compute_levels(154551, 148555)
+        self.assertEqual((mini["BUY"]["entry"], mini["BUY"]["stop_loss"]), (154736.46, 151641.73))
+        self.assertEqual((mini["SELL"]["entry"], mini["SELL"]["stop_loss"]), (148376.73, 151344.27))
+        micro = silver.compute_levels(155092, 148580)
+        self.assertEqual((micro["BUY"]["target"], micro["SELL"]["target"]), (158383.67, 145433.67))
+        # A narrow range makes the TSL the tighter stop on both sides.
+        tight = silver.compute_levels(1000, 990)
+        self.assertEqual(tight["BUY"]["stop_loss"], tight["BUY"]["trailing_stop"])
+        self.assertEqual(tight["SELL"]["stop_loss"], tight["SELL"]["trailing_stop"])
+
+    def test_three_day_range_uses_the_last_three_completed_sessions(self) -> None:
+        bars = {date(2026, 12, d): {"high": float(100 + d), "low": float(50 + d)} for d in (14, 15, 16, 17, 18)}
+        window = silver.three_day_range(bars, date(2026, 12, 18))
+        self.assertEqual((window["high"], window["low"]), (117.0, 65.0))
+        self.assertEqual([bar["date"] for bar in window["bars"]], ["2026-12-15", "2026-12-16", "2026-12-17"])
+        self.assertIsNone(silver.three_day_range(bars, date(2026, 12, 16)))
+
+    def test_mcx_hours_follow_us_daylight_saving(self) -> None:
+        self.assertEqual(silver.regular_close(date(2026, 3, 6)), datetime_time(23, 55))
+        self.assertEqual(silver.regular_close(date(2026, 3, 9)), datetime_time(23, 30))   # after 8 Mar 2026
+        self.assertEqual(silver.regular_close(date(2026, 10, 30)), datetime_time(23, 30))
+        self.assertEqual(silver.regular_close(date(2026, 11, 2)), datetime_time(23, 55))  # after 1 Nov 2026
+        hours = silver.market_hours(date(2026, 12, 18), {})
+        self.assertEqual((hours["open"], hours["close"]), (datetime_time(9, 0), datetime_time(23, 55)))
+        self.assertIsNone(silver.market_hours(date(2026, 12, 19), {}))  # Saturday
+
+    def test_holidays_come_from_the_shared_settings_list(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            app.upsert_holiday(db, {"date": "2026-01-26", "description": "Republic Day"})
+            holidays = silver.holiday_map(db)
+        self.assertEqual(holidays[date(2026, 1, 26)]["description"], "Republic Day")
+        self.assertIsNone(silver.market_hours(date(2026, 1, 26), holidays))
+        self.assertEqual(silver.closed_reason(date(2026, 1, 26), holidays), "Holiday (Republic Day)")
+        self.assertEqual(silver.next_trading_day(date(2026, 1, 23), holidays), date(2026, 1, 27))
+        self.assertIsNone(silver.route("GET", "/api/silver/holidays", {}, {}))  # no separate MCX calendar
+
+    def test_active_session_date_rolls_after_the_mcx_close(self) -> None:
+        friday = date(2026, 12, 18)
+        self.assertEqual(silver.active_session_date(datetime(2026, 12, 18, 6, 0, tzinfo=app.IST), {}), friday)
+        self.assertEqual(silver.active_session_date(datetime(2026, 12, 18, 23, 54, tzinfo=app.IST), {}), friday)
+        self.assertEqual(silver.active_session_date(datetime(2026, 12, 18, 23, 56, tzinfo=app.IST), {}), date(2026, 12, 21))
+        christmas = {date(2026, 12, 25): {"status": "closed", "description": "Christmas"}}
+        self.assertEqual(silver.active_session_date(datetime(2026, 12, 24, 23, 58, tzinfo=app.IST), christmas), date(2026, 12, 28))
+
+    def test_expiry_rule_and_instrument_master(self) -> None:
+        self.assertEqual(silver.nominal_expiry("SILVER", 2027, 3, {}), date(2027, 3, 5))
+        self.assertEqual(silver.nominal_expiry("SILVER", 2027, 9, {}), date(2027, 9, 3))      # 5th is a Sunday
+        self.assertEqual(silver.nominal_expiry("SILVER", 2026, 12, {}), date(2026, 12, 4))    # 5th is a Saturday
+        self.assertEqual(silver.nominal_expiry("SILVERM", 2027, 2, {}), date(2027, 2, 26))    # month end on Sunday
+        self.assertEqual(silver.nominal_expiry("SILVERMIC", 2027, 4, {date(2027, 4, 30): {"status": "closed"}}),
+                         date(2027, 4, 29))
+        self.assertEqual([item["label"] for item in silver.nominal_contracts("SILVER", date(2026, 12, 19), {}, 2)],
+                         ["SILVER MAR FUT", "SILVER MAY FUT"])
+        rows = silver.parse_instrument_master(self.MASTER)
+        self.assertEqual(len(rows), 6)  # options, SILVER100 and NSE rows are ignored
+        self.assertEqual(rows[0], {"symbol": "SILVER", "security_id": "564619", "expiry": "2027-03-05",
+                                   "label": "SILVER MAR FUT", "trading_symbol": "SILVER-05Mar2027-FUT"})
+
+    def test_contract_rolls_with_six_or_fewer_trading_days_left(self) -> None:
+        self._sync_contracts()
+        with app.connect_db(self.db_path) as db:
+            known = silver.known_contracts(db, "SILVERM")
+        listed = silver.contract_list(known, "SILVERM", date(2027, 2, 17), {})
+        self.assertEqual([item["source"] for item in listed], ["dhan", "dhan"])
+        keep = silver.choose_contract(listed, date(2027, 2, 17), {})
+        self.assertEqual((keep["chosen"]["label"], keep["trading_days_left"], keep["rolled"]), ("SILVERM FEB FUT", 7, False))
+        roll = silver.choose_contract(listed, date(2027, 2, 18), {})
+        self.assertEqual((roll["chosen"]["label"], roll["trading_days_left"], roll["rolled"]), ("SILVERM APR FUT", 6, True))
+        holiday = {date(2027, 2, 22): {"status": "closed"}}
+        self.assertTrue(silver.choose_contract(listed, date(2027, 2, 17), holiday)["rolled"])  # holiday counts
+        # A month Dhan does not list (expired before the app saw it) is filled in by the rule.
+        older = silver.contract_list(known, "SILVERM", date(2026, 11, 2), {})
+        self.assertEqual((older[0]["label"], older[0]["source"], older[0]["security_id"]), ("SILVERM NOV FUT", "rule", None))
+
+    def test_simulation_fills_on_a_cross_and_exits_at_target_stop_or_close(self) -> None:
+        day = datetime(2026, 12, 18, 9, 0, tzinfo=app.IST)
+        levels = silver.compute_levels(1000, 900)
+        buy = levels["BUY"]  # entry 1001.2, target 1021.22, stop max(981.18, 898.92)
+        minute = lambda n: day + timedelta(minutes=n)
+        candles = [
+            self._candle(minute(0), 995, 1005, 994, 1000),   # crosses before 09:01: ignored
+            self._candle(minute(1), 1000, 1003, 999, 1002),  # crosses at 09:01: filled
+            self._candle(minute(2), 1002, 1025, 1001, 1020),  # target
+        ]
+        result = silver.simulate_side(candles, "BUY", buy, entry_start=datetime_time(9, 1), lot_size=30, session_over=False)
+        self.assertEqual((result["status"], result["entry_time"][11:16], result["exit_reason"]), ("closed", "09:01", "Target"))
+        self.assertEqual((result["pnl_points"], result["pnl"]), (20.02, 600.6))
+        gap = [self._candle(minute(1), 1010, 1012, 1005, 1008), self._candle(minute(2), 1008, 1009, 1003, 1004)]
+        waiting = silver.simulate_side(gap, "BUY", buy, entry_start=datetime_time(9, 1), lot_size=30, session_over=False)
+        self.assertEqual(waiting["status"], "waiting")  # opened above the entry: no cross yet
+        self.assertEqual(silver.simulate_side(gap, "BUY", buy, entry_start=datetime_time(9, 1), lot_size=30,
+                                              session_over=True)["status"], "no_entry")
+        both = [self._candle(minute(1), 1000, 1002, 999, 1001), self._candle(minute(2), 1001, 1030, 970, 1000)]
+        stopped = silver.simulate_side(both, "BUY", buy, entry_start=datetime_time(9, 1), lot_size=5, session_over=False)
+        self.assertEqual((stopped["exit_reason"], stopped["exit_price"]), ("Stop loss", buy["stop_loss"]))
+        sell = levels["SELL"]  # entry 898.92
+        drift = [self._candle(minute(1), 905, 906, 898, 899), self._candle(minute(2), 899, 900, 890, 892)]
+        closed = silver.simulate_side(drift, "SELL", sell, entry_start=datetime_time(9, 1), lot_size=1, session_over=True)
+        self.assertEqual((closed["exit_reason"], closed["exit_price"], closed["pnl"]), ("Session close", 892, 6.92))
+        self.assertEqual(silver.simulate_side([], "SELL", sell, entry_start=datetime_time(9, 1), lot_size=1,
+                                              session_over=True)["status"], "missing_data")
+
+    def test_lot_split_target_lots_exit_at_target_and_stop_only_lots_run(self) -> None:
+        day = datetime(2026, 12, 18, 9, 0, tzinfo=app.IST)
+        buy = silver.compute_levels(1000, 900)["BUY"]  # entry 1001.2, target 1021.22, stop 981.18
+        minute = lambda n: day + timedelta(minutes=n)
+        candles = [
+            self._candle(minute(1), 1000, 1003, 999, 1002),   # filled at 1001.2
+            self._candle(minute(2), 1002, 1025, 1001, 1020),  # target: 2 target lots exit
+            self._candle(minute(3), 1020, 1040, 1015, 1035),  # the stop-only lot keeps running
+        ]
+        lots = {"lots": 3, "target_and_stop": 2, "stop_only": 1}
+        running = silver.simulate_side(candles, "BUY", buy, entry_start=datetime_time(9, 1), lot_size=30,
+                                       session_over=False, lots=lots)
+        self.assertEqual(running["status"], "open")  # one lot is still open
+        self.assertEqual((running["lots"], running["stop_only_lots"]), (3, 1))
+        self.assertEqual((running["legs"]["target_and_stop"]["exit_reason"], running["legs"]["stop_only"]["status"]),
+                         ("Target", "open"))
+        expected = round((1021.22 - 1001.2) * 30 * 2 + (1035 - 1001.2) * 30 * 1, 2)
+        self.assertEqual(running["pnl"], expected)
+        closed = silver.simulate_side(candles, "BUY", buy, entry_start=datetime_time(9, 1), lot_size=30,
+                                      session_over=True, lots=lots)
+        self.assertEqual((closed["status"], closed["exit_reason"]), ("closed", "Target"))
+        self.assertEqual(closed["legs"]["stop_only"]["exit_reason"], "Session close")
+        self.assertEqual(closed["pnl_points"], round(expected / 90, 2))
+        # Stop-only lots ignore the target and exit only at the stop loss.
+        reversal = candles[:2] + [self._candle(minute(3), 1020, 1021, 975, 980)]
+        only_stop = silver.simulate_side(reversal, "BUY", buy, entry_start=datetime_time(9, 1), lot_size=5,
+                                         session_over=False, lots={"lots": 2, "target_and_stop": 0, "stop_only": 2})
+        self.assertEqual((only_stop["status"], only_stop["exit_reason"], only_stop["exit_price"]),
+                         ("closed", "Stop loss", buy["stop_loss"]))
+        self.assertEqual(only_stop["pnl"], round((buy["stop_loss"] - 1001.2) * 5 * 2, 2))
+
+    def test_lot_settings_are_validated_and_kept_by_each_generated_session(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            defaults = silver.read_settings(db)["order_lots"]
+            self.assertEqual(set(defaults), {"SILVER", "SILVERM", "SILVERMIC"})
+            self.assertEqual(defaults["SILVERM"]["SELL"], {"lots": 1, "target_and_stop": 1, "stop_only": 0})
+            for bad, message in (
+                ({"SILVER": {"BUY": {"lots": 3, "target_and_stop": 1, "stop_only": 1}}}, "SILVER BUY: .*must equal"),
+                ({"SILVERM": {"SELL": {"lots": 0, "target_and_stop": 0, "stop_only": 0}}}, "SILVERM SELL: order at least 1"),
+                ({"SILVERMIC": {"BUY": {"lots": 2.5, "target_and_stop": 2, "stop_only": 0}}}, "whole numbers"),
+                ({"SILVER": {"BUY": {"lots": 101, "target_and_stop": 101, "stop_only": 0}}}, "whole numbers"),
+                ({"GOLD": {}}, "SILVER, SILVERM and SILVERMIC"),
+                ({"SILVER": {"HOLD": {}}}, "BUY and SELL"),
+            ):
+                with self.assertRaisesRegex(app.RequestError, message):
+                    silver.update_settings(db, {"order_lots": bad})
+            saved = silver.update_settings(db, {"order_lots": {"SILVER": {
+                "BUY": {"lots": 3, "target_and_stop": 2, "stop_only": 1},
+                "SELL": {"lots": 2, "target_and_stop": 2, "stop_only": 0}}}})
+            self.assertEqual(saved["order_lots"]["SILVER"]["BUY"]["stop_only"], 1)
+            saved = silver.update_settings(db, {"order_lots": {"SILVERMIC": {
+                "BUY": {"lots": 5, "target_and_stop": 0, "stop_only": 5}}}})
+            self.assertEqual(saved["order_lots"]["SILVER"]["BUY"]["lots"], 3)  # other instruments are kept
+            self.assertEqual(saved["order_lots"]["SILVERMIC"]["BUY"]["stop_only"], 5)
+            self.assertEqual(saved["order_lots"]["SILVERM"]["BUY"]["lots"], 1)
+            # An older single BUY / SELL plan applies to all three instruments.
+            legacy = silver.parse_order_lots({"BUY": {"lots": 2, "target_and_stop": 1, "stop_only": 1}})
+            self.assertEqual({legacy[symbol]["BUY"]["lots"] for symbol in legacy}, {2})
+        self._sync_contracts()
+        plan = self._generate(datetime(2027, 2, 12, 0, 30, tzinfo=app.IST))
+        self.assertEqual(plan["order_lots"]["SILVER"]["BUY"], {"lots": 3, "target_and_stop": 2, "stop_only": 1})
+        silver.save_session(self.db_path, "2027-02-12")
+        with app.connect_db(self.db_path) as db:  # later changes do not touch the saved session
+            silver.update_settings(db, {"order_lots": {"SILVER": {"BUY": {"lots": 1, "target_and_stop": 1, "stop_only": 0}}}})
+        start = datetime(2027, 2, 12, 9, 0, tzinfo=app.IST)
+        rising = [self._candle(start + timedelta(minutes=n), 153100 + 50 * n, 153150 + 50 * n, 153080 + 50 * n,
+                               153130 + 50 * n) for n in range(0, 30)]
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "token"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(silver, "intraday_candles", side_effect=lambda api, security_id, s, e:
+                         {s: rising} if security_id == "564619" else {}),
+            patch.object(app, "_dispatch_toasts"),
+        ):
+            silver.market_tick(self.db_path, datetime(2027, 2, 12, 23, 58, tzinfo=app.IST))
+        with app.connect_db(self.db_path) as db:
+            entry = silver.report_payload(db, None, None)["entries"][0]
+            csv_text = silver.report_csv(db, None, None)[0].decode("utf-8-sig")
+        self.assertEqual((entry["lots"], entry["stop_only_lots"]), (3, 1))
+        self.assertEqual(set(entry["legs"]), {"target_and_stop", "stop_only"})
+        self.assertEqual(entry["pnl"], round((153130 + 50 * 29 - 153204.63) * 30 * 3, 2))
+        self.assertIn("Target + SL lots,SL-only lots", csv_text)
+
+    def test_old_entry_tables_gain_the_lot_columns(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            db.execute("DROP TABLE silver_entries")
+            db.execute("""CREATE TABLE silver_entries (session_date TEXT NOT NULL, symbol TEXT NOT NULL,
+                side TEXT NOT NULL, contract TEXT NOT NULL, security_id TEXT NOT NULL, expiry TEXT NOT NULL,
+                lot_size INTEGER NOT NULL, entry_level REAL NOT NULL, target REAL NOT NULL, stop REAL NOT NULL,
+                main_stop REAL NOT NULL, trailing_stop REAL NOT NULL, entry_time TEXT NOT NULL,
+                entry_price REAL NOT NULL, outcome TEXT NOT NULL, exit_time TEXT, exit_price REAL, last_price REAL,
+                pnl_points REAL NOT NULL, pnl REAL NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_date, symbol, side))""")
+            silver.initialize(db)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(silver_entries)")}
+        self.assertTrue({"lots", "stop_only_lots", "legs_json"} <= columns)
+
+    # ── Sessions ──
+
+    def _generate(self, now: datetime, session_date: str | None = None) -> dict:
+        sessions = [date(2027, 2, 9), date(2027, 2, 10), date(2027, 2, 11)]
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "token"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_dhan_daily_candles",
+                         side_effect=lambda api, **kw: self._bars(kw["security_id"], sessions)) as daily,
+            patch.object(silver, "intraday_candles", return_value={}),
+        ):
+            plan = silver.generate_session(self.db_path, now, session_date=session_date)
+        self.assertTrue(all(call.kwargs["segment"] == "MCX_COMM" and call.kwargs["instrument"] == "FUTCOM"
+                            for call in daily.call_args_list))
+        return plan
+
+    def test_generate_preview_save_dashboard_and_delete(self) -> None:
+        self._sync_contracts()
+        plan = self._generate(datetime(2027, 2, 12, 0, 30, tzinfo=app.IST))  # Friday, in the 00:00-08:00 window
+        self.assertEqual((plan["session_date"], plan["data_as_of"], plan["status"]), ("2027-02-12", "2027-02-11", "preview"))
+        self.assertEqual(plan["market_hours"], {"open": "09:00", "close": "23:55", "special": False, "note": ""})
+        by_symbol = {item["symbol"]: item for item in plan["instruments"]}
+        silver_row = by_symbol["SILVER"]
+        self.assertEqual((silver_row["contract"]["label"], silver_row["contract"]["expiry"], silver_row["rolled"]),
+                         ("SILVER MAR FUT", "2027-03-05", False))
+        self.assertEqual((silver_row["high_3d"], silver_row["low_3d"]), (153021.0, 146979.0))
+        self.assertEqual(silver_row["levels"]["BUY"]["entry"], 153204.63)
+        self.assertEqual(by_symbol["SILVERM"]["levels"]["SELL"]["entry"], 148376.73)
+        self.assertEqual(by_symbol["SILVERMIC"]["lot_size"], 1)
+        with patch.object(app, "DB_PATH", self.db_path):
+            data = silver.route("GET", "/api/silver/dashboard", {"date": ["2027-02-12"]}, {})["json"]
+            self.assertEqual(data["session_status"], "preview")
+            self.assertFalse(silver.save_session(self.db_path, "2027-02-12")["already_exists"])
+            self.assertTrue(silver.save_session(self.db_path, "2027-02-12")["already_exists"])
+            data = silver.route("GET", "/api/silver/dashboard", {"date": ["2027-02-12"]}, {})["json"]
+            self.assertEqual((data["session_status"], data["session_history"][0]["status"]), ("complete", "complete"))
+            self.assertEqual(silver.delete_session(self.db_path, "2027-02-12"), {"deleted": "2027-02-12"})
+            with self.assertRaisesRegex(app.RequestError, "not saved"):
+                silver.delete_session(self.db_path, "2027-02-12")
+            self.assertIsNone(silver.route("GET", "/api/silver/nope", {}, {}))
+
+    def test_session_needs_the_previous_mcx_session_to_have_closed(self) -> None:
+        self._sync_contracts()
+        with self.assertRaisesRegex(app.RequestError, "closes at 23:55"):
+            self._generate(datetime(2027, 2, 11, 22, 0, tzinfo=app.IST), session_date="2027-02-12")
+        with self.assertRaisesRegex(app.RequestError, "not an MCX trading day"):
+            self._generate(datetime(2027, 2, 12, 1, 0, tzinfo=app.IST), session_date="2027-02-13")
+
+    def test_market_tick_records_entries_and_alerts_for_a_saved_session(self) -> None:
+        self._sync_contracts()
+        self._generate(datetime(2027, 2, 12, 0, 30, tzinfo=app.IST))
+        silver.save_session(self.db_path, "2027-02-12")
+        start = datetime(2027, 2, 12, 9, 0, tzinfo=app.IST)
+        rising = [self._candle(start + timedelta(minutes=n), 153100 + 50 * n, 153150 + 50 * n, 153080 + 50 * n, 153130 + 50 * n)
+                  for n in range(0, 30)]
+        after_close = datetime(2027, 2, 12, 23, 58, tzinfo=app.IST)
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "token"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(silver, "intraday_candles", side_effect=lambda api, security_id, s, e:
+                         {s: rising} if security_id == "564619" else {}),
+            patch.object(app, "_dispatch_toasts") as toasts,
+        ):
+            silver.market_tick(self.db_path, after_close)
+        with app.connect_db(self.db_path) as db:
+            entries = [dict(row) for row in db.execute("SELECT * FROM silver_entries")]
+            alerts = [row["event_key"] for row in db.execute("SELECT event_key FROM alerts ORDER BY event_key")]
+            finalized = db.execute("SELECT finalized FROM silver_sessions").fetchone()["finalized"]
+            report = silver.report_payload(db, None, None)
+            csv_bytes = silver.report_csv(db, None, None)[0]
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual((entry["symbol"], entry["side"], entry["entry_price"], entry["outcome"]),
+                         ("SILVER", "BUY", 153204.63, "session_close"))
+        self.assertEqual(entry["pnl"], round((153130 + 50 * 29 - 153204.63) * 30, 2))
+        self.assertEqual(alerts, ["SILVER|2027-02-12|SILVER|BUY|entry", "SILVER|2027-02-12|SILVER|BUY|exit"])
+        self.assertEqual(finalized, 0)  # SILVERM / SILVERMIC had no candles yet; retried later
+        self.assertEqual(report["summary"]["entries"], 1)
+        self.assertIn(b"SILVER MAR FUT", csv_bytes)
+        toasts.assert_called()
+
+    def test_scheduler_creates_the_session_in_the_window_and_skips_holidays(self) -> None:
+        self._sync_contracts()
+        with app.connect_db(self.db_path) as db:
+            silver._write_setting(db, "holiday_last_sync_at", "2027-02-12T00:00:00+05:30")
+            silver._write_setting(db, "contracts_last_sync_at", "2027-02-12T00:00:00+05:30")
+            silver.update_settings(db, {"auto_save_session": True})
+        sessions = [date(2027, 2, 9), date(2027, 2, 10), date(2027, 2, 11)]
+        with (
+            patch.object(app, "DB_PATH", self.db_path),
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "token"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(app, "_dhan_daily_candles", side_effect=lambda api, **kw: self._bars(kw["security_id"], sessions)),
+            patch.object(silver, "intraday_candles", return_value={}),
+        ):
+            silver.scheduler_tick(self.db_path, datetime(2027, 2, 13, 1, 0, tzinfo=app.IST))  # Saturday
+            with app.connect_db(self.db_path) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM silver_sessions").fetchone())
+            silver.scheduler_tick(self.db_path, datetime(2027, 2, 12, 0, 5, tzinfo=app.IST))
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual([row[0] for row in db.execute("SELECT session_date FROM silver_sessions")], ["2027-02-12"])
+
+    def test_backtest_replays_past_sessions(self) -> None:
+        self._sync_contracts()
+        days = [date(2027, 2, 8), date(2027, 2, 9), date(2027, 2, 10), date(2027, 2, 11)]
+        daily = {day: {"high": 153000.0 + i, "low": 147000.0 - i} for i, day in enumerate(days)}
+        target_day = date(2027, 2, 11)
+        start = datetime(2027, 2, 11, 9, 0, tzinfo=app.IST)
+        candles = [self._candle(start + timedelta(minutes=1), 153100, 153250, 153090, 153240),
+                   self._candle(start + timedelta(minutes=2), 153240, 157000, 153200, 156900)]
+        api = MagicMock()
+        with app.connect_db(self.db_path) as db:
+            silver.update_settings(db, {"symbols": ["SILVER"]})
+        with (
+            patch.object(app, "_dhan_daily_candles", return_value=daily),
+            patch.object(silver, "intraday_candles", return_value={target_day: candles}),
+        ):
+            result = silver.run_backtest(self.db_path, {"from": "2027-02-11", "to": "2027-02-12"},
+                                         now=datetime(2027, 2, 12, 12, 0, tzinfo=app.IST), api=api)
+            with self.assertRaisesRegex(app.RequestError, "at most 60 days"):
+                silver.run_backtest(self.db_path, {"from": "2026-11-01", "to": "2027-02-11"},
+                                    now=datetime(2027, 2, 12, 12, 0, tzinfo=app.IST), api=api)
+        self.assertEqual([session["session_date"] for session in result["sessions"]], ["2027-02-11"])  # 12th not closed
+        trade = result["trades"][0]
+        self.assertEqual((trade["symbol"], trade["side"], trade["exit_reason"]), ("SILVER", "BUY", "Target"))
+        self.assertEqual(result["summary"]["entries"], 1)
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(silver.backtest_runs(db)["latest"]["run_id"], result["run_id"])
+
+    def test_settings_validation_and_strategy_switch(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            saved = silver.update_settings(db, {"entry_start_time": "09:15", "session_window_end": "07:30"})
+            self.assertEqual((saved["entry_start_time"], saved["session_window_end"]), ("09:15", "07:30"))
+            for bad in ({"entry_start_time": "08:59"}, {"session_window_start": "07:45"}, {"symbols": []},
+                        {"symbols": ["GOLD"]}, {"target_pct": 3}, {"auto_save_session": "yes"}, {}):
+                with self.assertRaises(app.RequestError, msg=bad):
+                    silver.update_settings(db, bad)
+            self.assertEqual(silver.read_settings(db)["target_pct"], 2)
+            app.update_integration_settings(db, {"sell_enabled": False, "buy_enabled": False})
+            with self.assertRaisesRegex(app.RequestError, "at least one strategy"):
+                app.update_integration_settings(db, {"silver_enabled": False})
+        self.assertTrue(app.strategy_enabled("silver", self.db_path))
+        with app.connect_db(self.db_path) as db:
+            app.update_integration_settings(db, {"buy_enabled": True, "silver_enabled": False})
+        self.assertFalse(app.strategy_enabled("silver", self.db_path))
+
+    def test_pages_are_wired_into_the_app(self) -> None:
+        static = Path(__file__).parent / "static"
+        index = (static / "index.html").read_text(encoding="utf-8")
+        app_js = (static / "app.js").read_text(encoding="utf-8")
+        page_js = (static / "silver.js").read_text(encoding="utf-8")
+        self.assertIn('<script src="/static/silver.js"></script>', index)
+        self.assertIn('data-strategy-switch="silver_enabled"', index)
+        views = re.findall(r'\["(silver-[a-z]+)", "', app_js)
+        self.assertEqual(len(views), 9)
+        for view in views:
+            self.assertIn(f'id="view-{view}"', page_js)
+        self.assertIn('id="sv-lots-form"', page_js)  # Strategy rules → Lots per order
+        for field in ("lots", "target_and_stop", "stop_only"):
+            self.assertIn(f'data-sv-lots="{field}"', page_js)
+        for symbol in ("SILVER", "SILVERM", "SILVERMIC"):
+            self.assertIn(f'["{symbol}", "', page_js)  # one lots block per instrument
+        # Overview: Export PDF prints the page like the option Overview, and print keeps the Silver view.
+        self.assertIn('id="sv-export-pdf"', page_js)
+        self.assertIn('querySelector("#sv-export-pdf").addEventListener("click", () => window.print())', page_js)
+        css = (static / "app.css").read_text(encoding="utf-8")
+        self.assertIn("#view-silver-overview.view.active", css[css.index("@media print"):])
+        self.assertIn("${name} Entry", page_js)  # BUY Entry / SELL Entry labels
+        # BUY is green and SELL red everywhere: no Silver side uses the option call/put badge colours.
+        self.assertNotIn('"call" : "put"', page_js)
+        for rule in (".side-badge.buy", ".side-badge.sell", ".sv-side-text.buy", ".sv-side-text.sell"):
+            self.assertIn(rule, css)
+
+
 class DailyCacheTests(unittest.TestCase):
     """Completed days are served locally so session generation and retries skip Dhan."""
 
@@ -6204,7 +6636,7 @@ class StrategySwitchTests(unittest.TestCase):
 
     def test_switching_off_persists_and_one_must_stay_on(self) -> None:
         with app.connect_db(self.db_path) as db:
-            settings = app.update_integration_settings(db, {"buy_enabled": False})
+            settings = app.update_integration_settings(db, {"buy_enabled": False, "silver_enabled": False})
             self.assertFalse(settings["buy_enabled"])
             with self.assertRaisesRegex(app.RequestError, "at least one strategy"):
                 app.update_integration_settings(db, {"sell_enabled": False})

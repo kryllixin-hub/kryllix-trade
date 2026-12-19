@@ -817,6 +817,7 @@
             </div>
             <label class="switch-row"><input type="checkbox" id="strategy-sell-toggle" data-strategy-switch="sell_enabled" checked><span class="switch"></span><span><strong>NIFTY 2-Day Premium SELL</strong><small>Weekly option selling</small></span></label>
             <label class="switch-row"><input type="checkbox" id="strategy-buy-toggle" data-strategy-switch="buy_enabled" checked><span class="switch"></span><span><strong>NIFTY 2-Day Premium BUY</strong><small>Weekly option buying</small></span></label>
+            <label class="switch-row"><input type="checkbox" id="strategy-silver-toggle" data-strategy-switch="silver_enabled" checked><span class="switch"></span><span><strong>Silver MCX 3-Day Breakout</strong><small>MCX silver futures</small></span></label>
             <p class="form-help">A switched-off strategy is hidden from the menu and Dashboard. It creates no sessions, runs no gap checks, alerts or entries, and downloads no contract data, so it makes no Dhan calls. Its saved sessions and history stay on this PC and come back when you switch it on. At least one strategy stays on. The shared NIFTY history keeps downloading for whichever strategy is on.</p>
           </article>
 
@@ -942,6 +943,7 @@
     <script src="/static/vendor/lightweight-charts.js"></script>
     <script src="/static/trading-chart.js"></script>
     <script src="/static/buying.js"></script>
+    <script src="/static/silver.js"></script>
     <script src="/static/app.js" defer></script>
   </body>
 </html>

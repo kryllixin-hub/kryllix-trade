@@ -1,7 +1,7 @@
 # Kryllix Trade
 
-A local options-planning workspace based on `req\option sell.xlsx` (option selling)
-and `req\option-buying.xlsx` (option buying). It uses
+A local options-planning workspace based on `req\option sell.xlsx` (option selling),
+`req\option-buying.xlsx` (option buying) and `req\Silver MCX.xlsx` (MCX silver futures). It uses
 Python's standard library for the web server and SQLite storage; PyInstaller is
 used only when creating the Windows executable. It runs on Windows (installer
 or portable) and on macOS/Linux (portable zip, Python 3.10+).
@@ -48,6 +48,64 @@ under the strategy id `nifty-two-day-premium-buying`). It never places orders.
   for buying screens; its buying endpoints are read-only and its chart candles are
   illustrative, not complete replay history.
 
+## Silver MCX 3-Day Breakout
+
+A third strategy in the sidebar, for MCX silver futures, from `req\Silver MCX.xlsx`.
+It has the same nine-page layout as the option strategies, with **Contracts & expiry**
+in place of the option chain (Session history, Overview, Market & Holdings, Market
+Data, Contracts & expiry, Backtest / Live Test, Market Report, Strategy rules, Docs).
+Its code is in `silver.py` and `static\silver.js`; it shares Dhan access, the alert
+bell and the license, and keeps its own sessions, entries, backtests and
+settings (tables `silver_*`, settings under the strategy id
+`silver-mcx-three-day-breakout`). It never places orders.
+
+- **Instruments** (from the workbook): SILVER (30 kg lot), SILVERM (Silver Mini, 5 kg)
+  and SILVERMIC (Silver Micro, 1 kg) futures; each can be switched off under
+  **Strategy rules**. Prices are per kg, so one lot's P&L is points × lot size.
+- **Lots per order** (Strategy rules, for each of SILVER, SILVERM and SILVERMIC, separately for BUY and SELL): lots to order,
+  lots with entry, target and stop loss, and lots with only a stop loss (no target:
+  they run until the stop loss or the MCX close). The two parts must add up to the
+  lots ordered; the default is 1 lot with target and stop loss. Each session keeps
+  the lots it was generated with, and P&L is points × lot size × lots for each part.
+  Older databases gain the `lots`, `stop_only_lots` and `legs_json` columns on
+  `silver_entries` automatically.
+- **Rules** (read-only): 3DHH / 3DLL = highest high and lowest low of the chosen
+  contract over its last three completed MCX sessions. BUY entry = 3DHH + 0.12%,
+  target = entry + 2%, MSL = entry − 2%, TSL = 3DLL − 0.12%, stop loss = max(MSL, TSL).
+  SELL entry = 3DLL − 0.12%, target = entry − 2%, MSL = entry + 2%, TSL = 3DHH + 0.12%,
+  stop loss = min(MSL, TSL). The workbook's worked example is a unit test.
+- **Contract and expiry (auto-fetched).** Every SILVER / SILVERM / SILVERMIC futures
+  contract and its expiry date is read once a day from Dhan's instrument master
+  (`SEM_EXPIRY_DATE`) and kept after it expires, so past sessions and backtests can
+  still find their security IDs. **Refresh from Dhan** on Contracts & expiry reloads it
+  on demand. The current contract rolls to the next one when 6 or fewer MCX trading
+  days remain until its expiry (the workbook's "6 trading days"; its formula counts
+  calendar days, the app counts MCX trading days). If Dhan cannot be reached, the
+  exchange rule fills in the dates: SILVER expires on the 5th of Mar/May/Jul/Sep/Dec,
+  SILVERM and SILVERMIC on the last day of Feb/Apr/Jun/Aug/Nov, each moved back to the
+  previous MCX trading day. A rule-only contract cannot be traded or tested (its
+  security ID is unknown) and the screen says so.
+- **MCX timings.** Monday to Friday from 09:00 IST to 23:30 while the USA observes
+  daylight saving time (second Sunday of March to first Sunday of November) and to
+  23:55 otherwise.
+- **Holidays.** Silver uses the same holiday list as the option strategies
+  (**Settings & data → Holiday calendar**); no silver session is created for a listed
+  day. MCX sometimes trades an evening session on an NSE holiday; to follow one,
+  remove that day from the list.
+- **Sessions** for an MCX trading day are created from 00:00 IST (window 00:00–08:00,
+  editable), after the previous MCX session has closed; if the app was not running
+  then, it catches up later that day. The preview is saved manually or automatically.
+  Silver pages have their own session date picker (on Overview) because an MCX
+  session runs until late evening.
+- **Entries** from 09:01 (editable): BUY fills when price crosses up through its entry,
+  SELL when it crosses down through its entry; a market that opens beyond the entry
+  waits for a retest. One entry per side per instrument per session, exiting at the
+  target or stop loss (the stop is assumed when one 1-minute candle reaches both) or
+  at the MCX close (intraday). Saved sessions are followed once a minute, entries are
+  recorded and desktop alerts raised like the other strategies.
+- **Backtest** replays up to 60 days from Dhan's daily and 1-minute MCX candles,
+  choosing the contract that was current on each day.
+
 ## Upgrading an existing install (database migration)
 
 Installing a new build over an existing one never touches the data folder. The
@@ -55,8 +113,9 @@ first time the new version starts, `initialize_db()` upgrades the database:
 
 - The schema version is kept in SQLite's `PRAGMA user_version` (`SCHEMA_VERSION`
   in `app.py`). Databases from 0.1.18 and earlier (SELL only) are version 0;
-  version 1 adds the BUY tables (`buy_*`) and `market_daily_cache`. The upgrade is
-  additive: no SELL table or column is changed or dropped.
+  version 1 adds the BUY tables (`buy_*`) and `market_daily_cache`; version 2 adds the
+  Silver MCX tables (`silver_*`). Each upgrade is additive: no existing table or column
+  is changed or dropped.
 - Before upgrading an existing database to a newer version, the app copies it
   with SQLite's backup API to `<data folder>\backups\kryllix-before-upgrade-v<old>-to-v<new>-<time>.sqlite3`,
   checks the copy's integrity and keeps the newest five copies.
@@ -76,9 +135,9 @@ chooses to delete it.
 
 ## Turning strategies on and off
 
-**Settings & data → Strategies** has one switch per strategy (SELL and BUY, both on
-by default; at least one must stay on). The choice is saved in the database
-(`sell_enabled` / `buy_enabled`) and survives restarts and updates. A switched-off
+**Settings & data → Strategies** has one switch per strategy (SELL, BUY and Silver
+MCX, all on by default; at least one must stay on). The choice is saved in the database
+(`sell_enabled` / `buy_enabled` / `silver_enabled`) and survives restarts and updates. A switched-off
 strategy is hidden from the menu and Dashboard, and its background work stops:
 no session generation, gap checks, live monitor, alerts or entry processing, and
 the market-data collector skips its contracts, so it makes no Dhan requests. Its

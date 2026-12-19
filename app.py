@@ -49,6 +49,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import buying
+import silver
 
 
 APP_NAME = "Kryllix Trade"
@@ -142,6 +143,7 @@ _LOGGER = logging.getLogger("kryllix")
 _LOGGER.addHandler(logging.NullHandler())  # nothing is written until main() sets up the file
 _LOGGER.propagate = False
 buying.bind(sys.modules[__name__])
+silver.bind(sys.modules[__name__])
 
 
 def _read_app_version() -> str:
@@ -833,8 +835,9 @@ def deactivate_license(path: Path = DB_PATH) -> dict[str, Any]:
 #   0 = up to 0.1.18 (SELL only; the pragma was never set)
 #   1 = adds the BUY strategy tables (buy_*) and market_daily_cache. Additive only:
 #       no existing SELL table or column is changed or dropped.
+#   2 = adds the Silver MCX strategy tables (silver_*). Additive only.
 # Bump it whenever initialize_db() gains a table, column or data repair.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 UPGRADE_BACKUPS_KEPT = 5
 
 
@@ -1309,6 +1312,7 @@ def _initialize_db(path: Path, version: int) -> None:
             (STRATEGY_ID, json.dumps(DEFAULT_ENTRY_START)),
         )
         buying.initialize(db)
+        silver.initialize(db)
         db.execute("DELETE FROM holidays WHERE source = 'Workbook 2026'")
         db.execute("DELETE FROM settings WHERE key = 'seeded_workbook_holidays'")
         _repair_gap_windows_missing_open_candle(db)
@@ -1547,22 +1551,26 @@ def _read_integration_settings(db: sqlite3.Connection) -> dict[str, Any]:
         "desktop_alerts": True,
         "sell_enabled": True,
         "buy_enabled": True,
+        "silver_enabled": True,
     }
     for key, value in db.execute(
         """
         SELECT key, value FROM settings
         WHERE key IN ('holiday_source_url', 'holiday_last_sync_at', 'desktop_alerts',
-                      'sell_enabled', 'buy_enabled')
+                      'sell_enabled', 'buy_enabled', 'silver_enabled')
         """
     ):
         defaults[key] = json.loads(value)
-    for key in ("desktop_alerts", "sell_enabled", "buy_enabled"):
+    for key in ("desktop_alerts", "sell_enabled", "buy_enabled", "silver_enabled"):
         defaults[key] = bool(defaults[key])
     return defaults
 
 
+STRATEGY_SWITCH_KEYS = ("sell_enabled", "buy_enabled", "silver_enabled")
+
+
 def strategy_enabled(kind: str, path: Path | None = None) -> bool:
-    """Whether the SELL ("sell") or BUY ("buy") strategy is switched on in Settings.
+    """Whether the SELL ("sell"), BUY ("buy") or Silver MCX ("silver") strategy is switched on.
 
     A switched-off strategy creates no sessions, runs no gap checks, alerts or entries,
     and the market-data collector skips its contracts, so it makes no Dhan calls."""
@@ -1630,16 +1638,14 @@ def update_integration_settings(
         if not isinstance(payload["desktop_alerts"], bool):
             raise RequestError("Desktop alerts must be switched on or off.")
         updates["desktop_alerts"] = payload["desktop_alerts"]
-    for key in ("sell_enabled", "buy_enabled"):
+    for key in STRATEGY_SWITCH_KEYS:
         if key in payload:
             if not isinstance(payload[key], bool):
                 raise RequestError("Strategies must be switched on or off.")
             updates[key] = payload[key]
-    if "sell_enabled" in updates or "buy_enabled" in updates:
+    if any(key in updates for key in STRATEGY_SWITCH_KEYS):
         current = _read_integration_settings(db)
-        if not updates.get("sell_enabled", current["sell_enabled"]) and not updates.get(
-            "buy_enabled", current["buy_enabled"]
-        ):
+        if not any(updates.get(key, current[key]) for key in STRATEGY_SWITCH_KEYS):
             raise RequestError("Keep at least one strategy switched on.")
     if not updates:
         raise RequestError("Choose at least one integration setting to save.")
@@ -10342,6 +10348,7 @@ def _restore_database_backup(
                 SESSION_LAST_ATTEMPT.pop(key, None)
                 SESSION_LAST_ERROR.pop(key, None)
         buying.clear_previews(database_file)
+        silver.clear_previews(database_file)
         return {"ok": True, "credentials_included": False}
     except sqlite3.Error as exc:
         raise RequestError(f"Could not restore the selected database backup: {exc}") from exc
@@ -10448,9 +10455,11 @@ class AppHandler(BaseHTTPRequestHandler):
             while chunk := backup.read(64 * 1024):
                 self.wfile.write(chunk)
 
-    def _handle_buying(self, method: str, parsed: Any, body: dict[str, Any] | None = None) -> None:
+    def _handle_buying(
+        self, method: str, parsed: Any, body: dict[str, Any] | None = None, module: Any = None,
+    ) -> None:
         try:
-            result = buying.route(method, parsed.path, parse_qs(parsed.query), body or {})
+            result = (module or buying).route(method, parsed.path, parse_qs(parsed.query), body or {})
             if result is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Route not found."})
             elif "download" in result:
@@ -10530,6 +10539,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         if parsed.path.startswith("/api/buying/"):
             self._handle_buying("GET", parsed)
+            return
+        if parsed.path.startswith("/api/silver/"):
+            self._handle_buying("GET", parsed, module=silver)
             return
         if parsed.path == "/api/backtest":
             run_ids = parse_qs(parsed.query).get("run_id", [])
@@ -10855,6 +10867,9 @@ class AppHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/buying/"):
                 self._handle_buying("POST", urlparse(self.path), payload)
                 return
+            if path.startswith("/api/silver/"):
+                self._handle_buying("POST", urlparse(self.path), payload, module=silver)
+                return
             if path == "/api/backtest":
                 start = _parse_iso_date(payload.get("from_date"), "Start date")
                 end = _parse_iso_date(payload.get("to_date"), "End date")
@@ -11077,6 +11092,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/buying/"):
             self._handle_buying("DELETE", urlparse(self.path))
+            return
+        if path.startswith("/api/silver/"):
+            self._handle_buying("DELETE", urlparse(self.path), module=silver)
             return
         session_match = re.fullmatch(r"/api/sessions/(\d{4}-\d{2}-\d{2})", path)
         if session_match:
@@ -12337,6 +12355,12 @@ def main() -> int:
         target=buying.scheduler,
         args=(stop_scheduler,),
         name="buying-scheduler",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=silver.scheduler,
+        args=(stop_scheduler,),
+        name="silver-scheduler",
         daemon=True,
     ).start()
     threading.Thread(
