@@ -18,6 +18,9 @@ Rules (see the workbook):
            TSL = 3DLL x (1 - 0.12%), stop loss = max(MSL, TSL).
      SELL: entry = 3DLL x (1 - 0.12%), target = entry x (1 - 2%), MSL = entry x (1 + 2%),
            TSL = 3DHH x (1 + 0.12%), stop loss = min(MSL, TSL).
+     An entry still open at the MCX close stays a holding. Every day its TSL is worked out
+     again from the last three completed sessions of its own contract (BUY 3DLL x (1 - 0.12%),
+     SELL 3DHH x (1 + 0.12%)) and its stop loss only ever tightens, like option selling.
   5. Sessions are created between 00:00 and 08:00 IST (after the previous MCX session has
      closed) and entries are taken from 09:01.
 
@@ -89,7 +92,8 @@ MAX_BACKTEST_DAYS = 60
 STALE_DATA_GRACE = timedelta(hours=8)
 MAX_ORDER_LOTS = 100
 DEFAULT_SIDE_LOTS = {side: {"lots": 1, "target_and_stop": 1, "stop_only": 0} for side in ("BUY", "SELL")}
-OUTCOME_BY_REASON = {"Target": "target", "Stop loss": "stop_loss", "Session close": "session_close"}
+OUTCOME_BY_REASON = {"Target": "target", "Stop loss": "stop_loss", "Session close": "session_close",
+                     "Expired": "session_close"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS silver_sessions (
@@ -165,7 +169,9 @@ def initialize(db: sqlite3.Connection) -> None:
     columns = {row[1] for row in db.execute("PRAGMA table_info(silver_entries)")}
     for name, definition in (("lots", "INTEGER NOT NULL DEFAULT 1"),
                              ("stop_only_lots", "INTEGER NOT NULL DEFAULT 0"),
-                             ("legs_json", "TEXT NOT NULL DEFAULT '{}'")):
+                             ("legs_json", "TEXT NOT NULL DEFAULT '{}'"),
+                             # The daily TSL of a holding; `stop` and `trailing_stop` keep the planned levels.
+                             ("active_stop", "REAL"), ("daily_tsl", "REAL"), ("tsl_as_of", "TEXT")):
         if name not in columns:
             db.execute(f"ALTER TABLE silver_entries ADD COLUMN {name} {definition}")
 
@@ -683,7 +689,7 @@ def _leg_exit(candles: list[dict[str, Any]], buying: bool, stop: float,
 def simulate_side(
     candles: list[dict[str, Any]], side: str, levels: dict[str, float], *,
     entry_start: datetime_time, lot_size: int, session_over: bool,
-    lots: dict[str, int] | None = None,
+    lots: dict[str, int] | None = None, carry: bool = False,
 ) -> dict[str, Any]:
     """One entry per side per session, filled at the planned levels with no slippage.
 
@@ -694,7 +700,8 @@ def simulate_side(
     The entry is split into two legs (Strategy rules → Lots): the target-and-stop lots exit
     at the first later candle that reaches the target or the stop loss; the stop-only lots
     exit only at the stop loss. Open legs are closed at the session's last close once the
-    session is over (intraday position). The headline exit is the target-and-stop leg's,
+    session is over (the backtest), unless `carry` keeps them open as a holding for
+    follow_holding(). The headline exit is the target-and-stop leg's,
     or the stop-only leg's when every lot is stop-only."""
     buying = side == "BUY"
     entry, target, stop = levels["entry"], levels["target"], levels["stop_loss"]
@@ -737,16 +744,23 @@ def simulate_side(
         return result
     after = candles[filled_index + 1:]
     last = candles[-1]["close"]
-    result["last_price"] = last
-    pnl = 0.0
     for name, leg in result["legs"].items():
         hit = _leg_exit(after, buying, stop, target if name == "target_and_stop" else None)
         if hit:
             leg.update(status="closed", exit_time=hit[0], exit_price=hit[1], exit_reason=hit[2])
-        elif session_over:
+        elif session_over and not carry:
             leg.update(status="closed", exit_time=candles[-1]["time"], exit_price=last, exit_reason="Session close")
         else:
             leg["status"] = "open"
+    return _mark_trade(result, last)
+
+
+def _mark_trade(result: dict[str, Any], last: float) -> dict[str, Any]:
+    """P&L of every leg at its exit (or the last price), and the headline exit once all are closed."""
+    buying, entry, lot_size, total_lots = result["side"] == "BUY", result["entry_price"], result["lot_size"], result["lots"]
+    result["last_price"] = last
+    pnl = 0.0
+    for leg in result["legs"].values():
         mark = leg["exit_price"] if leg["status"] == "closed" else last
         leg["pnl"] = round(((mark - entry) if buying else (entry - mark)) * lot_size * leg["lots"], 2)
         pnl += leg["pnl"]
@@ -757,6 +771,69 @@ def simulate_side(
     result["pnl"] = round(pnl, 2)
     result["pnl_points"] = round(pnl / (lot_size * total_lots), 2) if total_lots else 0.0
     return result
+
+
+def follow_holding(
+    trade: dict[str, Any], days: dict[date, list[dict[str, Any]]], bars: list[dict[str, Any]], *,
+    completed_through: date, expired: bool,
+) -> dict[str, Any]:
+    """Carries an entry that is open after its own session, with a new TSL every day.
+
+    Before each later session the TSL is recalculated from the last three completed sessions
+    of the holding's contract: BUY 3DLL x (1 - 0.12%), SELL 3DHH x (1 + 0.12%). The stop loss
+    only tightens: a looser TSL never moves it back. `bars` are the session plan's daily
+    highs and lows; later days come from `days`, the contract's 1-minute candles. A day that
+    opens beyond the stop loss or target exits at that open. `completed_through` is the last
+    day whose session has closed, so the stop for the next session shows right after the
+    close. `expired` closes what is still open at the contract's last price."""
+    session_day = date.fromisoformat(trade["session_date"])
+    expiry = date.fromisoformat(trade["expiry"])
+    buying = trade["side"] == "BUY"
+    history = {date.fromisoformat(bar["date"]): {"high": bar["high"], "low": bar["low"]} for bar in bars}
+    followed = sorted(day for day, candles in days.items() if candles and session_day <= day <= expiry)
+    for day in followed:
+        history[day] = {"high": max(c["high"] for c in days[day]), "low": min(c["low"] for c in days[day])}
+
+    def open_legs() -> list[tuple[str, dict[str, Any]]]:
+        return [(name, leg) for name, leg in trade["legs"].items() if leg["status"] == "open"]
+
+    def update_stop(before: date) -> None:
+        window = three_day_range(history, before)
+        if window is None:
+            return
+        buffer = RULES["tsl_buffer_pct"] / 100
+        tsl = round(window["low"] * (1 - buffer) if buying else window["high"] * (1 + buffer), 2)
+        trade["daily_tsl"] = tsl
+        trade["tsl_as_of"] = window["bars"][-1]["date"]
+        trade["active_stop"] = (max if buying else min)(trade["active_stop"], tsl)
+
+    last = trade["last_price"]
+    for day in followed:
+        if day == session_day:
+            continue
+        if not open_legs():
+            break
+        update_stop(day)
+        candles, stop = days[day], trade["active_stop"]
+        opening = candles[0]
+        for name, leg in open_legs():
+            target = trade["target"] if name == "target_and_stop" else None
+            if opening["open"] <= stop if buying else opening["open"] >= stop:
+                hit = (opening["time"], opening["open"], "Stop loss")
+            elif target is not None and (opening["open"] >= target if buying else opening["open"] <= target):
+                hit = (opening["time"], opening["open"], "Target")
+            else:
+                hit = _leg_exit(candles, buying, stop, target)
+            if hit:
+                leg.update(status="closed", exit_time=hit[0], exit_price=hit[1], exit_reason=hit[2])
+        last = candles[-1]["close"]
+    if open_legs() and expired:
+        final = days[followed[-1]][-1]
+        for _name, leg in open_legs():
+            leg.update(status="closed", exit_time=final["time"], exit_price=final["close"], exit_reason="Expired")
+    elif open_legs() and completed_through >= session_day:
+        update_stop(completed_through + timedelta(days=1))
+    return _mark_trade(trade, last)
 
 
 # ───────────────────────────── Helpers ─────────────────────────────
@@ -860,6 +937,10 @@ PREVIEW_LOCK = threading.Lock()
 PREVIEWS: dict[tuple[str, str], dict[str, Any]] = {}
 LAST_ATTEMPT: dict[tuple[str, str], datetime] = {}
 LAST_ERROR: dict[tuple[str, str], str] = {}
+# Finished days of the contracts being held, so following a holding does not reload them every minute.
+CANDLE_LOCK = threading.Lock()
+CANDLE_CACHE: dict[tuple[str, str], dict[date, list[dict[str, Any]]]] = {}
+CANDLE_SETTLE = timedelta(minutes=15)
 RETRY_SECONDS = 300
 
 
@@ -1117,7 +1198,7 @@ def dashboard(db: sqlite3.Connection, path: Path, selected: date | None = None,
 
 
 def evaluate_plan(plan: dict[str, Any], candles_by_security: dict[str, list[dict[str, Any]]],
-                  entry_start: datetime_time, session_over: bool) -> list[dict[str, Any]]:
+                  entry_start: datetime_time, session_over: bool, carry: bool = False) -> list[dict[str, Any]]:
     trades = []
     try:
         order_lots = parse_order_lots(plan.get("order_lots", DEFAULT_ORDER_LOTS))
@@ -1130,11 +1211,40 @@ def evaluate_plan(plan: dict[str, Any], candles_by_security: dict[str, list[dict
         candles = candles_by_security.get(str(contract["security_id"]), [])
         for side in SIDES:
             trade = simulate_side(candles, side, item["levels"][side], entry_start=entry_start,
-                                  lot_size=item["lot_size"], session_over=session_over, lots=order_lots[item["symbol"]][side])
+                                  lot_size=item["lot_size"], session_over=session_over, lots=order_lots[item["symbol"]][side],
+                                  carry=carry)
             trade.update(symbol=item["symbol"], contract=contract["label"], security_id=str(contract["security_id"]),
                          expiry=contract["expiry"], session_date=plan["session_date"])
             trades.append(trade)
     return trades
+
+
+def holding_candles(path: Path, api: Any, security_id: str, start: date, current: datetime,
+                    holidays: dict[date, dict[str, Any]]) -> dict[date, list[dict[str, Any]]]:
+    """A contract's 1-minute candles from `start` until now, asking Dhan only for days not kept yet."""
+    today = current.date()
+    hours = market_hours(today, holidays)
+    end = today
+    if today > start and (hours is None or current.time() < hours["open"]):
+        end = today - timedelta(days=1)  # nothing new to load before the market opens
+    key = (_key(path, "")[0], security_id)
+    with CANDLE_LOCK:
+        kept = dict(CANDLE_CACHE.get(key, {}))
+    span = [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
+    missing = next((day for day in span if day not in kept and is_trading_day(day, holidays)), None)
+    if missing is not None:
+        fetched = intraday_candles(api, security_id, missing, end)
+        finished = {}
+        for day in span:
+            if day < missing:
+                continue
+            kept[day] = fetched.get(day, [])
+            close_at = session_close_at(day, holidays)
+            if (close_at is None or current >= close_at + CANDLE_SETTLE) and (kept[day] or (today - day).days > 3):
+                finished[day] = kept[day]
+        with CANDLE_LOCK:
+            CANDLE_CACHE.setdefault(key, {}).update(finished)
+    return {day: kept[day] for day in span if kept.get(day)}
 
 
 def evaluate_session(path: Path, plan: dict[str, Any], current: datetime, api: Any) -> dict[str, Any]:
@@ -1144,6 +1254,7 @@ def evaluate_session(path: Path, plan: dict[str, Any], current: datetime, api: A
     close_at = session_close_at(day, holidays)
     session_over = close_at is None or current >= close_at + timedelta(minutes=1)
     candles: dict[str, list[dict[str, Any]]] = {}
+    followed: dict[str, dict[date, list[dict[str, Any]]]] = {}
     warnings = []
     if current.date() >= day:
         for item in plan.get("instruments", []):
@@ -1151,11 +1262,23 @@ def evaluate_session(path: Path, plan: dict[str, Any], current: datetime, api: A
                 continue
             security_id = str(item["contract"]["security_id"])
             try:
-                candles[security_id] = intraday_candles(api, security_id, day, day).get(day, [])
+                followed[security_id] = holding_candles(path, api, security_id, day, current, holidays)
+                candles[security_id] = followed[security_id].get(day, [])
             except core.DhanApiError as exc:
                 warnings.append(f"{item['symbol']}: {exc}")
     entry_start = parse_entry_start(plan.get("entry_start_time", DEFAULT_ENTRY_START))
-    trades = evaluate_plan(plan, candles, entry_start, session_over)
+    trades = evaluate_plan(plan, candles, entry_start, session_over, carry=True)
+    today_close = session_close_at(current.date(), holidays)
+    today_done = today_close is None or current >= today_close + timedelta(minutes=1)
+    completed_through = current.date() if today_done else current.date() - timedelta(days=1)
+    bars = {item["symbol"]: item.get("bars") or [] for item in plan.get("instruments", [])}
+    for trade in trades:
+        trade.update(active_stop=trade["stop"], daily_tsl=trade["trailing_stop"], tsl_as_of=plan.get("data_as_of"))
+        if trade["status"] == "open" and session_over:
+            expiry = date.fromisoformat(trade["expiry"])
+            follow_holding(trade, followed[trade["security_id"]], bars[trade["symbol"]],
+                           completed_through=completed_through,
+                           expired=expiry < current.date() or (expiry == current.date() and today_done))
     hours = market_hours(day, holidays)
     if hours is not None and current < datetime.combine(day, hours["open"], tzinfo=core.IST):
         for trade in trades:
@@ -1205,18 +1328,21 @@ def _persist_entries(path: Path, trades: list[dict[str, Any]], current: datetime
                 """INSERT INTO silver_entries (session_date, symbol, side, contract, security_id, expiry, lot_size,
                        entry_level, target, stop, main_stop, trailing_stop, entry_time, entry_price, outcome,
                        exit_time, exit_price, last_price, pnl_points, pnl, updated_at, lots, stop_only_lots,
-                       legs_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       legs_json, active_stop, daily_tsl, tsl_as_of)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(session_date, symbol, side) DO UPDATE SET
                        outcome = excluded.outcome, exit_time = excluded.exit_time, exit_price = excluded.exit_price,
                        last_price = excluded.last_price, pnl_points = excluded.pnl_points, pnl = excluded.pnl,
                        updated_at = excluded.updated_at, lots = excluded.lots,
-                       stop_only_lots = excluded.stop_only_lots, legs_json = excluded.legs_json""",
+                       stop_only_lots = excluded.stop_only_lots, legs_json = excluded.legs_json,
+                       active_stop = excluded.active_stop, daily_tsl = excluded.daily_tsl,
+                       tsl_as_of = excluded.tsl_as_of""",
                 (trade["session_date"], trade["symbol"], trade["side"], trade["contract"], trade["security_id"],
                  trade["expiry"], trade["lot_size"], trade["entry_level"], trade["target"], trade["stop"],
                  trade["main_stop"], trade["trailing_stop"], trade["entry_time"], trade["entry_price"], outcome,
                  trade["exit_time"], trade["exit_price"], trade["last_price"], trade["pnl_points"], trade["pnl"], stamp,
-                 trade.get("lots", 1), trade.get("stop_only_lots", 0), json.dumps(trade.get("legs", {}))),
+                 trade.get("lots", 1), trade.get("stop_only_lots", 0), json.dumps(trade.get("legs", {})),
+                 trade.get("active_stop"), trade.get("daily_tsl"), trade.get("tsl_as_of")),
             )
 
 
@@ -1265,14 +1391,15 @@ def _record_alerts(path: Path, session_date: str, trades: list[dict[str, Any]], 
 
 
 def market_tick(path: Path | None = None, now: datetime | None = None) -> None:
-    """Saves entries (and raises alerts) for saved sessions that are not final yet."""
+    """Saves entries (and raises alerts) for saved sessions that are not final yet. A session
+    with an open holding stays unfinished, so its TSL is updated until the holding exits."""
     path = path or core.DB_PATH
     current = _now(now)
     with core.connect_db(path) as db:
         holidays = holiday_map(db)
         rows = db.execute(
             "SELECT session_date, plan_json FROM silver_sessions WHERE finalized = 0 AND session_date <= ? "
-            "ORDER BY session_date DESC LIMIT 10", (current.date().isoformat(),),
+            "ORDER BY session_date DESC LIMIT 100", (current.date().isoformat(),),
         ).fetchall()
     api = None
     for row in rows:
@@ -1293,6 +1420,10 @@ def market_tick(path: Path | None = None, now: datetime | None = None) -> None:
             not any(trade["status"] == "missing_data" for trade in evaluated["trades"])
             or (current.date() - day).days > 3
         )
+        if settled:
+            with core.connect_db(path) as db:
+                settled = db.execute("SELECT 1 FROM silver_entries WHERE session_date = ? AND outcome = 'open'",
+                                     (row["session_date"],)).fetchone() is None
         if settled:
             with core.connect_db(path) as db:
                 db.execute("UPDATE silver_sessions SET finalized = 1 WHERE session_date = ?", (row["session_date"],))
@@ -1318,6 +1449,10 @@ def _entry_rows(db: sqlite3.Connection, start: str | None, end: str | None) -> l
         item = dict(row)
         item["outcome_label"] = OUTCOME_LABELS.get(item["outcome"], item["outcome"])
         item["legs"] = json.loads(item.pop("legs_json", None) or "{}")
+        if item["outcome"] == "session_close" and any(leg.get("exit_reason") == "Expired" for leg in item["legs"].values()):
+            item["outcome_label"] = "Expired"
+        if item["active_stop"] is None:  # recorded before the TSL was updated daily
+            item.update(active_stop=item["stop"], daily_tsl=item["trailing_stop"])
         rows.append(item)
     return rows
 
@@ -1358,23 +1493,23 @@ def report_csv(db: sqlite3.Connection, start: str | None, end: str | None) -> tu
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["Session", "Symbol", "Side", "Contract", "Expiry", "Lot (kg)", "Lots", "Target + SL lots", "SL-only lots", "Entry", "Target", "Stop loss",
-                     "MSL", "TSL", "Entry time", "Outcome", "Exit time", "Exit / last", "Points", "P&L (INR)"])
+                     "MSL", "TSL", "Entry time", "Outcome", "Exit time", "Exit / last", "Points", "P&L (INR)",
+                     "Current SL", "Daily TSL", "TSL data through"])
     for row in report_payload(db, start, end)["entries"]:
         writer.writerow([
             row["session_date"], row["symbol"], row["side"], row["contract"], row["expiry"], row["lot_size"],
             row["lots"], row["lots"] - row["stop_only_lots"], row["stop_only_lots"], row["entry_level"], row["target"], row["stop"], row["main_stop"], row["trailing_stop"], row["entry_time"],
             row["outcome_label"], row["exit_time"] or "", row["exit_price"] if row["exit_price"] is not None else row["last_price"],
-            row["pnl_points"], row["pnl"],
+            row["pnl_points"], row["pnl"], row["active_stop"], row["daily_tsl"], row["tsl_as_of"] or "",
         ])
     name = f"silver-mcx-report-{start or 'all'}-to-{end or 'latest'}.csv"
     return buffer.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", name
 
 
-def holdings_payload(path: Path, days: int = 30, now: datetime | None = None) -> dict[str, Any]:
-    current = _now(now)
-    start = (current.date() - timedelta(days=max(1, min(days, 365)))).isoformat()
+def holdings_payload(path: Path) -> dict[str, Any]:
+    """Every recorded holding, open and completed, newest first."""
     with core.connect_db(path) as db:
-        entries = _entry_rows(db, start, None)
+        entries = _entry_rows(db, None, None)
     return {"entries": entries, "summary": report_payload_summary(entries)}
 
 
@@ -1589,8 +1724,7 @@ def route(method: str, path: str, query: dict[str, list[str]], body: dict[str, A
             value = _first(query, "date")
             return {"json": live_payload(db_path, core._parse_iso_date(value, "Date") if value else None)}
         if path == "/api/silver/holdings":
-            days = _first(query, "days")
-            return {"json": holdings_payload(db_path, int(days) if days and days.isdigit() else 30)}
+            return {"json": holdings_payload(db_path)}
         if path == "/api/silver/report":
             with core.connect_db(db_path) as db:
                 return {"json": report_payload(db, _first(query, "from"), _first(query, "to"))}

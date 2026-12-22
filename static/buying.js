@@ -103,7 +103,7 @@ function buyingPagesMarkup() {
 
   const holdings = `
     <section class="view" id="view-buy-holdings">
-      ${buyHeading("chart", `${BUY_EYEBROW} · LIVE`, "Market &amp; Holdings", "Charts of the latest session's CALL BUY and PUT BUY setups with entry, target and stop loss, and every entry taken. One entry per side per session; an open holding is carried until its target, stop loss or expiry, with the daily TSL, gap-up exit and gap-down stop applied. Click a holding to see its session.", `<span class="live-state" id="bz-h-state"><i></i><span id="bz-h-status">Loading…</span></span><button id="bz-h-refresh" class="secondary-button" type="button">${buyIcon("refresh")}Refresh</button>`)}
+      ${buyHeading("chart", `${BUY_EYEBROW} · LIVE`, "Market &amp; Holdings", "Charts of the latest session's CALL BUY and PUT BUY setups with entry, target and stop loss, and the entries that are open or completed today. One entry per side per session; an open holding is carried until its target, stop loss or expiry, with the daily TSL, gap-up exit and gap-down stop applied. Click a holding to see its session.", `<span class="live-state" id="bz-h-state"><i></i><span id="bz-h-status">Loading…</span></span><button id="bz-h-refresh" class="secondary-button" type="button">${buyIcon("refresh")}Refresh</button>`)}
       <p class="chart-warning" id="bz-h-warning" role="status" hidden></p>
       <div class="kpi-strip" id="bz-h-metrics"></div>
       <div class="holdings-selection" id="bz-h-selection" hidden>
@@ -123,7 +123,7 @@ function buyingPagesMarkup() {
       </div>
       <article class="panel table-panel">
         <div class="panel-heading">
-          <div><div><h2>Holdings</h2><p>Entries from the last 30 days, newest first. Click a row to load its session in the charts above. One lot per entry, gross before charges.</p></div></div>
+          <div><div><h2>Holdings</h2><p>Open entries and entries that completed today, newest first. Earlier completed entries are in Market Report. Click a row to load its session in the charts above. One lot per entry, gross before charges.</p></div></div>
           <div class="holdings-controls">
             <div class="chip-group" id="bz-h-filters" role="group" aria-label="Filter holdings">
               <button type="button" class="active" data-bz-holdings-filter="all">All</button>
@@ -461,7 +461,7 @@ function buyingPagesMarkup() {
         <div class="table-wrap docs-table-wrap"><table class="docs-table"><thead><tr><th>Page</th><th>What to inspect</th></tr></thead><tbody>
           <tr><td>Session history / Overview</td><td>Saved date, contract week, normal levels and each side's gap status.</td></tr>
           <tr><td>Market Data / Option chain</td><td>Underlying and option references, selected strikes, OI and gap ladders.</td></tr>
-          <tr><td>Market &amp; Holdings</td><td>Entry, target, active stop, adjustments, open and closed outcomes; select a holding to inspect its chart.</td></tr>
+          <tr><td>Market &amp; Holdings</td><td>Entry, target, active stop, adjustments, open holdings and those completed today; select a holding to inspect its chart.</td></tr>
           <tr><td>Backtest / Live Test</td><td>Replay results, entry and exit, chart and missing-data warnings. Neither tab places orders.</td></tr>
           <tr><td>Market Report</td><td>Saved entries, daily totals, outcome filters and gross one-lot P&amp;L; exports follow the selected filter.</td></tr>
           <tr><td>Strategy rules</td><td>Read-only percentages, configurable times and daily generation / gap histories.</td></tr>
@@ -1011,7 +1011,7 @@ function renderBuyHoldingsTable() {
   setHtml("#bz-h-body", rows.length
     ? rows.map(buyHoldingRow).join("") + `<tr class="total"><td colspan="10">Total · ${rows.length} entr${rows.length === 1 ? "y" : "ies"}</td>
         <td class="num ${pnlClass(points)}">${buySigned(points)}</td><td class="num ${pnlClass(pnl)}">${money(pnl)}</td></tr>`
-    : `<tr><td colspan="12"><p class="empty-state compact">${data.has_session ? "No entries taken in the last 30 days." : "No saved or previewed session for today yet."}</p></td></tr>`);
+    : `<tr><td colspan="12"><p class="empty-state compact">${data.has_session ? "No open holdings, and none completed today." : "No saved or previewed session for today yet."}</p></td></tr>`);
 }
 
 function renderBuyHoldings(holdings, live) {
@@ -1629,9 +1629,15 @@ document.querySelector("#bz-start-form").addEventListener("submit", (event) => b
 window.setInterval(() => {
   if (document.hidden || !state.license?.active || !isBuyingView()) return;
   const view = document.querySelector(".view.active")?.id;
-  if (view === "view-buy-holdings" && buyShouldPoll(buy.live, buy.holdings?.market_open)) refreshBuyingHoldings(true);
+  if (view === "view-buy-holdings" && (buyShouldPoll(buy.live, buy.holdings?.market_open) || buyHoldingsOutdated())) refreshBuyingHoldings(true);
   if (view === "view-buy-backtest" && buy.liveTab && buyShouldPoll(buy.live, buy.live?.market_open)) refreshBuyLive().catch(quietError);
 }, 30000);
+
+// A screen left open overnight must reload once, or yesterday's completed holdings stay listed.
+function buyHoldingsOutdated() {
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  return Boolean(buy.holdings && buy.holdings.today !== today);
+}
 
 // A screen opened before 09:15 must keep polling, or today's chart stays empty after the open.
 function buyShouldPoll(live, marketOpen) {

@@ -30,6 +30,8 @@ under the strategy id `nifty-two-day-premium-buying`). It never places orders.
 - **Entries and holdings** are a buy order resting from the entry start time (default
   09:30) that fills at the entry level when price rises through it; one entry per side
   per session. An open holding is carried until target, stop loss or expiry (*Expired*).
+  Market & Holdings lists open entries and those that completed today (IST); from the
+  next day a completed entry is shown only in the Market Report.
   When the next session is generated, each open holding's TSL is recalculated from its
   latest two sessions' lowest low and the stop becomes max(stop, MSL, TSL). On a later
   session, an open at or above the target exits at the open (*Market exit*); an open
@@ -64,7 +66,7 @@ settings (tables `silver_*`, settings under the strategy id
   **Strategy rules**. Prices are per kg, so one lot's P&L is points × lot size.
 - **Lots per order** (Strategy rules, for each of SILVER, SILVERM and SILVERMIC, separately for BUY and SELL): lots to order,
   lots with entry, target and stop loss, and lots with only a stop loss (no target:
-  they run until the stop loss or the MCX close). The two parts must add up to the
+  they run until the stop loss or the contract's expiry). The two parts must add up to the
   lots ordered; the default is 1 lot with target and stop loss. Each session keeps
   the lots it was generated with, and P&L is points × lot size × lots for each part.
   Older databases gain the `lots`, `stop_only_lots` and `legs_json` columns on
@@ -100,9 +102,17 @@ settings (tables `silver_*`, settings under the strategy id
 - **Entries** from 09:01 (editable): BUY fills when price crosses up through its entry,
   SELL when it crosses down through its entry; a market that opens beyond the entry
   waits for a retest. One entry per side per instrument per session, exiting at the
-  target or stop loss (the stop is assumed when one 1-minute candle reaches both) or
-  at the MCX close (intraday). Saved sessions are followed once a minute, entries are
+  target or stop loss (the stop is assumed when one 1-minute candle reaches both).
+  The backtest squares off what is still open at the MCX close. Saved sessions are followed once a minute, entries are
   recorded and desktop alerts raised like the other strategies.
+- **Holding and daily TSL.** An entry still open at the MCX close stays a holding until
+  its target, stop loss or contract expiry. After every completed session its TSL is
+  recalculated from the last three completed sessions of its own contract (BUY 3DLL −
+  0.12%, SELL 3DHH + 0.12%); the stop loss only tightens. A day that opens beyond the
+  stop loss or target exits at that open. Market & Holdings → **Holding** lists every
+  holding, open and completed, with no day limit. Entries closed at the MCX close by
+  earlier versions keep that result. `silver_entries` gains `active_stop`, `daily_tsl`
+  and `tsl_as_of` automatically.
 - **Backtest** replays up to 60 days from Dhan's daily and 1-minute MCX candles,
   choosing the contract that was current on each day.
 

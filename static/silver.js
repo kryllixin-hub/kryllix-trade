@@ -115,7 +115,7 @@ function silverPagesMarkup() {
 
   const holdings = `
     <section class="view" id="view-silver-holdings">
-      ${svHeading("chart", `${SILVER_EYEBROW} · LIVE`, "Market &amp; Holdings", "Today's session followed on 1-minute MCX candles: every BUY and SELL setup, its entry and exit, and the entries recorded over the last 30 days. One entry per side per session; an open entry is squared off at the MCX close.", `<span class="live-state" id="sv-h-state"><i></i><span id="sv-h-status">Loading…</span></span><button id="sv-h-refresh" class="secondary-button" type="button">${svIcon("refresh")}Refresh</button>`)}
+      ${svHeading("chart", `${SILVER_EYEBROW} · LIVE`, "Market &amp; Holdings", "Today's session followed on 1-minute MCX candles: every BUY and SELL setup, its entry and exit, and all your holdings. One entry per side per session; an entry still open at the MCX close stays in Holding and its TSL is updated every day.", `<span class="live-state" id="sv-h-state"><i></i><span id="sv-h-status">Loading…</span></span><button id="sv-h-refresh" class="secondary-button" type="button">${svIcon("refresh")}Refresh</button>`)}
       <p class="chart-warning" id="sv-h-warning" role="status" hidden></p>
       <div class="kpi-strip" id="sv-h-metrics"></div>
       <article class="panel terminal-chart">
@@ -131,8 +131,8 @@ function silverPagesMarkup() {
         ${svTable(["Instrument", "Side", "Contract", "#Lots", "#Entry", "#Target", "#Stop loss", "Status", "Entry time", "#Exit / last", "#Points", "#P&amp;L · INR"], "sv-h-setups")}
       </article>
       <article class="panel table-panel">
-        <div class="panel-heading"><div><div><h2>Recorded entries</h2><p>Entries from saved sessions in the last 30 days, newest first. With the lots each session was generated with, gross before charges.</p></div></div><span class="count-badge" id="sv-h-count">0 entries</span></div>
-        ${svTable(["Session", "Instrument", "Side", "Contract", "#Lots", "#Entry", "#Target", "#Stop loss", "Outcome", "#Exit / last", "#Points", "#P&amp;L · INR"], "sv-h-body")}
+        <div class="panel-heading"><div><div><h2>Holding</h2><p>All holdings from saved sessions, open and completed, newest first. TSL is updated every day: BUY 3DLL − 0.12%, SELL 3DHH + 0.12%; the stop loss only tightens. P&amp;L is gross before charges.</p></div></div><span class="count-badge" id="sv-h-count">0 holdings</span></div>
+        ${svTable(["Session", "Instrument", "Side", "Contract", "#Lots", "#Entry", "#Target", "#TSL", "#Stop loss", "Outcome", "#Exit / last", "#Points", "#P&amp;L · INR"], "sv-h-body")}
       </article>
       ${SILVER_DISCLAIMER}
     </section>`;
@@ -215,7 +215,7 @@ function silverPagesMarkup() {
       </article>
       <article class="panel table-panel">
         <div class="panel-heading"><div><div><h2>Entries</h2></div></div><span class="count-badge" id="sv-rp-count">0 entries</span></div>
-        ${svTable(["Session", "Instrument", "Side", "Contract", "#Lots", "#Entry", "#Target", "#Stop loss", "Outcome", "#Exit / last", "#Points", "#P&amp;L · INR"], "sv-rp-body")}
+        ${svTable(["Session", "Instrument", "Side", "Contract", "#Lots", "#Entry", "#Target", "#TSL", "#Stop loss", "Outcome", "#Exit / last", "#Points", "#P&amp;L · INR"], "sv-rp-body")}
       </article>
       ${SILVER_DISCLAIMER}
     </section>`;
@@ -259,7 +259,7 @@ function silverPagesMarkup() {
             </fieldset>`).join("")}
           </div>
           </div>`).join("")}
-          <p class="form-help">Lots with entry, target &amp; stop loss exit at the target or the stop loss. Lots with only a stop loss have no target: they stay open until the stop loss or the MCX close. The two must add up to the lots ordered. Changes apply to the next generated session; sessions already generated keep their lots. P&amp;L everywhere uses these lots.</p>
+          <p class="form-help">Lots with entry, target &amp; stop loss exit at the target or the stop loss. Lots with only a stop loss have no target: they stay open until the stop loss or the contract's expiry. The two must add up to the lots ordered. Changes apply to the next generated session; sessions already generated keep their lots. P&amp;L everywhere uses these lots.</p>
           <div class="cutoff-controls"><button class="primary-button" type="submit">Save lots</button></div>
         </form>
       </article>
@@ -271,7 +271,7 @@ function silverPagesMarkup() {
           <li>BUY: entry = 3DHH + 0.12%, target = entry + 2%, MSL = entry − 2%, TSL = 3DLL − 0.12%, stop loss = the higher of MSL and TSL.</li>
           <li>SELL: entry = 3DLL − 0.12%, target = entry − 2%, MSL = entry + 2%, TSL = 3DHH + 0.12%, stop loss = the lower of MSL and TSL.</li>
           <li>Contract: the current contract, or the next one once 6 or fewer MCX trading days remain until the current contract's expiry.</li>
-          <li>One entry per side per instrument per session, from the entry start time. An order fills when price crosses through the entry; an open entry is squared off at the MCX close. P&amp;L uses the lots set above (lot sizes: SILVER 30 kg, SILVERM 5 kg, SILVERMIC 1 kg), gross of charges.</li>
+          <li>One entry per side per instrument per session, from the entry start time. An order fills when price crosses through the entry; an entry still open at the MCX close stays a holding until its target, stop loss or contract expiry. Every day its TSL is recalculated from the last three completed sessions (BUY 3DLL − 0.12%, SELL 3DHH + 0.12%) and the stop loss only tightens. Backtests square off at the MCX close. P&amp;L uses the lots set above (lot sizes: SILVER 30 kg, SILVERM 5 kg, SILVERMIC 1 kg), gross of charges.</li>
         </ul>
       </article>
       <article class="panel">
@@ -293,7 +293,7 @@ function silverPagesMarkup() {
         <ol class="rule-list">
           <li><strong>After the MCX close</strong> (23:30 or 23:55 IST) the day's candles are final.</li>
           <li><strong>00:00–08:00</strong>: the session for the coming MCX trading day is created. For each instrument the app picks the contract (rolling to the next contract within 6 trading days of expiry), reads its last three sessions from Dhan and calculates the BUY and SELL levels.</li>
-          <li><strong>From 09:01</strong>: BUY triggers when price crosses up through the BUY entry, SELL when it crosses down through the SELL entry. Each exits at its target or stop loss, or at the MCX close.</li>
+          <li><strong>From 09:01</strong>: BUY triggers when price crosses up through the BUY entry, SELL when it crosses down through the SELL entry. Each exits at its target or stop loss; one still open at the MCX close is held, with a new TSL every day, until its target, stop loss or contract expiry.</li>
         </ol>
         <h2>Worked example (from the workbook)</h2>
         <p>SILVER MAR FUT with a 3-day high of 153,021 and low of 146,979:</p>
@@ -303,7 +303,7 @@ function silverPagesMarkup() {
           <li>One SILVER lot is 30 kg, so a 2% target on the BUY side is about (156,268.72 − 153,204.63) × 30 = ₹91,923 gross.</li>
         </ul>
         <h2>Lots per order</h2>
-        <p>Strategy rules sets, for each of SILVER, SILVERM and SILVERMIC and separately for BUY and SELL, the lots to order and how they are split: lots with an entry, target and stop loss exit at the target or the stop loss; lots with only a stop loss have no target and stay open until the stop loss or the MCX close. The split must add up to the lots ordered (default: 1 lot with target and stop loss). The lots are saved into each session when it is generated, so changing them later does not change sessions already generated. Example: BUY 3 lots, 2 with target and stop loss and 1 with only stop loss; if the target is hit, 2 lots exit there and the third lot runs until the stop loss or the close. P&amp;L = points × lot size × lots for each part.</p>
+        <p>Strategy rules sets, for each of SILVER, SILVERM and SILVERMIC and separately for BUY and SELL, the lots to order and how they are split: lots with an entry, target and stop loss exit at the target or the stop loss; lots with only a stop loss have no target and stay open until the stop loss or the contract's expiry. The split must add up to the lots ordered (default: 1 lot with target and stop loss). The lots are saved into each session when it is generated, so changing them later does not change sessions already generated. Example: BUY 3 lots, 2 with target and stop loss and 1 with only stop loss; if the target is hit, 2 lots exit there and the third lot runs until the stop loss or the expiry. P&amp;L = points × lot size × lots for each part.</p>
         <h2>Contract expiry dates</h2>
         <p>Expiry dates are read from Dhan's instrument master (the same file the app uses for lot sizes) once a day and kept after the contract expires. If Dhan cannot be reached, the exchange rule is shown instead: SILVER expires on the 5th of its contract month (Mar, May, Jul, Sep, Dec) and SILVERM / SILVERMIC on the last day of theirs (Feb, Apr, Jun, Aug, Nov), each moved back to the previous MCX trading day. A contract that only the rule knows cannot be traded or tested because its Dhan security ID is unknown.</p>
         <h2>MCX timings and holidays</h2>
@@ -334,7 +334,7 @@ function svSigned(value) {
 }
 
 function svTone(value) {
-  return value > 0 ? "win" : value < 0 ? "loss" : "";
+  return pnlClass(value);
 }
 
 function svEmpty(columns, text) {
@@ -628,9 +628,12 @@ function silverTradeRow(trade) {
 }
 
 function silverEntryRow(row) {
-  const [label, tone] = SILVER_OUTCOMES[row.outcome] || [row.outcome, "idle"];
+  const [name, tone] = SILVER_OUTCOMES[row.outcome] || [row.outcome, "idle"];
+  const label = row.outcome === "session_close" ? row.outcome_label || name : name; // "Expired" at contract expiry
+  const planned = `Planned stop loss ${amount(row.stop)}`;
+  const through = row.tsl_as_of ? `Data through ${dateLabel(row.tsl_as_of)}` : "TSL at entry";
   return `<tr><td>${h(dateLabel(row.session_date, SHORT_DATE))}</td><td>${h(row.symbol)}</td><td>${svSide(row.side)}</td><td>${h(row.contract)}</td><td class="num">${svLots(row)}</td>
-    <td class="num">${amount(row.entry_level)}</td><td class="num">${amount(row.target)}</td><td class="num">${amount(row.stop)}</td>
+    <td class="num">${amount(row.entry_level)}</td><td class="num">${amount(row.target)}</td><td class="num" title="${h(through)}">${amount(row.daily_tsl)}</td><td class="num" title="${h(planned)}">${amount(row.active_stop)}</td>
     <td><span class="outcome-badge ${tone}">${h(label)}</span></td><td class="num">${amount(row.exit_price ?? row.last_price)}</td>
     <td class="num ${svTone(row.pnl_points)}">${svSigned(row.pnl_points)}</td><td class="num ${svTone(row.pnl)}">${money(row.pnl)}</td></tr>`;
 }
@@ -661,8 +664,8 @@ function renderSilverHoldings() {
   }).join(""));
   renderSilverChart();
   const entries = sv.holdings?.entries || [];
-  setText("#sv-h-count", `${entries.length} entr${entries.length === 1 ? "y" : "ies"}`);
-  setHtml("#sv-h-body", entries.length ? entries.map(silverEntryRow).join("") : svEmpty(12, "No entries recorded yet. Entries are recorded for saved sessions."));
+  setText("#sv-h-count", `${entries.length} holding${entries.length === 1 ? "" : "s"}`);
+  setHtml("#sv-h-body", entries.length ? entries.map(silverEntryRow).join("") : svEmpty(13, "No holdings yet. Holdings are recorded for saved sessions."));
 }
 
 function renderSilverChart() {
@@ -803,7 +806,7 @@ async function refreshSilverReport() {
   ].join(""));
   setHtml("#sv-rp-symbols", report.by_symbol.map((row) => `<tr><td>${h(row.symbol)}</td><td class="num">${integer(row.entries)}</td><td class="num">${integer(row.wins)}</td><td class="num">${integer(row.losses)}</td><td class="num ${svTone(row.pnl)}">${money(row.pnl)}</td></tr>`).join("") || svEmpty(5, "No entries yet."));
   setText("#sv-rp-count", `${report.entries.length} entr${report.entries.length === 1 ? "y" : "ies"}`);
-  setHtml("#sv-rp-body", report.entries.length ? report.entries.map(silverEntryRow).join("") : svEmpty(12, "No entries in this range."));
+  setHtml("#sv-rp-body", report.entries.length ? report.entries.map(silverEntryRow).join("") : svEmpty(13, "No entries in this range."));
 }
 
 /* ───────── Rules: settings, holidays, events ───────── */

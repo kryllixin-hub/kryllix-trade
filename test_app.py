@@ -5980,6 +5980,42 @@ class BuyingStrategyTests(unittest.TestCase):
         self.assertEqual((holdings["stop"], holdings["planned_stop"]), (93.63, 93.63))
         self.assertIn("holdings_recalculated", events)
 
+    def test_completed_holdings_leave_the_list_the_next_day(self) -> None:
+        rows = [  # session, side, outcome, exit time
+            ("2026-10-01", "CALL", "open", None),
+            ("2026-12-14", "CALL", "target", "2026-12-16T10:05:00+05:30"),
+            ("2026-12-15", "CALL", "stop_loss", "2026-12-15T11:00:00+05:30"),
+            ("2026-12-15", "PUT", "expired", "2026-12-16T15:29:00+05:30"),
+            ("2026-12-16", "CALL", "stop_loss", "2026-12-16T09:45:00+05:30"),
+            ("2026-12-16", "PUT", "open", None),
+        ]
+        with app.connect_db(self.db_path) as db:
+            for session, side, outcome, exit_time in rows:
+                db.execute(
+                    """INSERT INTO buy_entries (session_date, option_type, expiry, strike, security_id, lot_size,
+                       entry_level, target, stop, entry_time, entry_price, outcome, exit_time, exit_price,
+                       pnl_points, pnl, created_at, updated_at)
+                       VALUES (?, ?, '2026-12-22', 26000, '1', 75, 100, 160, 80, ?, 100, ?, ?, 110, 10, 750, ?, ?)""",
+                    (session, side, f"{session}T09:31:00+05:30", outcome, exit_time, session, session),
+                )
+
+        def listed(now: datetime) -> tuple[list[tuple[str, str]], dict]:
+            payload = buying.holdings_payload(self.db_path, now)
+            return [(row["session_date"], row["option_type"]) for row in payload["holdings"]], payload["summary"]
+
+        shown, summary = listed(datetime(2026, 12, 16, 23, 59, tzinfo=app.IST))
+        self.assertEqual(shown, [
+            ("2026-12-16", "CALL"), ("2026-12-16", "PUT"), ("2026-12-15", "PUT"),
+            ("2026-12-14", "CALL"), ("2026-10-01", "CALL"),
+        ])
+        self.assertEqual((summary["open"], summary["closed"], summary["total_pnl"]), (2, 3, 3750))
+        # The day changes at midnight IST: only the open entries remain, whatever their age.
+        shown, summary = listed(datetime(2026, 12, 17, 0, 0, tzinfo=app.IST))
+        self.assertEqual(shown, [("2026-12-16", "PUT"), ("2026-10-01", "CALL")])
+        self.assertEqual((summary["open"], summary["closed"], summary["total_pnl"]), (2, 0, 1500))
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(len(buying.report_payload(db, None, None)["entries"]), len(rows))
+
     def test_holdings_chart_shows_candles_while_the_gap_check_is_pending(self) -> None:
         self._generate(datetime(2026, 12, 9, 16, 0, tzinfo=app.IST))
         with patch.object(app, "_resolve_contract_lot_sizes", return_value={"111": 75, "222": 75}):
@@ -6344,13 +6380,126 @@ class SilverMcxStrategyTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         entry = entries[0]
         self.assertEqual((entry["symbol"], entry["side"], entry["entry_price"], entry["outcome"]),
-                         ("SILVER", "BUY", 153204.63, "session_close"))
+                         ("SILVER", "BUY", 153204.63, "open"))  # held past the MCX close
         self.assertEqual(entry["pnl"], round((153130 + 50 * 29 - 153204.63) * 30, 2))
-        self.assertEqual(alerts, ["SILVER|2027-02-12|SILVER|BUY|entry", "SILVER|2027-02-12|SILVER|BUY|exit"])
+        self.assertEqual(alerts, ["SILVER|2027-02-12|SILVER|BUY|entry"])
         self.assertEqual(finalized, 0)  # SILVERM / SILVERMIC had no candles yet; retried later
         self.assertEqual(report["summary"]["entries"], 1)
         self.assertIn(b"SILVER MAR FUT", csv_bytes)
         toasts.assert_called()
+
+    def _follow(self, moments: list[datetime], days: dict[date, list[dict]]) -> list[dict]:
+        """Runs market_tick at each moment with SILVER candles; returns the holding after each."""
+        self.calls = []
+
+        def candles(api, security_id, start, end):
+            self.calls.append((security_id, start, end))
+            return {day: rows for day, rows in days.items() if start <= day <= end} if security_id == "564619" else {}
+
+        seen = []
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value={"access_token": "token"}),
+            patch.object(app, "_dhan_token_is_valid", return_value=True),
+            patch.object(app, "DhanApi"),
+            patch.object(silver, "intraday_candles", side_effect=candles),
+            patch.object(app, "_dispatch_toasts"),
+        ):
+            for moment in moments:
+                silver.market_tick(self.db_path, moment)
+                seen.append(silver.holdings_payload(self.db_path)["entries"][0])
+        return seen
+
+    def _day(self, day: date, *prices: tuple[float, float, float, float]) -> list[dict]:
+        start = datetime(day.year, day.month, day.day, 9, 1, tzinfo=app.IST)
+        return [self._candle(start + timedelta(minutes=n), *price) for n, price in enumerate(prices)]
+
+    def test_buy_holding_gets_a_new_tsl_every_day_and_exits_at_it(self) -> None:
+        self._sync_contracts()
+        self._generate(datetime(2027, 2, 12, 0, 30, tzinfo=app.IST))
+        silver.save_session(self.db_path, "2027-02-12")
+        fri, mon, tue, wed, thu = (date(2027, 2, d) for d in (12, 15, 16, 17, 18))
+        days = {
+            fri: self._day(fri, (153100, 153300, 152000, 153250)),        # BUY filled at 153204.63
+            mon: self._day(mon, (153300, 154000, 152500, 153900)),
+            tue: self._day(tue, (153900, 154500, 152800, 154400)),
+            wed: self._day(wed, (154400, 154900, 151900, 152000)),
+            thu: self._day(thu, (152000, 152100, 151000, 151200)),
+        }
+        at = lambda day, hour, minute=0: datetime(day.year, day.month, day.day, hour, minute, tzinfo=app.IST)
+        friday, weekend, monday, tuesday, wednesday = self._follow(
+            [at(fri, 23, 58), at(date(2027, 2, 14), 12), at(mon, 23, 58), at(tue, 23, 58), at(wed, 12)], days)
+        self.assertEqual((friday["outcome"], friday["stop"]), ("open", 150140.53))
+        # After Friday: 3DLL of 10, 11 and 12 Feb is 146979, looser than the MSL, so the stop stays.
+        self.assertEqual((friday["daily_tsl"], friday["tsl_as_of"], friday["active_stop"]),
+                         (146802.63, "2027-02-12", friday["stop"]))
+        self.assertEqual((weekend["daily_tsl"], weekend["outcome"]), (146802.63, "open"))
+        # After Monday: 11 Feb's low 146979 is still in the window. After Tuesday it is 152000.
+        self.assertEqual((monday["daily_tsl"], monday["tsl_as_of"]), (146802.63, "2027-02-15"))
+        self.assertEqual((tuesday["daily_tsl"], tuesday["active_stop"]), (round(152000 * 0.9988, 2),) * 2)
+        self.assertEqual(tuesday["stop"], friday["stop"])  # the planned level is kept
+        self.assertEqual(wednesday["outcome"], "open")      # low 151900 is above 151817.60
+        thursday = self._follow([at(thu, 12)], days)[0]
+        # Wednesday's low 151900 gives a looser TSL (151717.72); the stop does not move back.
+        self.assertEqual((thursday["daily_tsl"], thursday["active_stop"]), (151717.72, 151817.6))
+        self.assertEqual((thursday["outcome"], thursday["exit_price"], thursday["exit_time"][:10]),
+                         ("stop_loss", 151817.6, "2027-02-18"))
+
+    def test_follow_holding_sell_gap_and_expiry(self) -> None:
+        bars = [{"date": f"2027-02-{d}", "high": 1000.0, "low": 900.0} for d in ("09", "10", "11")]
+        fri, mon, tue, wed = (date(2027, 2, d) for d in (12, 15, 16, 17))
+        levels = silver.compute_levels(1000, 900)["SELL"]  # entry 898.92, target 880.94, stop 916.9
+        days = {fri: self._day(fri, (905, 906, 895, 896)), mon: self._day(mon, (896, 899, 890, 892)),
+                tue: self._day(tue, (892, 897, 888, 890)), wed: self._day(wed, (910, 912, 905, 906))}
+
+        def held(through: date, expiry: str = "2027-03-05", expired: bool = False) -> dict:
+            trade = silver.simulate_side(days[fri], "SELL", levels, entry_start=datetime_time(9, 1), lot_size=30,
+                                         session_over=True, carry=True)
+            trade.update(session_date="2027-02-12", expiry=expiry, active_stop=trade["stop"],
+                         daily_tsl=trade["trailing_stop"], tsl_as_of="2027-02-11")
+            return silver.follow_holding(trade, {day: rows for day, rows in days.items() if day <= through}, bars,
+                                         completed_through=through, expired=expired)
+
+        open_ = held(tue)  # 3DHH of 12, 15 and 16 Feb is 906
+        self.assertEqual((open_["status"], open_["daily_tsl"], open_["active_stop"]), ("open", 907.09, 907.09))
+        self.assertEqual(open_["pnl"], round((898.92 - 890) * 30, 2))
+        gap = held(wed)  # opens at 910, above the 907.09 stop: exits at the open
+        self.assertEqual((gap["status"], gap["exit_reason"], gap["exit_price"]), ("closed", "Stop loss", 910))
+        expired = held(tue, expiry="2027-02-16", expired=True)
+        self.assertEqual((expired["exit_reason"], expired["exit_price"]), ("Expired", 890))
+
+    def test_finished_days_are_not_reloaded_and_a_failed_load_keeps_the_holding(self) -> None:
+        self._sync_contracts()
+        self._generate(datetime(2027, 2, 12, 0, 30, tzinfo=app.IST))
+        silver.save_session(self.db_path, "2027-02-12")
+        fri, mon = date(2027, 2, 12), date(2027, 2, 15)
+        days = {fri: self._day(fri, (153100, 153300, 152000, 153250)), mon: self._day(mon, (153300, 154000, 152500, 153900))}
+        self._follow([datetime(2027, 2, 13, 0, 20, tzinfo=app.IST), datetime(2027, 2, 14, 12, 0, tzinfo=app.IST)], days)
+        self.assertEqual(sum(call[0] == "564619" for call in self.calls), 1)  # Friday is kept
+        self._follow([datetime(2027, 2, 15, 12, 0, tzinfo=app.IST)], days)
+        self.assertEqual([call for call in self.calls if call[0] == "564619"], [("564619", mon, mon)])
+        with (
+            patch.object(app, "_ensure_dhan_credentials", return_value=None),
+            patch.object(silver, "intraday_candles", side_effect=app.DhanApiError("offline")),
+        ):
+            silver.market_tick(self.db_path, datetime(2027, 2, 18, 12, 0, tzinfo=app.IST))
+        with app.connect_db(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT finalized FROM silver_sessions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT outcome FROM silver_entries").fetchone()[0], "open")
+
+    def test_holding_lists_every_record_without_a_day_limit(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            for day, outcome in (("2025-01-06", "session_close"), ("2026-12-18", "target"), ("2026-12-21", "open")):
+                db.execute("INSERT INTO silver_entries (session_date, symbol, side, contract, security_id, expiry, lot_size, "
+                           "entry_level, target, stop, main_stop, trailing_stop, entry_time, entry_price, outcome, "
+                           "pnl_points, pnl, updated_at) VALUES (?, 'SILVER', 'BUY', 'SILVER MAR FUT', '1', '2027-03-05', 30, "
+                           "100, 102, 98, 98, 97, ?, 100, ?, 1, 30, ?)", (day, day, outcome, day))
+        with patch.object(app, "DB_PATH", self.db_path):
+            data = silver.route("GET", "/api/silver/holdings", {}, {})["json"]
+        self.assertEqual([row["session_date"] for row in data["entries"]], ["2026-12-21", "2026-12-18", "2025-01-06"])
+        self.assertEqual((data["entries"][2]["active_stop"], data["entries"][2]["daily_tsl"]), (98, 97))
+        page_js = (Path(__file__).parent / "static" / "silver.js").read_text(encoding="utf-8")
+        self.assertIn("<h2>Holding</h2>", page_js)
+        self.assertNotIn("Recorded entries", page_js)
 
     def test_scheduler_creates_the_session_in_the_window_and_skips_holidays(self) -> None:
         self._sync_contracts()

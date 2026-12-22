@@ -1687,15 +1687,19 @@ _ENTRY_COLUMNS = (
 )
 
 
-def holdings_payload(path: Path, days: int = 30) -> dict[str, Any]:
-    current = _now()
+def holdings_payload(path: Path, now: datetime | None = None) -> dict[str, Any]:
+    """Open entries of any age plus the ones that completed today (IST).
+
+    A completed entry leaves this list the next day; it stays saved for the Market Report.
+    """
+    current = _now(now)
     today = current.date()
-    start = (today - timedelta(days=max(1, min(days, 180)))).isoformat()
     with core.connect_db(path) as db:
         rows = [
             _entry_row(row) for row in db.execute(
-                f"SELECT {_ENTRY_COLUMNS} FROM buy_entries WHERE session_date >= ? OR outcome = 'open' "
-                "ORDER BY session_date DESC, option_type", (start,),
+                f"SELECT {_ENTRY_COLUMNS} FROM buy_entries "
+                "WHERE outcome = 'open' OR substr(exit_time, 1, 10) = ? "
+                "ORDER BY session_date DESC, option_type", (today.isoformat(),),
             )
         ]
         has_session = find_plan(db, path, today)[0] is not None
@@ -2069,8 +2073,7 @@ def route(method: str, path: str, query: dict[str, list[str]], body: dict[str, A
             value = _first(query, "date")
             return {"json": live_payload(db_path, core._parse_iso_date(value, "Date") if value else None)}
         if path == "/api/buying/holdings":
-            days = _first(query, "days")
-            return {"json": holdings_payload(db_path, int(days) if days and days.isdigit() else 30)}
+            return {"json": holdings_payload(db_path)}
         if path == "/api/buying/report":
             with core.connect_db(db_path) as db:
                 return {"json": report_payload(db, _first(query, "from"), _first(query, "to"))}
