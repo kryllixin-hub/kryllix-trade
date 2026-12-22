@@ -4,9 +4,10 @@ function doPost(event) {
     console.log("doPost runs only when the app calls the Web App URL. Deploy a new version, then use Activate in the app.");
     return response({ active: false, message: "No request received. Use Activate in the app." });
   }
+  // Every running copy checks once a minute, so a routine check takes no lock. The lock is
+  // only for the rare writes that two requests could collide on (see withLock).
   const lock = LockService.getScriptLock();
   try {
-    lock.waitLock(10000);
     const request = JSON.parse(event.postData.contents);
     const email = String(request.email || "").trim().toLowerCase();
     const license = String(request.license || "").trim().toLowerCase();
@@ -43,8 +44,8 @@ function doPost(event) {
         message: "Add the Name, Email, License, StartDate, EndDate, Status, and MachineID headers.",
       });
     }
-    const lastCheckColumn = ensureColumn(sheet, headers, "LastCheck");
-    const currentVersionColumn = ensureColumn(sheet, headers, "currentVersion");
+    const lastCheckColumn = ensureColumn(lock, sheet, headers, "LastCheck");
+    const currentVersionColumn = ensureColumn(lock, sheet, headers, "currentVersion");
 
     const matches = values.slice(1).map((row, index) => ({ row, index })).filter(({ row }) =>
       String(row[columns.email]).trim().toLowerCase() === email
@@ -86,22 +87,30 @@ function doPost(event) {
     }
 
     const assignedMachineId = String(row[columns.machineId] || "").trim().toLowerCase();
+    const otherMachine = {
+      active: false,
+      message: "This license has been used on another machine. Activate it here to transfer the license.",
+    };
     if (assignedMachineId && assignedMachineId !== machineId && !activate) {
-      return response({
-        active: false,
-        message: "This license has been used on another machine. Activate it here to transfer the license.",
-      });
+      return response(otherMachine);
     }
+    let previousMachineId = assignedMachineId;
     if (assignedMachineId !== machineId) {
-      sheet.getRange(index + 2, columns.machineId + 1).setValue(machineId);
+      // Read the cell again inside the lock: another machine may have just claimed it.
+      previousMachineId = withLock(lock, () => {
+        const cell = sheet.getRange(index + 2, columns.machineId + 1);
+        const current = String(cell.getValue() || "").trim().toLowerCase();
+        if (current !== machineId && (!current || activate)) cell.setValue(machineId);
+        return current;
+      });
+      if (previousMachineId && previousMachineId !== machineId && !activate) {
+        return response(otherMachine);
+      }
     }
 
     // App updates: only for an active license on its own machine. The GitHub token never
     // leaves this script (Project Settings > Script properties: GITHUB_TOKEN, RELEASES_REPO).
     if (request.action === "update_check" || request.action === "update_download") {
-      // The sheet work is done. GitHub can take many seconds to answer, and holding the
-      // lock through that made every other license check fail with "Lock timeout".
-      lock.releaseLock();
       try {
         return request.action === "update_check"
           ? response({ active: true, message: "License active.", update: latestRelease() })
@@ -113,7 +122,7 @@ function doPost(event) {
 
     return response({
       active: true,
-      message: assignedMachineId && assignedMachineId !== machineId
+      message: previousMachineId && previousMachineId !== machineId
         ? "License activated on this machine. The previous machine will be deactivated."
         : "License active.",
       name: String(row[columns.name] || "").trim(),
@@ -125,24 +134,42 @@ function doPost(event) {
     const reason = String((error && error.message) || error || "unknown error").slice(0, 160);
     console.error(`License check failed: ${reason}`);
     return response({ active: false, message: `License verification failed: ${reason}` });
+  }
+}
+
+// Runs one short sheet change alone. Flushes before releasing so the next holder sees it.
+function withLock(lock, work) {
+  lock.waitLock(10000);
+  try {
+    const result = work();
+    SpreadsheetApp.flush();
+    return result;
   } finally {
-    if (lock.hasLock()) lock.releaseLock();
+    lock.releaseLock();
   }
 }
 
 // Finds a header (case-insensitive) or adds it after the last header. A sheet trimmed to
 // exactly its used columns has no room for a new one, so widen it first; writing outside
 // the sheet's grid throws "The coordinates of the range are outside the dimensions".
-function ensureColumn(sheet, headers, title) {
-  const existing = headers.indexOf(title.toLowerCase());
+function ensureColumn(lock, sheet, headers, title) {
+  const name = title.toLowerCase();
+  const existing = headers.indexOf(name);
   if (existing >= 0) return existing;
-  const column = headers.length;
-  if (typeof sheet.getMaxColumns === "function" && sheet.getMaxColumns() < column + 1) {
-    sheet.insertColumnsAfter(sheet.getMaxColumns(), column + 1 - sheet.getMaxColumns());
-  }
-  sheet.getRange(1, column + 1).setValue(title);
-  headers.push(title.toLowerCase());
-  return column;
+  return withLock(lock, () => {
+    // Another request may have added it since the sheet was read.
+    const latest = sheet.getDataRange().getValues()[0].map((value) => String(value).trim().toLowerCase());
+    headers.splice(0, headers.length, ...latest);
+    const added = headers.indexOf(name);
+    if (added >= 0) return added;
+    const column = headers.length;
+    if (typeof sheet.getMaxColumns === "function" && sheet.getMaxColumns() < column + 1) {
+      sheet.insertColumnsAfter(sheet.getMaxColumns(), column + 1 - sheet.getMaxColumns());
+    }
+    sheet.getRange(1, column + 1).setValue(title);
+    headers.push(name);
+    return column;
+  });
 }
 
 function dateValue(value, timezone, locale) {

@@ -28,6 +28,7 @@ function service(extraHeaders = [], extraValues = [], status = "ACTIVE", options
         throw new Error("The coordinates of the range are outside the dimensions of the sheet.");
       }
       return {
+        getValue() { return options.cellValue ?? rows[row - 1][column - 1]; },
         setValue(value) { rows[row - 1][column - 1] = value; return this; },
         setNumberFormat(format) { formats.set(`${row}:${column}`, format); return this; },
       };
@@ -39,7 +40,12 @@ function service(extraHeaders = [], extraValues = [], status = "ACTIVE", options
       getScriptLock: () => {
         const lock = {
           held: false,
-          waitLock() { lock.held = true; },
+          waitLock() {
+            if (options.lockBusy) {
+              throw new Error("Lock timeout: another process was holding the lock for too long.");
+            }
+            lock.held = true;
+          },
           hasLock: () => lock.held,
           releaseLock() { lock.held = false; },
         };
@@ -48,6 +54,7 @@ function service(extraHeaders = [], extraValues = [], status = "ACTIVE", options
       },
     },
     SpreadsheetApp: {
+      flush() {},
       getActiveSpreadsheet: () => ({
         getActiveSheet: () => sheet,
         getSpreadsheetTimeZone: () => "UTC",
@@ -140,4 +147,31 @@ test("an update check frees the lock before it calls GitHub", () => {
   assert.equal(result.active, true);
   assert.equal(heldDuringGithub, false);
   assert.equal(app.context.lastLock.held, false);
+});
+
+test("a routine check needs no lock, so a busy lock cannot fail it", () => {
+  const app = service(["LastCheck", "currentVersion"], [null, null], "ACTIVE", { lockBusy: true });
+  assert.equal(app.check({ currentVersion: "1.2.3" }).active, true);
+  assert.equal(app.check({ activate: true }).active, true);
+});
+
+test("moving a license to another machine still needs Activate and the lock", () => {
+  const other = "c".repeat(32);
+  const app = service(["LastCheck", "currentVersion"], [null, null]);
+  assert.equal(app.check({ machine_id: other }).active, false);
+  assert.equal(app.rows[1][6], machineId);
+  assert.match(app.check({ machine_id: other, activate: true }).message, /previous machine/);
+  assert.equal(app.rows[1][6], other);
+  assert.equal(app.context.lastLock.held, false);
+  const busy = service(["LastCheck", "currentVersion"], [null, null], "ACTIVE", { lockBusy: true });
+  assert.equal(busy.check({ machine_id: other, activate: true }).active, false);
+  assert.equal(busy.rows[1][6], machineId);
+});
+
+test("a machine that loses the race for an unclaimed license is refused", () => {
+  const app = service(["LastCheck", "currentVersion"], [null, null], "ACTIVE",
+    { cellValue: "c".repeat(32) });
+  app.rows[1][6] = "";
+  assert.equal(app.check().active, false);
+  assert.equal(app.rows[1][6], "");
 });
