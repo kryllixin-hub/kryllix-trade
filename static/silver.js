@@ -3,7 +3,7 @@
 /* Silver MCX 3-Day Breakout: pages, rendering and events.
    Loaded before app.js, like buying.js: the top level only creates markup; app.js helpers
    (h, amount, money, request, notify, dateLabel, kpi, setHtml ...) are used from functions
-   that run later. Holidays come from the shared list in Settings & data → Holiday calendar.
+   that run later. Holidays are MCX's own calendar (silver.py), plus dates added by hand in Settings.
    These pages keep their own session date because MCX trades until late evening. */
 
 const SILVER_ID = "silver-mcx-three-day-breakout";
@@ -115,7 +115,7 @@ function silverPagesMarkup() {
 
   const holdings = `
     <section class="view" id="view-silver-holdings">
-      ${svHeading("chart", `${SILVER_EYEBROW} · LIVE`, "Market &amp; Holdings", "Today's session followed on 1-minute MCX candles: every BUY and SELL setup, its entry and exit, and all your holdings. One entry per side per session; an entry still open at the MCX close stays in Holding and its TSL is updated every day.", `<span class="live-state" id="sv-h-state"><i></i><span id="sv-h-status">Loading…</span></span><button id="sv-h-refresh" class="secondary-button" type="button">${svIcon("refresh")}Refresh</button>`)}
+      ${svHeading("chart", `${SILVER_EYEBROW} · LIVE`, "Market &amp; Holdings", "Today's session followed on 1-minute MCX candles: every BUY and SELL setup, its entry and exit, and your current holdings. One entry per side per session; an entry still open at the MCX close stays in Holding and its TSL is updated every day.", `<span class="live-state" id="sv-h-state"><i></i><span id="sv-h-status">Loading…</span></span><button id="sv-h-refresh" class="secondary-button" type="button">${svIcon("refresh")}Refresh</button>`)}
       <p class="chart-warning" id="sv-h-warning" role="status" hidden></p>
       <div class="kpi-strip" id="sv-h-metrics"></div>
       <article class="panel terminal-chart">
@@ -131,7 +131,7 @@ function silverPagesMarkup() {
         ${svTable(["Instrument", "Side", "Contract", "#Lots", "#Entry", "#Target", "#Stop loss", "Status", "Entry time", "#Exit / last", "#Points", "#P&amp;L · INR"], "sv-h-setups")}
       </article>
       <article class="panel table-panel">
-        <div class="panel-heading"><div><div><h2>Holding</h2><p>All holdings from saved sessions, open and completed, newest first. TSL is updated every day: BUY 3DLL − 0.12%, SELL 3DHH + 0.12%; the stop loss only tightens. P&amp;L is gross before charges.</p></div></div><span class="count-badge" id="sv-h-count">0 holdings</span></div>
+        <div class="panel-heading"><div><div><h2>Holding</h2><p>Open holdings and the ones completed today, newest first. Earlier completed records are in Market Report. TSL is updated every day: BUY 3DLL − 0.12%, SELL 3DHH + 0.12%; the stop loss only tightens. P&amp;L is gross before charges.</p></div></div><span class="count-badge" id="sv-h-count">0 holdings</span></div>
         ${svTable(["Session", "Instrument", "Side", "Contract", "#Lots", "#Entry", "#Target", "#TSL", "#Stop loss", "Outcome", "#Exit / last", "#Points", "#P&amp;L · INR"], "sv-h-body")}
       </article>
       ${SILVER_DISCLAIMER}
@@ -142,7 +142,7 @@ function silverPagesMarkup() {
       ${svHeading("database", "DHAN MARKET DATA · MCX", "Market Data", "MCX trading hours and the last three completed sessions of each chosen contract, read from Dhan when the session is created.")}
       <div class="content-grid">
         <article class="panel">
-          <div class="panel-heading"><div><span class="panel-icon blue">${svIcon("calendar")}</span><div><h2>MCX market status</h2><p>Times are IST. MCX closes at 23:30 while the USA observes daylight saving time and at 23:55 otherwise.</p></div></div></div>
+          <div class="panel-heading"><div><span class="panel-icon blue">${svIcon("calendar")}</span><div><h2>MCX market status</h2><p>Times are IST. Morning session 09:00–17:00, evening session from 17:00 to 23:30 while the USA observes daylight saving time and to 23:55 otherwise. A holiday can close either or both.</p></div></div></div>
           <div class="reference-list" id="sv-market-status"></div>
         </article>
         <article class="panel">
@@ -275,7 +275,7 @@ function silverPagesMarkup() {
         </ul>
       </article>
       <article class="panel">
-        <div class="panel-heading"><div><span class="panel-icon mint">${svIcon("calendar")}</span><div><h2>MCX timings and holidays</h2><p>Holidays are the same list the option strategies use, managed under Settings &amp; data → Holiday calendar.</p></div></div><button class="secondary-button" type="button" data-sv-holidays>${svIcon("calendar")}Open holiday calendar</button></div>
+        <div class="panel-heading"><div><span class="panel-icon mint">${svIcon("calendar")}</span><div><h2>MCX timings and holidays</h2><p>MCX's own holiday calendar, by session. Dates you add under Settings &amp; data → Holiday calendar close the whole day.</p></div></div><button class="secondary-button" type="button" data-sv-holidays>${svIcon("calendar")}Open holiday calendar</button></div>
         <div class="settings-summary" id="sv-timings"></div>
       </article>
       <article class="panel">
@@ -307,7 +307,7 @@ function silverPagesMarkup() {
         <h2>Contract expiry dates</h2>
         <p>Expiry dates are read from Dhan's instrument master (the same file the app uses for lot sizes) once a day and kept after the contract expires. If Dhan cannot be reached, the exchange rule is shown instead: SILVER expires on the 5th of its contract month (Mar, May, Jul, Sep, Dec) and SILVERM / SILVERMIC on the last day of theirs (Feb, Apr, Jun, Aug, Nov), each moved back to the previous MCX trading day. A contract that only the rule knows cannot be traded or tested because its Dhan security ID is unknown.</p>
         <h2>MCX timings and holidays</h2>
-        <p>MCX trades Monday to Friday from 09:00 to 23:30 IST while the USA observes daylight saving time (second Sunday of March to first Sunday of November) and to 23:55 otherwise. Holidays are the app's shared holiday list (Settings &amp; data → Holiday calendar), the same one the option strategies use; no session is created for a listed day. MCX sometimes trades an evening session on an NSE holiday; to follow one, remove that day from the list.</p>
+        <p>MCX trades Monday to Friday from 09:00 to 23:30 IST while the USA observes daylight saving time (second Sunday of March to first Sunday of November) and to 23:55 otherwise. MCX has a morning session (09:00–17:00) and an evening session (from 17:00), and a holiday can close either or both. The app carries MCX's 2026 holiday calendar; on a half holiday the open session is traded and followed, and no session is created when both are closed. NSE holidays do not apply. Dates you add under Settings &amp; data → Holiday calendar close the whole day, and a year without an MCX calendar follows that list.</p>
         <h2>Data caveats</h2>
         <ul class="rule-list">
           <li>Fills are at the planned levels with no slippage. When one 1-minute candle reaches both target and stop loss, the stop loss is assumed.</li>
@@ -486,7 +486,7 @@ function renderSilverOverview(data) {
     setText("#sv-calendar-detail", `${day.reason}. Next trading day: ${dateLabel(data.market.next_trading_day)}.`);
   } else if (day.special) {
     setText("#sv-calendar-title", "Special MCX session");
-    setText("#sv-calendar-detail", `MCX trades ${day.open}–${day.close} IST on ${dateLabel(day.date)}.`);
+    setText("#sv-calendar-detail", `MCX trades ${day.open}–${day.close} IST on ${dateLabel(day.date)}.${day.note ? ` ${day.note}.` : ""}`);
   }
   const status = data.session_status;
   // Same states, wording and dot colours as the option strategies' Overview banner.
@@ -665,7 +665,7 @@ function renderSilverHoldings() {
   renderSilverChart();
   const entries = sv.holdings?.entries || [];
   setText("#sv-h-count", `${entries.length} holding${entries.length === 1 ? "" : "s"}`);
-  setHtml("#sv-h-body", entries.length ? entries.map(silverEntryRow).join("") : svEmpty(13, "No holdings yet. Holdings are recorded for saved sessions."));
+  setHtml("#sv-h-body", entries.length ? entries.map(silverEntryRow).join("") : svEmpty(13, "No open holdings, and none completed today."));
 }
 
 function renderSilverChart() {
@@ -871,7 +871,8 @@ async function saveSilverSettings(payload, message) {
 
 function renderSilverTimings() {
   setHtml("#sv-timings", [
-    ["Regular session", "Mon–Fri 09:00 IST"],
+    ["Morning session", "Mon–Fri 09:00–17:00 IST"],
+    ["Evening session", "Mon–Fri from 17:00 IST"],
     ["Close (US daylight saving)", "23:30 IST · Mar–Nov"],
     ["Close (US standard time)", "23:55 IST · Nov–Mar"],
   ].map(([label, value]) => `<div><span>${h(label)}</span><strong>${h(value)}</strong></div>`).join(""));

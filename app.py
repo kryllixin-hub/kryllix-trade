@@ -3768,6 +3768,7 @@ def _build_dashboard(
                 "SELECT holiday_date AS date, description, source FROM holidays ORDER BY holiday_date"
             )
         ],
+        "mcx_holidays": silver.mcx_calendar(),
         "holiday_source": integration_settings["holiday_source_url"],
         "holiday_last_sync_at": integration_settings["holiday_last_sync_at"],
     }

@@ -3,12 +3,13 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#1b1a19">
+    <meta name="theme-color" content="#0078d4">
     <meta name="color-scheme" content="light dark">
     <title>Kryllix Trade — Options workspace</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/static/app.css">
     <script src="/static/theme.js"></script>
+    <script src="/static/tab-guard.js"></script>
   </head>
   <body class="app-loading">
     <svg class="icon-sprite" aria-hidden="true" focusable="false">
@@ -849,6 +850,11 @@
             <div class="table-panel">
               <div class="panel-heading"><div><div><h2>Holiday dates</h2><p>Imported from the shared holiday data source.</p></div></div><span class="count-badge" id="holiday-count">0 dates</span></div>
               <div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Source</th></tr></thead><tbody id="holidays-table"></tbody></table></div>
+            </div>
+            <div class="table-panel">
+              <div class="panel-heading"><div><div><h2>MCX holidays</h2><p>Used by Silver MCX. Morning session 09:00–17:00, evening session 17:00–23:30 / 23:55.</p></div></div><span class="count-badge" id="mcx-holiday-count">0 dates</span></div>
+              <div class="table-wrap"><table><thead><tr><th>Date</th><th>Holiday</th><th>Morning session</th><th>Evening session</th></tr></thead><tbody id="mcx-holidays-table"></tbody></table></div>
+              <a class="source-link" href="https://www.mcxindia.com/market-operations/trading-surveillance/trading-holidays" target="_blank" rel="noreferrer">Open MCX holiday calendar <svg class="icon inline"><use href="#i-external"/></svg></a>
             </div>
           </article>
 

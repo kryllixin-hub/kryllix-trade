@@ -24,9 +24,11 @@ Rules (see the workbook):
   5. Sessions are created between 00:00 and 08:00 IST (after the previous MCX session has
      closed) and entries are taken from 09:01.
 
-MCX trading hours are 09:00 to 23:30 IST while the USA observes daylight saving time and
-09:00 to 23:55 otherwise. Holidays are the app's shared list (Settings & data → Holidays),
-the same one the option strategies use: every listed day is treated as a closed day.
+MCX has a morning session (09:00-17:00) and an evening session (17:00 to 23:30 IST while
+the USA observes daylight saving time, 23:55 otherwise), and a holiday can close either or
+both. MCX_HOLIDAYS is MCX's own calendar; for the years it covers, the NSE holidays in the
+app's shared list do not apply. Dates added by hand under Settings & data → Holidays still
+close the whole day, and a year without an MCX calendar follows the shared list.
 """
 from __future__ import annotations
 
@@ -83,6 +85,28 @@ RULES: dict[str, float] = {
 MCX_OPEN = datetime_time(9, 0)
 MCX_CLOSE_SUMMER = datetime_time(23, 30)  # while the USA observes daylight saving time
 MCX_CLOSE_WINTER = datetime_time(23, 55)
+MCX_EVENING_OPEN = datetime_time(17, 0)  # also when the morning session ends
+
+# https://www.mcxindia.com/market-operations/trading-surveillance/trading-holidays
+# (read on 2026-12-28). "closed": both sessions; "morning" / "evening": only that one trades.
+MCX_HOLIDAYS: dict[str, tuple[str, str]] = {
+    "2026-01-01": ("New Year Day", "morning"),
+    "2026-01-26": ("Republic Day", "closed"),
+    "2026-03-03": ("Holi", "evening"),
+    "2026-03-26": ("Shri Ram Navmi", "evening"),
+    "2026-03-31": ("Shri Mahavir Jayanti", "evening"),
+    "2026-04-03": ("Good Friday", "closed"),
+    "2026-04-14": ("Dr. Baba Saheb Ambedkar Jayanti", "evening"),
+    "2026-05-01": ("Maharashtra Day", "evening"),
+    "2026-05-28": ("Bakri Id", "evening"),
+    "2026-06-26": ("Moharram", "evening"),
+    "2026-09-14": ("Ganesh Chaturthi", "evening"),
+    "2026-10-02": ("Mahatma Gandhi Jayanti", "closed"),
+    "2026-10-20": ("Dassera", "evening"),
+    "2026-11-10": ("Diwali-Balipratipada", "evening"),
+    "2026-11-24": ("Guru Nanak Jayanti", "evening"),
+    "2026-12-25": ("Christmas", "closed"),
+}
 DEFAULT_ENTRY_START = "09:01"
 DEFAULT_WINDOW_START = "00:00"
 DEFAULT_WINDOW_END = "08:00"
@@ -360,23 +384,52 @@ def regular_close(day: date) -> datetime_time:
 
 
 def holiday_map(db: sqlite3.Connection) -> dict[date, dict[str, Any]]:
-    """The app's holiday list (Settings & data → Holidays), shared with the option strategies.
-    Each listed day is treated as a day MCX is closed."""
-    result: dict[date, dict[str, Any]] = {}
+    """MCX's calendar, plus the app's shared list (Settings & data → Holidays) for dates added
+    by hand and for years MCX_HOLIDAYS does not cover. Shared-list days close MCX all day."""
+    result: dict[date, dict[str, Any]] = {
+        date.fromisoformat(day): {"status": status, "description": name, "source": "MCX"}
+        for day, (name, status) in MCX_HOLIDAYS.items()
+    }
+    covered = {day.year for day in result}
     for row in db.execute("SELECT holiday_date, description, source FROM holidays"):
         try:
             day = date.fromisoformat(row["holiday_date"])
         except ValueError:
             continue
+        if day in result or (day.year in covered and row["source"] != "manual"):
+            continue
         result[day] = {"status": "closed", "description": row["description"] or "", "source": row["source"]}
     return result
 
 
+def mcx_calendar() -> list[dict[str, str]]:
+    """MCX_HOLIDAYS by session, for Settings & data → Holiday calendar."""
+    return [
+        {"date": day, "description": name,
+         "morning": "Open" if status == "morning" else "Closed",
+         "evening": "Open" if status == "evening" else "Closed"}
+        for day, (name, status) in sorted(MCX_HOLIDAYS.items())
+    ]
+
+
+def holiday_label(holiday: dict[str, Any]) -> str:
+    name = (holiday.get("description") or "").strip() or "Holiday"
+    only = {"morning": "morning session only", "evening": "evening session only"}.get(holiday["status"])
+    return f"{name} · {only}" if only else name
+
+
 def market_hours(day: date, holidays: dict[date, dict[str, Any]]) -> dict[str, Any] | None:
     """MCX's session on `day` ({open, close, special, note}), or None when MCX is closed."""
-    if day in holidays or day.weekday() >= 5:
+    holiday = holidays.get(day)
+    status = holiday["status"] if holiday else ""
+    if status == "closed" or day.weekday() >= 5:
         return None
-    return {"open": MCX_OPEN, "close": regular_close(day), "special": False, "note": ""}
+    return {
+        "open": MCX_EVENING_OPEN if status == "evening" else MCX_OPEN,
+        "close": MCX_EVENING_OPEN if status == "morning" else regular_close(day),
+        "special": bool(status),
+        "note": f"Holiday: {holiday_label(holiday)}" if holiday else "",
+    }
 
 
 def is_trading_day(day: date, holidays: dict[date, dict[str, Any]]) -> bool:
@@ -1169,7 +1222,7 @@ def dashboard(db: sqlite3.Connection, path: Path, selected: date | None = None,
                             "created_at": preview["created_at"], "status": "preview"})
     history.sort(key=lambda row: row["session_date"], reverse=True)
     upcoming = [
-        {"date": key.isoformat(), "description": value["description"], "source": value["source"]}
+        {"date": key.isoformat(), "description": holiday_label(value), "source": value["source"]}
         for key, value in sorted(holidays.items()) if key >= current.date()
     ][:8]
     hours = market_hours(day, holidays)
@@ -1187,6 +1240,7 @@ def dashboard(db: sqlite3.Connection, path: Path, selected: date | None = None,
             "open": hours["open"].strftime("%H:%M") if hours else None,
             "close": hours["close"].strftime("%H:%M") if hours else None,
             "special": bool(hours and hours["special"]),
+            "note": hours["note"] if hours else "",
         },
         "upcoming_holidays": upcoming,
         "last_error": error,
@@ -1506,10 +1560,19 @@ def report_csv(db: sqlite3.Connection, start: str | None, end: str | None) -> tu
     return buffer.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", name
 
 
-def holdings_payload(path: Path) -> dict[str, Any]:
-    """Every recorded holding, open and completed, newest first."""
+def _completed_on(row: dict[str, Any]) -> str:
+    """The day the last lot exited. A stop-only lot can run on after the headline exit."""
+    times = [row["exit_time"], *(leg.get("exit_time") for leg in row["legs"].values())]
+    return max((value for value in times if value), default="")[:10]
+
+
+def holdings_payload(path: Path, now: datetime | None = None) -> dict[str, Any]:
+    """Open holdings of any age plus the ones completed today (IST), newest first.
+    Earlier completed records stay in Market Report."""
+    today = _now(now).date().isoformat()
     with core.connect_db(path) as db:
-        entries = _entry_rows(db, None, None)
+        entries = [row for row in _entry_rows(db, None, None)
+                   if row["outcome"] == "open" or _completed_on(row) == today]
     return {"entries": entries, "summary": report_payload_summary(entries)}
 
 

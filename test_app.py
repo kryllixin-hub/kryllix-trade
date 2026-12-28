@@ -6140,6 +6140,29 @@ class SilverMcxStrategyTests(unittest.TestCase):
         self.assertEqual(silver.next_trading_day(date(2026, 1, 23), holidays), date(2026, 1, 27))
         self.assertIsNone(silver.route("GET", "/api/silver/holidays", {}, {}))  # no separate MCX calendar
 
+    def test_mcx_holidays_close_the_morning_evening_or_both(self) -> None:
+        with app.connect_db(self.db_path) as db:
+            app.upsert_holiday(db, {"date": "2026-11-09", "description": "NSE only"}, "NSE")
+            app.upsert_holiday(db, {"date": "2026-11-11", "description": "Added by hand"})
+            holidays = silver.holiday_map(db)
+        hours = lambda day: silver.market_hours(day, holidays)
+        holi, new_year = hours(date(2026, 3, 3)), hours(date(2026, 1, 1))
+        self.assertEqual((holi["open"], holi["close"]), (datetime_time(17, 0), datetime_time(23, 55)))
+        self.assertEqual((new_year["open"], new_year["close"]), (datetime_time(9, 0), datetime_time(17, 0)))
+        self.assertIsNone(hours(date(2026, 12, 25)))
+        self.assertEqual(hours(date(2026, 11, 9))["open"], datetime_time(9, 0))  # NSE holidays do not apply
+        self.assertIsNone(hours(date(2026, 11, 11)))
+        status = silver.market_status(datetime(2026, 3, 3, 10, 0, tzinfo=app.IST), holidays)
+        self.assertEqual((status["is_trading_day"], status["is_open"]), (True, False))
+        self.assertEqual(status["note"], "Holiday: Holi · evening session only")
+        after_morning = datetime(2026, 1, 1, 17, 0, tzinfo=app.IST)
+        self.assertEqual(silver.active_session_date(after_morning, holidays), date(2026, 1, 2))
+        listed = {row["date"]: (row["morning"], row["evening"]) for row in silver.mcx_calendar()}
+        self.assertEqual(len(listed), 16)
+        self.assertEqual(listed["2026-01-01"], ("Open", "Closed"))
+        self.assertEqual(listed["2026-03-03"], ("Closed", "Open"))
+        self.assertEqual(listed["2026-12-25"], ("Closed", "Closed"))
+
     def test_active_session_date_rolls_after_the_mcx_close(self) -> None:
         friday = date(2026, 12, 18)
         self.assertEqual(silver.active_session_date(datetime(2026, 12, 18, 6, 0, tzinfo=app.IST), {}), friday)
@@ -6406,7 +6429,7 @@ class SilverMcxStrategyTests(unittest.TestCase):
         ):
             for moment in moments:
                 silver.market_tick(self.db_path, moment)
-                seen.append(silver.holdings_payload(self.db_path)["entries"][0])
+                seen.append(silver.holdings_payload(self.db_path, moment)["entries"][0])
         return seen
 
     def _day(self, day: date, *prices: tuple[float, float, float, float]) -> list[dict]:
@@ -6486,17 +6509,27 @@ class SilverMcxStrategyTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT finalized FROM silver_sessions").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT outcome FROM silver_entries").fetchone()[0], "open")
 
-    def test_holding_lists_every_record_without_a_day_limit(self) -> None:
+    def test_holding_shows_open_records_and_those_completed_today(self) -> None:
+        records = (  # session, outcome, headline exit, stop-only lot exit
+            ("2025-01-06", "open", None, None),
+            ("2026-12-21", "target", "2026-12-22", None),       # completed earlier: hidden
+            ("2026-12-22", "stop_loss", "2026-12-28", None),    # completed today
+            ("2026-12-23", "target", "2026-12-24", "2026-12-28"),  # last lot exited today
+            ("2026-12-24", "session_close", "2026-12-24", None),  # expired or closed earlier
+        )
         with app.connect_db(self.db_path) as db:
-            for day, outcome in (("2025-01-06", "session_close"), ("2026-12-18", "target"), ("2026-12-21", "open")):
+            for day, outcome, exit_day, leg_day in records:
+                legs = {"stop_only": {"exit_time": f"{leg_day}T10:00:00+05:30"}} if leg_day else {}
                 db.execute("INSERT INTO silver_entries (session_date, symbol, side, contract, security_id, expiry, lot_size, "
                            "entry_level, target, stop, main_stop, trailing_stop, entry_time, entry_price, outcome, "
-                           "pnl_points, pnl, updated_at) VALUES (?, 'SILVER', 'BUY', 'SILVER MAR FUT', '1', '2027-03-05', 30, "
-                           "100, 102, 98, 98, 97, ?, 100, ?, 1, 30, ?)", (day, day, outcome, day))
-        with patch.object(app, "DB_PATH", self.db_path):
-            data = silver.route("GET", "/api/silver/holdings", {}, {})["json"]
-        self.assertEqual([row["session_date"] for row in data["entries"]], ["2026-12-21", "2026-12-18", "2025-01-06"])
+                           "exit_time, legs_json, pnl_points, pnl, updated_at) VALUES (?, 'SILVER', 'BUY', 'SILVER MAR FUT', "
+                           "'1', '2027-03-05', 30, 100, 102, 98, 98, 97, ?, 100, ?, ?, ?, 1, 30, ?)",
+                           (day, day, outcome, exit_day and f"{exit_day}T10:00:00+05:30", json.dumps(legs), day))
+        data = silver.holdings_payload(self.db_path, datetime(2026, 12, 28, 11, 0, tzinfo=app.IST))
+        self.assertEqual([row["session_date"] for row in data["entries"]], ["2026-12-23", "2026-12-22", "2025-01-06"])
         self.assertEqual((data["entries"][2]["active_stop"], data["entries"][2]["daily_tsl"]), (98, 97))
+        with app.connect_db(self.db_path) as db:  # Market Report keeps everything
+            self.assertEqual(len(silver.report_payload(db, None, None)["entries"]), 5)
         page_js = (Path(__file__).parent / "static" / "silver.js").read_text(encoding="utf-8")
         self.assertIn("<h2>Holding</h2>", page_js)
         self.assertNotIn("Recorded entries", page_js)

@@ -2258,6 +2258,7 @@ function renderDashboard() {
   renderChain(data);
   renderSettings(data.settings);
   renderHolidays(data.holidays);
+  renderMcxHolidays(data.mcx_holidays || []);
   renderSessionHistory(data.session_history || []);
   const calendar = data.calendar;
   const notTradingDay = Boolean(calendar && !calendar.is_trading_day);
@@ -2517,6 +2518,13 @@ function renderSettings(settings) {
   document.querySelector("#playbook-summary").innerHTML = rows
     .map(([label, value]) => `<div><span>${h(label)}</span><strong>${h(value)}</strong></div>`)
     .join("");
+}
+
+function renderMcxHolidays(holidays) {
+  document.querySelector("#mcx-holiday-count").textContent = `${holidays.length} date${holidays.length === 1 ? "" : "s"}`;
+  document.querySelector("#mcx-holidays-table").innerHTML = holidays.length
+    ? holidays.map((holiday) => `<tr><td>${h(dateLabel(holiday.date))}</td><td>${h(holiday.description)}</td><td>${h(holiday.morning)}</td><td>${h(holiday.evening)}</td></tr>`).join("")
+    : '<tr><td colspan="4" class="empty-cell">No MCX holiday dates are available.</td></tr>';
 }
 
 function renderHolidays(holidays) {
@@ -3355,6 +3363,12 @@ document.querySelector("#dhan-form").addEventListener("submit", async (event) =>
   finally { button.disabled = false; }
 });
 document.querySelector("#menu-toggle").addEventListener("click", (event) => {
+  // Wide screens: the button hides or shows the side menu. Narrow screens: it slides the menu over the page.
+  if (window.matchMedia("(min-width: 861px)").matches) {
+    const collapsed = document.body.classList.toggle("nav-collapsed");
+    event.currentTarget.setAttribute("aria-expanded", String(!collapsed));
+    return;
+  }
   const open = document.body.classList.toggle("nav-open");
   event.currentTarget.setAttribute("aria-expanded", String(open));
 });

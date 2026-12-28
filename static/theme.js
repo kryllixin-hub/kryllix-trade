@@ -2,7 +2,7 @@
   const STORAGE_KEY = "kryllix-theme";
   const root = document.documentElement;
   const media = window.matchMedia("(prefers-color-scheme: dark)");
-  const THEME_COLORS = { light: "#1b1a19", dark: "#11100f" };
+  const THEME_COLORS = { light: "#0078d4", dark: "#0b0a0a" };
 
   function storedMode() {
     try {

@@ -109,8 +109,9 @@ settings (tables `silver_*`, settings under the strategy id
   its target, stop loss or contract expiry. After every completed session its TSL is
   recalculated from the last three completed sessions of its own contract (BUY 3DLL −
   0.12%, SELL 3DHH + 0.12%); the stop loss only tightens. A day that opens beyond the
-  stop loss or target exits at that open. Market & Holdings → **Holding** lists every
-  holding, open and completed, with no day limit. Entries closed at the MCX close by
+  stop loss or target exits at that open. Market & Holdings → **Holding** lists open
+  holdings of any age and the ones completed today (IST); earlier completed records
+  are in Market Report. Entries closed at the MCX close by
   earlier versions keep that result. `silver_entries` gains `active_stop`, `daily_tsl`
   and `tsl_as_of` automatically.
 - **Backtest** replays up to 60 days from Dhan's daily and 1-minute MCX candles,
