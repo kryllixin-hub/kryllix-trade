@@ -21,9 +21,12 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import MagicMock, call, patch
 
+import dhan_share
 import app
 import buying
 import silver
+
+dhan_share.ENABLED = False  # tests never read or write the real shared Dhan token
 
 class StrategyTests(unittest.TestCase):
     def setUp(self) -> None:

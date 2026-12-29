@@ -49,6 +49,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import buying
+import dhan_share
 import silver
 
 
@@ -2135,6 +2136,58 @@ def _generate_dhan_token_with_totp(credentials: dict[str, str]) -> dict[str, str
     return {**credentials, "access_token": access_token, "access_token_expiry": expiry}
 
 
+def _adopt_shared_dhan_token(
+    db: sqlite3.Connection,
+    credential_set: int,
+    credentials: dict[str, str],
+    rejected_access_token: str | None,
+    current: datetime,
+) -> dict[str, str]:
+    """Take a newer token for this Dhan client made by another Kryllix app on this PC."""
+    shared = dhan_share.load(credentials["client_id"])
+    if not shared or shared["token"] in (credentials.get("access_token"), rejected_access_token):
+        return credentials
+    expires = datetime.fromtimestamp(shared["expires"], IST)
+    if expires <= current + DHAN_TOKEN_REFRESH_MARGIN:
+        return credentials
+    if (
+        credentials.get("access_token") != rejected_access_token
+        and _dhan_token_is_valid(credentials, current)
+        and _parse_dhan_expiry(credentials["access_token_expiry"]) > expires
+    ):
+        return credentials
+    updated = {
+        **credentials, "access_token": shared["token"],
+        "access_token_expiry": expires.isoformat(),
+    }
+    _save_dhan_credentials(db, updated, credential_set)
+    db.commit()
+    return _with_credential_set(updated, credential_set)
+
+
+def _authorize_dhan_for_all_apps(
+    db: sqlite3.Connection,
+    credential_set: int,
+    credentials: dict[str, str],
+    rejected_access_token: str | None,
+    current: datetime,
+) -> dict[str, str]:
+    """A new token, unless another app has just made one. Only one app asks Dhan at a time."""
+    client_id = credentials["client_id"]
+    with dhan_share.lock(client_id):
+        newer = _adopt_shared_dhan_token(
+            db, credential_set, credentials, rejected_access_token, current
+        )
+        if newer.get("access_token") != credentials.get("access_token"):
+            return dict(newer)
+        authorized = _generate_dhan_token_with_totp(credentials)
+        dhan_share.save(
+            client_id, authorized["access_token"],
+            _parse_dhan_expiry(authorized["access_token_expiry"]).timestamp(),
+        )
+        return authorized
+
+
 def _ensure_dhan_set_credentials(
     db: sqlite3.Connection,
     credential_set: int,
@@ -2151,6 +2204,9 @@ def _ensure_dhan_set_credentials(
     if not _dhan_auto_authorization_configured(credentials):
         return credentials
     current = (now or datetime.now(IST)).astimezone(IST)
+    credentials = _adopt_shared_dhan_token(
+        db, credential_set, credentials, rejected_access_token, current
+    )
     if not force and _dhan_token_is_valid(
         credentials, current + DHAN_TOKEN_REFRESH_MARGIN
     ):
@@ -2159,6 +2215,9 @@ def _ensure_dhan_set_credentials(
         credentials = _load_dhan_credentials(db, credential_set)
         if not _dhan_auto_authorization_configured(credentials):
             return credentials
+        credentials = _adopt_shared_dhan_token(
+            db, credential_set, credentials, rejected_access_token, current
+        )
         if (
             rejected_access_token is not None
             and credentials.get("access_token") != rejected_access_token
@@ -2208,7 +2267,9 @@ def _ensure_dhan_set_credentials(
         state["last_attempt"] = time.monotonic()
         state["client_id"] = client_id
         try:
-            authorized = _generate_dhan_token_with_totp(credentials)
+            authorized = _authorize_dhan_for_all_apps(
+                db, credential_set, credentials, rejected_access_token, current
+            )
         except RequestError as exc:
             prefix = "" if credential_set == 1 else f" ({_dhan_set_label(credential_set)})"
             message = f"Automatic Dhan authorization failed{prefix}: {exc}"
