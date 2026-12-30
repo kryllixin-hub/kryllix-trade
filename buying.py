@@ -390,7 +390,9 @@ def simulate_holding(
         completed sessions; the active stop becomes max(active stop, MSL, TSL).
       * Gap up: an open at or above the target exits at the open ("Market exit").
       * Gap down: an open below the active stop, or a 09:15-09:30 low that reaches it, replaces
-        the stop with window low x (1 - gap %), applied from 09:30.
+        the stop with window low x (1 - gap %), applied from 09:30. The new stop then takes
+        the place of MSL: later sessions use max(new stop, TSL), and a window that reaches it
+        again re-bases it again.
       * A stop loss is never executed before 09:30; a target can execute at any time.
     A position still open after the expiry session is closed there as "Expired".
     """
@@ -398,6 +400,8 @@ def simulate_holding(
     entries: list[dict[str, Any]] = []
     position: dict[str, Any] | None = None
     active = stop
+    # The least the TSL recalculation may leave the stop at; a 09:15-09:30 re-base replaces it.
+    stop_floor = main_stop
     trailing: float | None = None
     adjustments: list[dict[str, Any]] = []
     market_exit = False
@@ -414,7 +418,7 @@ def simulate_holding(
             candidate = trailing_candidate(daily_lows, day, tsl_pct)
             if candidate is not None:
                 trailing = candidate
-                active = max(active, main_stop, candidate)
+                active = max(active, stop_floor, candidate)
             stop_now = active
             window = window_extremes(candles)
             opening = candles[0]["open"]
@@ -430,7 +434,7 @@ def simulate_holding(
                     "previous_stop": active, "stop": new_stop,
                     "reason": "gap_down" if opening < active else "window_low",
                 })
-                active = stop_now = new_stop
+                active = stop_now = stop_floor = new_stop
         previous: dict[str, Any] | None = None
         for candle in candles:
             prior, previous = previous, candle
@@ -468,7 +472,7 @@ def simulate_holding(
             candidate = trailing_candidate(daily_lows, last_day + timedelta(days=1), tsl_pct)
             if candidate is not None:
                 trailing = candidate
-                active = max(active, main_stop, candidate)
+                active = max(active, stop_floor, candidate)
     last_price = last_candle["close"] if last_candle else None
     if position is not None and position["status"] == "open" and last_price is not None:
         position["pnl_points"] = last_price - position["entry_price"]

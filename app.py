@@ -1282,6 +1282,17 @@ def _initialize_db(path: Path, version: int) -> None:
         )
         if "active_stop" not in {row["name"] for row in db.execute("PRAGMA table_info(market_entries)")}:
             db.execute("ALTER TABLE market_entries ADD COLUMN active_stop REAL")
+        # Why a holding's stop was raised, so the report can explain the value.
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS market_entry_stop_adjustments (
+                session_date TEXT NOT NULL,
+                option_type TEXT NOT NULL,
+                adjustments_json TEXT NOT NULL,
+                PRIMARY KEY (session_date, option_type)
+            )
+            """
+        )
         for key, value in DEFAULT_SETTINGS.items():
             db.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -1413,7 +1424,7 @@ def _repair_gap_two_day_stops(db: sqlite3.Connection) -> None:
                 "WHERE session_date = ? AND option_type = ?",
                 (json.dumps(result, separators=(",", ":")), row["session_date"], row["option_type"]),
             )
-        for table in ("market_entries", "market_entry_tsl_history"):
+        for table in ("market_entries", "market_entry_tsl_history", "market_entry_stop_adjustments"):
             db.execute(
                 f"DELETE FROM {table} WHERE session_date = ? AND option_type = ?",
                 (row["session_date"], row["option_type"]),
@@ -6179,6 +6190,8 @@ def _simulate_first_entry_holding(
         day for day in days if day > session_day and (expiry is None or day <= expiry)
     )
     active_stop = stop
+    # The most the TSL recalculation may leave the stop at; a 09:15-09:30 re-base raises it.
+    stop_ceiling = main_stop if main_stop is not None else stop
     trailing_stop: float | None = None
     trailing_stop_as_of: date | None = None
     adjustments: list[dict[str, Any]] = []
@@ -6199,10 +6212,7 @@ def _simulate_first_entry_holding(
                         prior_high * (1 + trailing_stop_pct / 100), 2
                     )
                     trailing_stop_as_of = prior_days[-1]
-                    active_stop = min(
-                        active_stop, main_stop if main_stop is not None else stop,
-                        trailing_stop,
-                    )
+                    active_stop = min(active_stop, stop_ceiling, trailing_stop)
             opening = _opening_candle(days[day])
             if opening is not None and opening["open"] <= target:
                 _close_entry(holding, opening["time"], opening["open"], MARKET_EXIT_REASON)
@@ -6232,7 +6242,7 @@ def _simulate_first_entry_holding(
                             "stop": new_stop,
                             "reason": "gap_open" if gap_open is not None else "window_high",
                         })
-                        active_stop = new_stop
+                        active_stop = stop_ceiling = new_stop
                 if candle["high"] >= active_stop:
                     _close_entry(holding, candle["time"], active_stop, "Stop loss")
                 elif candle["low"] <= target:
@@ -6266,10 +6276,9 @@ def _simulate_first_entry_holding(
             )
             trailing_stop = round(prior_high * (1 + trailing_stop_pct / 100), 2)
             trailing_stop_as_of = recent_days[-1]
-            active_stop = min(
-                active_stop, main_stop if main_stop is not None else stop,
-                trailing_stop,
-            )
+            # A TSL from data older than the latest re-base must not undo that re-base.
+            if not adjustments or adjustments[-1]["date"] <= recent_days[-1].isoformat():
+                active_stop = min(active_stop, stop_ceiling, trailing_stop)
     holding["outcome"] = HOLDINGS_OUTCOMES.get(holding["exit_reason"], "open")
     holding["last_price"] = last_price
     holding["active_stop"] = active_stop
@@ -6910,6 +6919,18 @@ def _persist_market_entries(
         )
         db.executemany(
             """
+            INSERT OR REPLACE INTO market_entry_stop_adjustments
+                (session_date, option_type, adjustments_json)
+            VALUES (?, ?, ?)
+            """,
+            [
+                (row["session_date"], row["option_type"], json.dumps(row["stop_adjustments"]))
+                for row in rows
+                if row.get("stop_adjustments")
+            ],
+        )
+        db.executemany(
+            """
             INSERT INTO market_entry_tsl_history
                 (session_date, option_type, data_as_of, trailing_stop, active_stop, recorded_at)
             SELECT ?, ?, ?, ?, ?, ?
@@ -7247,9 +7268,14 @@ def _apply_recalculated_stop_orders(
         order_id = orders.get((row["session_date"], row["option_type"]))
         if order_id is None:
             continue
+        # A re-based stop already accounts for MSL and TSL; they must not pull it back.
+        stop_keys = (
+            ("stop",) if row.get("stop_adjustments")
+            else ("stop", "main_stop", "trailing_stop")
+        )
         stop_candidates = [
             row.get(key)
-            for key in ("stop", "main_stop", "trailing_stop")
+            for key in stop_keys
             if isinstance(row.get(key), (int, float))
             and math.isfinite(row[key])
             and row[key] > 0
@@ -7419,6 +7445,12 @@ def _market_report_payload(
         row["trailing_stop_history"] = history.get(
             (row["session_date"], row["option_type"]), []
         )
+        saved = db.execute(
+            "SELECT adjustments_json FROM market_entry_stop_adjustments "
+            "WHERE session_date = ? AND option_type = ?",
+            (row["session_date"], row["option_type"]),
+        ).fetchone()
+        row["stop_adjustments"] = json.loads(saved["adjustments_json"]) if saved else []
         row["stop_adjusted"] = row["stop"] != row["planned_stop"]
         row["market_exit"] = (
             row["outcome"] == "target"

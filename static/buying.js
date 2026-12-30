@@ -491,12 +491,12 @@ function buyOutcome(row) {
 }
 
 function buyStopLevel(row) {
-  if (!row.stop_adjusted) return amount(row.stop);
+  if (!row.stop_adjusted) return `${amount(row.stop)}${stopReasonNote(row, true)}`;
   const last = row.stop_adjustments?.at(-1);
   const detail = last
     ? `${last.reason === "gap_down" ? "Gap down" : "Opening-window low reached the stop"} on ${dateLabel(last.date, SHORT_DATE)}: opened ${amount(last.open)}, 09:15–09:30 low ${amount(last.window_low)}`
     : "Recalculated by the daily TSL update";
-  return `<mark class="stop-adjusted" title="${h(`${detail}. Planned stop loss ${amount(row.planned_stop)}`)}">${amount(row.stop)}</mark><small class="sub">was <s>${amount(row.planned_stop)}</s></small>`;
+  return `<mark class="stop-adjusted" title="${h(`${detail}. Planned stop loss ${amount(row.planned_stop)}`)}">${amount(row.stop)}</mark><small class="sub">was <s>${amount(row.planned_stop)}</s></small>${stopReasonNote(row, true)}`;
 }
 
 function buyTone(row) {
@@ -966,7 +966,7 @@ function renderBuyLegChart(side, data) {
   const adjusted = trade.stop_adjustments?.length;
   setHtml(`#bz-h-${key}-details`, buyChips([
     ["Entry", amount(trade.entry)], ["Target", amount(trade.target)],
-    ["Stop loss", adjusted ? `<mark class="stop-adjusted">${h(amount(trade.stop))}</mark> <small>was <s>${h(amount(trade.planned_stop))}</s></small>` : amount(trade.stop), Boolean(adjusted)],
+    ["Stop loss", (adjusted ? `<mark class="stop-adjusted">${h(amount(trade.stop))}</mark> <small>was <s>${h(amount(trade.planned_stop))}</s></small>` : amount(trade.stop)) + stopReasonNote(trade, true), Boolean(adjusted)],
     ["Entry taken", taken ? stampLabel(taken.entry_time) : "—"],
     ...(taken?.status === "closed" ? [["Closed", `${taken.exit_reason} ${amount(taken.exit_price)} · ${stampLabel(taken.exit_time)}`]] : []),
     [live ? "Live price" : "Last close", amount(trade.last_price)],

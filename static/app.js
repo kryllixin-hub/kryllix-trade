@@ -1528,7 +1528,7 @@ function renderHoldingsChart(side, leg, data) {
   const chips = [
     ["Entry", amount(leg.entry)],
     ["Target", amount(leg.target)],
-    ["Stop loss", leg.stop_adjustments?.length ? `<mark class="stop-adjusted">${h(amount(leg.stop))}</mark> <small>was <s>${h(amount(leg.planned_stop))}</s></small>` : amount(leg.stop), Boolean(leg.stop_adjustments?.length)],
+    ["Stop loss", (leg.stop_adjustments?.length ? `<mark class="stop-adjusted">${h(amount(leg.stop))}</mark> <small>was <s>${h(amount(leg.planned_stop))}</s></small>` : amount(leg.stop)) + stopReasonNote(leg), Boolean(leg.stop_adjustments?.length)],
     ["Entry taken", taken ? stampLabel(taken.entry_time) : "—"],
     ...(closedAt ? [["Closed", `${closedAt.exit_reason} ${amount(closedAt.exit_price)} · ${stampLabel(closedAt.exit_time)}`]] : []),
     [live ? "Live price (LTP)" : "Last close", amount(leg.last_price)],
@@ -1546,15 +1546,35 @@ function renderHoldingsChart(side, leg, data) {
   }
 }
 
+// Says which rule produced the stop loss. Selling stops sit above the price, buying stops below.
+function stopReason(row, buying = false) {
+  const same = (value) => typeof value === "number" && Math.abs(value - row.stop) < 0.01;
+  const raised = row.stop_adjustments?.at(-1);
+  if (raised && same(raised.stop)) {
+    const base = buying ? raised.window_low : raised.window_high;
+    const percent = Math.round(Math.abs(raised.stop / base - 1) * 1000) / 10;
+    return `${dateLabel(raised.date, SHORT_DATE)} 09:15–09:30 ${buying ? "low" : "high"} ${amount(base)} ${buying ? "−" : "+"} ${percent}%`;
+  }
+  if (same(row.main_stop)) return "MSL";
+  if (same(row.trailing_stop)) return "TSL";
+  // Beyond MSL only the 09:15-09:30 rule can put a stop there, even if its details were not saved.
+  if (buying ? row.stop < row.main_stop : row.stop > row.main_stop) return "09:15–09:30 rule";
+  return "Earlier TSL";
+}
+
+function stopReasonNote(row, buying = false) {
+  return `<small class="stop-reason">${h(stopReason(row, buying))}</small>`;
+}
+
 function stopLevel(row) {
-  if (!row.stop_adjusted) return amount(row.stop);
+  if (!row.stop_adjusted) return `${amount(row.stop)}${stopReasonNote(row)}`;
   const last = row.stop_adjustments?.at(-1);
   const detail = last
     ? (last.reason === "window_high"
       ? `Stop reached in the 09:15–09:30 window on ${dateLabel(last.date, SHORT_DATE)}: high ${amount(last.window_high)} (opened ${amount(last.open)})`
       : `Gap-up on ${dateLabel(last.date, SHORT_DATE)}: opened ${amount(last.open)}, 09:15–09:30 high ${amount(last.window_high)}`)
     : "Raised after a gap-up open";
-  return `<mark class="stop-adjusted" title="${h(`${detail}. Original stop loss ${amount(row.planned_stop)}`)}">${amount(row.stop)}</mark><small class="sub">was <s>${amount(row.planned_stop)}</s></small>`;
+  return `<mark class="stop-adjusted" title="${h(`${detail}. Original stop loss ${amount(row.planned_stop)}`)}">${amount(row.stop)}</mark><small class="sub">was <s>${amount(row.planned_stop)}</s></small>${stopReasonNote(row)}`;
 }
 
 function trailingStopCell(row) {

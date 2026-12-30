@@ -699,6 +699,7 @@ body.app-loading .sidebar, body.app-loading .main-area { visibility: hidden; }
 .holding-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .holdings-table td { white-space: nowrap; }
 .holdings-table tr.total td { border-top: 1px solid var(--border-strong); background: var(--surface-2); font-weight: 650; }
+small.stop-reason { display: block; color: var(--text-3); font-size: 10px; font-weight: 400; }
 .holdings-table small.sub { display: block; color: var(--text-3); font-size: 10px; font-weight: 400; }
 .holdings-table small { color: var(--text-3); font-size: 10px; }
 mark.stop-adjusted { padding: 1px 6px; border: 1px solid var(--warn-border); border-radius: 4px; background: var(--warn-bg); color: var(--warn); font-weight: 650; }

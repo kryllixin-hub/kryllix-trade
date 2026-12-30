@@ -1874,6 +1874,58 @@ class StrategyTests(unittest.TestCase):
         )
         self.assertEqual((forming["outcome"], forming["active_stop"]), ("open", 367.3))
 
+    def test_market_report_keeps_the_reason_for_a_raised_stop(self) -> None:
+        adjustment = {"date": "2026-12-30", "window_high": 426.75, "stop": 469.43}
+        row = {
+            "session_date": "2026-12-29", "option_type": "CALL", "expiry": "2027-01-05",
+            "strike": 25150, "security_id": "44000", "lot_size": 65, "entry": 215.145,
+            "target": 53.79, "stop": 469.43, "planned_stop": 376.5, "main_stop": 376.5,
+            "trailing_stop": 418.28, "entry_time": "2026-12-29T14:21:00+05:30",
+            "entry_price": 215.145, "outcome": "open", "exit_time": None, "exit_price": None,
+            "last_price": 400.0, "pnl_points": -184.86, "pnl": -12015.9,
+            "stop_adjustments": [adjustment],
+        }
+        app._persist_market_entries(self.db_path, [row], datetime(2026, 12, 30, 10, 0, tzinfo=app.IST))
+        with app.connect_db(self.db_path) as db:
+            saved = app._market_report_payload(db)["entries"]
+        self.assertEqual(saved[0]["stop_adjustments"], [adjustment])
+
+    def test_raised_window_stop_is_not_pulled_back_by_msl_or_older_tsl(self) -> None:
+        def candle(day: date, stamp: str, high: float) -> dict:
+            return {"time": f"{day}T{stamp}:00+05:30", "open": high - 5, "high": high,
+                    "low": high - 10, "close": high - 5}
+
+        first, entry_day, gap_day, next_day = (date(2026, 11, day) for day in (25, 26, 27, 30))
+        days = {
+            first: [candle(first, "10:00", 380)],
+            entry_day: [candle(entry_day, "09:31", 215)],
+            gap_day: [candle(gap_day, "09:15", 420), candle(gap_day, "09:30", 450)],
+        }
+        kwargs = dict(entry=209.9, target=52.45, stop=367.3, main_stop=367.3,
+                      trailing_stop_pct=10, lot_size=65, entry_start=datetime_time(9, 30))
+
+        # Same day: the TSL from data older than the re-base leaves the raised stop alone.
+        same_day = app._simulate_first_entry_holding(days, entry_day, trailing_as_of=entry_day, **kwargs)
+        self.assertEqual((same_day["outcome"], same_day["active_stop"]), ("open", 462.0))
+
+        # Next session: MSL no longer caps it; a TSL above it does not widen it either.
+        days[next_day] = [candle(next_day, "09:30", 400)]
+        carried = app._simulate_first_entry_holding(days, entry_day, trailing_as_of=gap_day, **kwargs)
+        self.assertEqual((carried["outcome"], carried["active_stop"]), ("open", 462.0))
+
+        # A window reaching the raised stop raises it again.
+        again = app._simulate_first_entry_holding(
+            {**days, next_day: [candle(next_day, "09:15", 470), candle(next_day, "09:30", 400)]},
+            entry_day, trailing_as_of=gap_day, **kwargs)
+        self.assertEqual((again["outcome"], again["active_stop"]), ("open", 517.0))
+
+        # A later, lower two-day high still tightens the raised stop.
+        later = date(2026, 12, 1)
+        days[gap_day] = [candle(gap_day, "09:15", 420), candle(gap_day, "09:30", 390)]
+        days[later] = [candle(later, "09:30", 390)]
+        tightened = app._simulate_first_entry_holding(days, entry_day, trailing_as_of=later, **kwargs)
+        self.assertEqual((tightened["outcome"], tightened["active_stop"]), ("open", 440.0))
+
     def test_intraday_replay_never_executes_stop_loss_before_0930(self) -> None:
         def candle(stamp: str, open_: float, high: float, low: float, close: float) -> dict:
             return {"time": f"2026-11-27T{stamp}+05:30", "open": open_, "high": high, "low": low, "close": close}
@@ -5787,6 +5839,26 @@ class BuyingStrategyTests(unittest.TestCase):
         self.assertEqual(buying.trailing_candidate({day1: 120.0}, day2, 10), None)
         self.assertEqual(buying.gap_trigger(234.08, 235.0), (235, False))
         self.assertEqual(buying.gap_trigger(234.08, 236.0), (235, True))
+
+    def test_buy_rebased_stop_is_kept_until_a_higher_tsl_or_another_rebase(self) -> None:
+        day1, day2, day3 = date(2026, 12, 10), date(2026, 12, 11), date(2026, 12, 14)
+        quiet = [(100, 101, 99, 100)] * 15
+        first = _buy_candles(day1, quiet + [(105, 112, 104, 111), (111, 115, 100, 112)])
+        down = [(80, 82, 60, 70)] + [(70, 72, 65, 70)] * 15
+        days = [(day1, first), (day2, _buy_candles(day2, down))]
+
+        # MSL 80 must not pull the re-based 54 back up, today or before the next session.
+        held = self._hold(days)
+        self.assertEqual((held["status"], held["stop"]), ("open", 54.0))
+        flat = [(70, 72, 65, 70)] * 16
+        carried = self._hold(days + [(day3, _buy_candles(day3, flat))])
+        self.assertEqual((carried["status"], carried["stop"]), ("open", 54.0))
+
+        # A window reaching the new stop re-bases it again.
+        again = [(50, 52, 40, 45)] + [(45, 47, 42, 45)] * 15
+        rebased = self._hold(days + [(day3, _buy_candles(day3, again))])
+        self.assertEqual((rebased["status"], rebased["stop"]), ("open", 36.0))
+        self.assertEqual([item["stop"] for item in rebased["stop_adjustments"]], [54.0, 36.0])
 
     def _generate(self, now: datetime, call_oi: int = 120000) -> dict:
         history = {
