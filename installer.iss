@@ -97,6 +97,18 @@ Filename: "{app}\KryllixTrade.exe"; Flags: nowait; Check: RelaunchAfterUpdate
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=all program=""{app}\KryllixTrade.exe"""; Flags: runhidden; RunOnceId: "RemoveFirewallRules"
 
 [Code]
+function SetEnvironmentVariable(Name, Value: String): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+{ Versions up to 0.1.20 start this installer with their own PyInstaller variables, which
+  the relaunched app would inherit and then stop with "invalid originating onefile parent
+  process (PID not found)". This makes it start as a fresh app. }
+function InitializeSetup: Boolean;
+begin
+  SetEnvironmentVariable('PYINSTALLER_RESET_ENVIRONMENT', '1');
+  Result := True;
+end;
+
 function RelaunchAfterUpdate: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');

@@ -882,7 +882,10 @@ function applyLicenseStatus(status) {
   renderLicense(status);
   document.body.classList.toggle("license-required", !status.active);
   if (!status.active) {
-    navigate("settings");
+    // Only License, Updates and Logs open without a license. A repeat check keeps the open one.
+    const tab = document.querySelector("[data-settings-tab].active")?.dataset.settingsTab;
+    if (!["license", "updates", "logs"].includes(tab)) selectSettingsTab("license");
+    if (!wasLocked || !document.querySelector("#view-settings").classList.contains("active")) navigate("settings");
   } else if (wasLocked) {
     navigate("dashboard");
   }

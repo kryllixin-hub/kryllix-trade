@@ -660,6 +660,43 @@ class StrategyTests(unittest.TestCase):
                     },
                 )
 
+    def _reply(self, body: bytes, url: str = "https://script.googleusercontent.com/macros/echo?user_content_key=secret"):
+        reply = MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = body
+        reply.status = 200
+        reply.headers = {"Content-Type": "text/html; charset=utf-8"}
+        reply.geturl.return_value = url
+        return reply
+
+    def _check(self):
+        return app._request_license_validation(
+            app.LICENSE_SERVICE_URL, "trader@example.com", "test-license", "b" * 32)
+
+    def test_license_error_page_is_retried_once(self) -> None:
+        replies = [self._reply(b"<html>Busy</html>"), self._reply(b'{"active": true}')]
+        with patch.object(app.urllib.request, "urlopen", side_effect=replies), \
+                patch.object(app.time, "sleep"), patch.object(app, "_console_log"):
+            self.assertTrue(self._check()["active"])
+
+    def test_license_error_page_is_explained_and_logged_without_secrets(self) -> None:
+        page = b"<html><style>p{}</style><title>Error</title><body>Exceeded maximum execution time</body></html>"
+        with patch.object(app.urllib.request, "urlopen", return_value=self._reply(page)), \
+                patch.object(app.time, "sleep"), patch.object(app, "_console_log") as log:
+            with self.assertRaisesRegex(app.RequestError, "invalid response.*Exceeded maximum execution time"):
+                self._check()
+        logged = " ".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("script.googleusercontent.com", logged)
+        for secret in ("test-license", "trader@example.com", "user_content_key"):
+            self.assertNotIn(secret, logged)
+
+    def test_license_sign_in_page_names_the_deployment_setting(self) -> None:
+        reply = self._reply(b"<html>Sign in</html>", "https://accounts.google.com/v3/signin")
+        with patch.object(app.urllib.request, "urlopen", return_value=reply), \
+                patch.object(app.time, "sleep"), patch.object(app, "_console_log"):
+            with self.assertRaisesRegex(app.RequestError, "Who has access"):
+                self._check()
+
     def test_license_activation_uses_configured_service_url(self) -> None:
         with (
             patch.object(
@@ -7140,8 +7177,10 @@ class AppUpdateTests(unittest.TestCase):
         with patch.object(app, "_request_license_validation", return_value=self._service(self.UPDATE)):
             app.check_for_update(self.db_path)
         started = threading.Event()
-        startfile = MagicMock(side_effect=lambda *args: started.set())
-        with patch.object(app, "_can_install_update", return_value=True), \
+        environment = {}
+        startfile = MagicMock(side_effect=lambda *args: (environment.update(os.environ), started.set()))
+        with patch.dict(app.os.environ), \
+                patch.object(app, "_can_install_update", return_value=True), \
                 patch.object(app, "_request_license_validation", return_value=self._service(link=self.LINK)) as service, \
                 patch.object(app.os, "startfile", startfile, create=True), \
                 patch.object(app.urllib.request, "urlopen", return_value=self._download(b"installer!!")):
@@ -7150,6 +7189,8 @@ class AppUpdateTests(unittest.TestCase):
         self.assertEqual(service.call_args.kwargs["extra"], {"asset_id": "77"})
         self.assertIn("/SILENT", startfile.call_args[0][2])
         self.assertIn("/RELAUNCH=1", startfile.call_args[0][2])
+        # The relaunched app must not look like a child of this one.
+        self.assertEqual(environment["PYINSTALLER_RESET_ENVIRONMENT"], "1")
         self.assertIn('/LOG="', startfile.call_args[0][2])
 
     def test_installer_log_is_reviewed_after_restart(self) -> None:

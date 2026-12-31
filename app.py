@@ -572,6 +572,24 @@ def _save_license_credentials(
     )
 
 
+def _license_reply_source(response: Any) -> str:
+    """Status, type and host of a license service reply, for the log."""
+    try:
+        status = getattr(response, "status", "?")
+        kind = str(response.headers.get("Content-Type", "?"))[:60]
+        host = urlparse(str(response.geturl())).hostname or "?"
+    except (AttributeError, TypeError, ValueError):
+        return "unknown source"
+    return f"HTTP {status}, {kind}, from {host}"
+
+
+def _page_text(content: bytes) -> str:
+    """The readable words of an HTML page."""
+    text = content.decode("utf-8", "replace")
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>|<[^>]*>", " ", text)
+    return " ".join(html.unescape(text).split())
+
+
 def _request_license_validation(
     service_url: str,
     email: str,
@@ -603,22 +621,38 @@ def _request_license_validation(
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=12) as response:
-            content = response.read(MAX_LICENSE_RESPONSE_BYTES + 1)
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
-        raise RequestError(
-            "Could not reach the Google license service. Check your internet connection and try again."
-        ) from exc
-    if len(content) > MAX_LICENSE_RESPONSE_BYTES:
-        raise RequestError("The license service response was too large.")
-    try:
-        result = json.loads(content)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise RequestError(
-            "The license service returned an invalid response. Check the Apps Script deployment."
-        ) from exc
+    # Google now and then answers with its own error page instead of the script's JSON, so
+    # that one case is tried again. The log never gets the request (it holds the license key).
+    for attempt in (1, 2):
+        try:
+            with urllib.request.urlopen(request, timeout=12) as response:
+                content = response.read(MAX_LICENSE_RESPONSE_BYTES + 1)
+                source = _license_reply_source(response)
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+            _console_log(f"License service request failed: {exc}")
+            raise RequestError(
+                "Could not reach the Google license service. Check your internet connection and try again."
+            ) from exc
+        if len(content) > MAX_LICENSE_RESPONSE_BYTES:
+            _console_log(f"License service reply was too large ({source}).")
+            raise RequestError("The license service response was too large.")
+        try:
+            result = json.loads(content)
+            break
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            text = _page_text(content)
+            _console_log(f"License service reply was not JSON (attempt {attempt}; {source}): {text[:500]!r}")
+            if attempt == 2:
+                if "accounts.google.com" in source:
+                    reason = ("Google asked for a sign-in. In Apps Script, open Deploy > Manage deployments "
+                              "and set Who has access to Anyone.")
+                else:
+                    reason = (f"Google answered with a page instead: {text[:100] or 'empty reply'}. "
+                              "Try again in a minute.")
+                raise RequestError(f"The license service returned an invalid response. {reason}") from exc
+            time.sleep(1)
     if not isinstance(result, dict) or not isinstance(result.get("active"), bool):
+        _console_log(f"License service reply had an unexpected shape ({source}).")
         raise RequestError(
             "The license service response is incompatible. Update the Apps Script code and redeploy it."
         )
@@ -724,6 +758,8 @@ def _refresh_license_status(
             credentials["machine_id"],
         )
         if not result["active"]:
+            if result["message"] != _license_snapshot()["message"]:
+                _console_log(f"License is not active: {result['message']}")
             return _set_license_state(
                 active=False,
                 message=result["message"] or "This license is inactive or outside its valid dates.",
@@ -741,6 +777,7 @@ def _refresh_license_status(
             service_url=service_url,
         )
     except (RequestError, sqlite3.Error, OSError, ValueError) as exc:
+        _console_log(f"License check failed: {exc}")
         return _set_license_state(
             active=False,
             message=str(exc),
@@ -781,6 +818,7 @@ def activate_license(
             service_url, email, license_key, machine_id, activate=True
         )
     except RequestError as exc:
+        _console_log(f"License activation failed: {exc}")
         _set_license_state(
             active=False,
             message=str(exc),
@@ -789,6 +827,7 @@ def activate_license(
         )
         raise
     if not result["active"]:
+        _console_log(f"License activation refused: {result['message']}")
         _set_license_state(
             active=False,
             message=result["message"] or "This license is inactive or outside its valid dates.",
@@ -11999,6 +12038,10 @@ def install_update() -> dict[str, Any]:
             _console_log(f"Starting the installer for {latest['version']}", level=logging.INFO)
             install_log = UPDATE_DIR / "install.log"
             install_log.unlink(missing_ok=True)
+            # The installer starts the new app with the environment it gets from this one.
+            # Without this, PyInstaller takes the new app for a child of this process, which
+            # has exited by then, and stops with "PID not found".
+            os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
             os.startfile(  # type: ignore[attr-defined]
                 str(installer), "open",
                 f'/SILENT /SP- /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1 /LOG="{install_log}"',

@@ -669,9 +669,9 @@ body.license-required .licensed-only,
 body.app-loading .licensed-only { display: none; }
 body.license-required .view { display: none !important; }
 body.license-required #view-settings { display: block !important; }
-body.license-required #view-settings .settings-tabs,
-body.license-required #view-settings [data-settings-panel]:not(#license-panel) { display: none !important; }
-body.license-required #license-panel { display: block !important; margin-top: 24px; }
+/* Without a license, License, Updates and Logs stay usable, so problems can be reported. */
+body.license-required #settings-tabs [data-settings-tab]:not([data-settings-tab="license"], [data-settings-tab="updates"], [data-settings-tab="logs"]),
+body.license-required #view-settings [data-settings-panel]:not([data-settings-panel="license"], [data-settings-panel="updates"], [data-settings-panel="logs"]) { display: none !important; }
 .boot-screen { position: fixed; inset: var(--topbar-height) 0 0 0; z-index: 25; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--text); background: var(--bg); }
 .boot-screen small { color: var(--text-2); font-size: 12px; }
 body.app-loading .boot-screen:not([hidden]) { display: flex; }
